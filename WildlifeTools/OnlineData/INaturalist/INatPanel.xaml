@@ -355,9 +355,13 @@
                       ToolTip="Fetches the matching observations from iNaturalist, writes them as points with iNaturalist's fields (identification, quality grade, agreement, annotations, obscured location, license, first photograph), adds them to the active map, and reports what was written, the licenses and how to cite the data. For a polygon study area the observations are cut to the polygons. The work is done by the iNaturalist Observations geoprocessing tool, so the run is also recorded in the Geoprocessing History." />
               <Button x:Name="CancelButton" Content="Cancel" Height="30" Padding="14,0" Margin="8,0,0,0"
                       Click="OnCancel" IsEnabled="False" />
+              <Button x:Name="CopyReportButton" Content="Copy report" Height="30" Padding="14,0" Margin="24,0,0,0"
+                      ToolTipService.ShowOnDisabled="True"
+                      ToolTip="Copy the whole report in the box below to the clipboard as text, to paste into a document or a message. You can also select any part of the report with the mouse and copy it with Ctrl+C. The report cannot be edited." />
             </StackPanel>
             <ProgressBar x:Name="Progress" Height="14" Margin="0,10,0,0" Minimum="0" Maximum="100" />
             <TextBlock x:Name="ProgressText" TextWrapping="Wrap" Margin="0,4,0,0" />
+            <!-- the report: read-only, and its text can be selected and copied -->
             <RichTextBox x:Name="LogBox" Height="300" Margin="0,8,0,0" IsReadOnly="True"
                          VerticalScrollBarVisibility="Auto" />
           </StackPanel>

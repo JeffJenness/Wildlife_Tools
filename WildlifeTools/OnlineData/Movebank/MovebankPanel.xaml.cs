@@ -88,6 +88,8 @@ namespace WildlifeTools.OnlineData.Movebank
             AreaBox.Items.Add(anywhere);
             AreaBox.SelectedIndex = 0;
             ShowAccount();
+            ReportCopy.Attach(CopyReportButton, LogBox);
+            DrawDetail();                           // the details box says what to click
             Loaded += OnLoaded;
             Unloaded += (_, _) =>
             {
@@ -188,28 +190,29 @@ namespace WildlifeTools.OnlineData.Movebank
             _chosen = p;
             _study = null;
             ChooseButton.IsEnabled = true;
-            DetailTitle.Text = p.Title;
-            DetailFacts.Text = string.Join("   ", new[]
-            {
-                p.Taxa.Count > 0 ? string.Join(", ", p.Taxa) : null,
-                p.Animals >= 0 ? p.Animals.ToString("N0", CultureInfo.CurrentCulture) + " animals" : null,
-                p.Locations >= 0 ? p.Locations.ToString("N0", CultureInfo.CurrentCulture) + " locations" : null,
-                p.Sensors.Count > 0 ? string.Join(", ", p.Sensors) : null,
-                string.IsNullOrEmpty(p.License) ? null : "License: " + p.License,
-                string.IsNullOrEmpty(p.Doi) ? null : "DOI " + p.Doi,
-            }.Where(s => s != null));
-            DetailCitation.Text = string.IsNullOrEmpty(p.Citation) ? "" : "Cite as: " + p.Citation;
-            DetailMore.Text = string.Join(Environment.NewLine, new[]
-            {
-                p.Authors.Count > 0 ? "Authors: " + string.Join("; ", p.Authors) : null,
-                string.IsNullOrEmpty(p.Issued) ? null : "Published: " + p.Issued,
-                p.Keywords.Count > 0 ? "Keywords: " + string.Join("; ", p.Keywords) : null,
-                string.IsNullOrEmpty(p.Paper) ? null : "Related publication: " + p.Paper
-                    + (string.IsNullOrEmpty(p.Journal) ? "" : " (" + p.Journal + ")"),
-                "Where: the record holds no coordinates. Look for the place in the title, the keywords and the summary below.",
-            }.Where(s => s != null));
-            DetailAbstract.Text = p.Abstract ?? "";
-            DetailFiles.Text = "Looking up its files...";
+            ShowDetail(
+                p.Title,
+                string.Join("   ", new[]
+                {
+                    p.Taxa.Count > 0 ? string.Join(", ", p.Taxa) : null,
+                    p.Animals >= 0 ? p.Animals.ToString("N0", CultureInfo.CurrentCulture) + " animals" : null,
+                    p.Locations >= 0 ? p.Locations.ToString("N0", CultureInfo.CurrentCulture) + " locations" : null,
+                    p.Sensors.Count > 0 ? string.Join(", ", p.Sensors) : null,
+                    string.IsNullOrEmpty(p.License) ? null : "License: " + p.License,
+                    string.IsNullOrEmpty(p.Doi) ? null : "DOI " + p.Doi,
+                }.Where(s => s != null)),
+                "Looking up its files...",
+                string.IsNullOrEmpty(p.Citation) ? "" : "Cite as: " + p.Citation,
+                string.Join(Environment.NewLine, new[]
+                {
+                    p.Authors.Count > 0 ? "Authors: " + string.Join("; ", p.Authors) : null,
+                    string.IsNullOrEmpty(p.Issued) ? null : "Published: " + p.Issued,
+                    p.Keywords.Count > 0 ? "Keywords: " + string.Join("; ", p.Keywords) : null,
+                    string.IsNullOrEmpty(p.Paper) ? null : "Related publication: " + p.Paper
+                        + (string.IsNullOrEmpty(p.Journal) ? "" : " (" + p.Journal + ")"),
+                    "Where: the record holds no coordinates. Look for the place in the title, the keywords and the summary below.",
+                }.Where(s => s != null)),
+                p.Abstract ?? "");
             ShowChosen();
             _filesCts?.Cancel();
             var cts = _filesCts = new CancellationTokenSource();
@@ -221,14 +224,14 @@ namespace WildlifeTools.OnlineData.Movebank
                     return;
                 }
                 row.Files = files;
-                DetailFiles.Text = FilesSentence(files);
+                SetDetailFiles(FilesSentence(files));
             }
             catch (OperationCanceledException)
             {
             }
             catch (Exception ex)
             {
-                DetailFiles.Text = Short(ex);
+                SetDetailFiles(Short(ex));
             }
         }
 
@@ -240,18 +243,109 @@ namespace WildlifeTools.OnlineData.Movebank
             _study = null;
             _lockedStudy = null;
             ChooseButton.IsEnabled = false;
-            DetailTitle.Text = _noAccess
-                ? "Click a study in the list to see who owns it. Then click Open the study's page at Movebank to read more about it."
-                : _studyMode
-                ? "Click a study in the list to see its details here. Then click Choose this study to go on to tab 2."
-                : "Click a dataset in the list to see its details here. Then click Choose this dataset to go on to tab 2.";
-            DetailFacts.Text = "";
-            DetailFiles.Text = "";
-            DetailCitation.Text = "";
-            DetailMore.Text = "";
-            DetailAbstract.Text = "";
+            _detail = null;
+            DrawDetail();
             ShowChosen();
         }
+
+        // =====================================================================
+        //  the details box
+        // =====================================================================
+        // The details of the dataset or study selected in the list: title, facts, files, citation, more,
+        // summary. Null while nothing is selected, when the box says what to click.
+        private string[] _detail;
+        private System.Windows.Documents.Run _detailFiles;      // the sentence about the files, which arrives later
+
+        /// <summary>Shows the details of what is selected in the list. They go
+        /// into ONE read-only box, so that the user can select any part of
+        /// the text and copy it, or copy all of it with the Copy report
+        /// button, and cannot change it.</summary>
+        private void ShowDetail(string title, string facts, string files, string citation, string more, string summary)
+        {
+            _detail = new[] { title ?? "", facts ?? "", files ?? "", citation ?? "", more ?? "", summary ?? "" };
+            DrawDetail();
+        }
+
+        /// <summary>The sentence about the files of a published dataset is
+        /// looked up after the rest is shown. It is put in place without
+        /// redrawing the box, which would lose what the user has selected.</summary>
+        private void SetDetailFiles(string files)
+        {
+            if (_detail == null)
+            {
+                return;
+            }
+            _detail[2] = files ?? "";
+            if (_detailFiles != null && _detail[2].Length > 0)
+            {
+                _detailFiles.Text = _detail[2];
+            }
+            else
+            {
+                DrawDetail();
+            }
+        }
+
+        private void DrawDetail()
+        {
+            var blocks = DetailBox.Document.Blocks;
+            blocks.Clear();
+            _detailFiles = null;
+            if (_detail == null)
+            {
+                blocks.Add(DetailLine(_noAccess
+                    ? "Click a study in the list to see who owns it. Then click Open the study's page at Movebank to read more about it."
+                    : _studyMode
+                    ? "Click a study in the list to see its details here. Then click Choose this study to go on to tab 2."
+                    : "Click a dataset in the list to see its details here. Then click Choose this dataset to go on to tab 2.", 0));
+                CopyDetailButton.IsEnabled = false;
+                return;
+            }
+            // In ReportCopy.PlainText a paragraph with space above it starts after a blank line.
+            var titleLine = DetailLine(_detail[0], 0);
+            titleLine.FontWeight = FontWeights.SemiBold;
+            blocks.Add(titleLine);
+            if (_detail[1].Length > 0)
+            {
+                blocks.Add(DetailLine(_detail[1], 2));
+            }
+            if (_detail[2].Length > 0)
+            {
+                var filesLine = DetailLine(_detail[2], 2);
+                _detailFiles = (System.Windows.Documents.Run)filesLine.Inlines.FirstInline;
+                blocks.Add(filesLine);
+            }
+            if (_detail[3].Length > 0)
+            {
+                blocks.Add(DetailLine(_detail[3], 8));
+            }
+            bool firstMore = true;
+            foreach (string line in _detail[4].Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                blocks.Add(DetailLine(line, firstMore ? 8 : 1));
+                firstMore = false;
+            }
+            if (_detail[5].Length > 0)
+            {
+                blocks.Add(DetailLine(_detail[5], 8));
+            }
+            DetailBox.ScrollToHome();
+            CopyDetailButton.IsEnabled = true;
+        }
+
+        private static System.Windows.Documents.Paragraph DetailLine(string text, double spaceAbove) =>
+            new System.Windows.Documents.Paragraph(new System.Windows.Documents.Run(text))
+            {
+                Margin = new Thickness(0, spaceAbove, 0, 0),
+                LineHeight = double.NaN,
+            };
+
+        /// <summary>Copy report, beside the details box: the details as plain text.</summary>
+        private void OnCopyDetail(object sender, RoutedEventArgs e) =>
+            ReportCopy.Copy(CopyDetailButton, DetailText());
+
+        /// <summary>The details box as plain text (for copying, and for tests).</summary>
+        internal string DetailText() => _detail == null ? "" : ReportCopy.PlainText(DetailBox.Document);
 
         /// <summary>Choose this dataset: on to tab 2 with the dataset whose details are shown.</summary>
         private void OnChoose(object sender, RoutedEventArgs e)
@@ -807,6 +901,7 @@ namespace WildlifeTools.OnlineData.Movebank
                 _chooseTip = ChooseButton.ToolTip;
             }
             ChooseButton.Content = others ? "Open the study's page at Movebank" : studies ? "Choose this study" : "Choose this dataset";
+            DetailHead.Text = studies ? "Details of the study selected in the list" : "Details of the dataset selected in the list";
             ChooseButton.ToolTip = others
                 ? "Open the page of the study whose details are shown here, at Movebank, in your web browser, to read more "
                   + "about the study and its owner. Nothing can be fetched from this list. A double-click on a row of the "
@@ -1014,34 +1109,35 @@ namespace WildlifeTools.OnlineData.Movebank
             _chosen = null;
             _lockedStudy = s;
             ChooseButton.IsEnabled = true;          // in this list it opens the study's page
-            DetailTitle.Text = s.Name;
-            DetailFacts.Text = string.Join("   ", new[]
-            {
-                string.IsNullOrEmpty(s.Taxa) ? null : s.Taxa,
-                s.Animals >= 0 ? s.Animals.ToString("N0", CultureInfo.CurrentCulture) + " animals" : null,
-                s.Locations >= 0 ? s.Locations.ToString("N0", CultureInfo.CurrentCulture) + " locations" : null,
-                string.IsNullOrEmpty(s.Sensors) ? null : s.Sensors,
-                "License: " + s.LicenseName,
-                "Movebank study " + s.Id,
-            }.Where(x => x != null));
-            DetailFiles.Text = "Your Movebank account may not download this study, so nothing can be fetched from it here."
-                + (s.CanSeeTracks ? " Your account may look at its tracks on Movebank's own map." : "");
-            DetailCitation.Text = "To ask for its data, write to the study's owner and say what you intend to do with them. "
-                + "Open the study's page at Movebank (the button above, or the study's name in the list) to read more about "
-                + "the study and its owner.";
-            DetailMore.Text = string.Join(Environment.NewLine, new[]
-            {
-                string.IsNullOrEmpty(s.Investigator) ? null : "Principal investigator: " + s.Investigator,
-                string.IsNullOrEmpty(s.InvestigatorAddress) ? null : "Address: " + s.InvestigatorAddress,
-                string.IsNullOrEmpty(s.InvestigatorEmail) ? null : "Email: " + s.InvestigatorEmail,
-                string.IsNullOrEmpty(s.Contact) ? null : "Contact person: " + s.Contact,
-                FixesSentence(s),
-                double.IsNaN(s.Lat) ? null : "Main location: latitude " + s.Lat.ToString("0.###", CultureInfo.CurrentCulture)
-                    + ", longitude " + s.Lon.ToString("0.###", CultureInfo.CurrentCulture)
-                    + " (one point for the whole study, set by its owner; the animals may travel far from it)",
-                string.IsNullOrEmpty(s.Citation) ? null : "Citation the study gives: " + s.Citation,
-            }.Where(x => x != null));
-            DetailAbstract.Text = s.Objective ?? "";
+            ShowDetail(
+                s.Name,
+                string.Join("   ", new[]
+                {
+                    string.IsNullOrEmpty(s.Taxa) ? null : s.Taxa,
+                    s.Animals >= 0 ? s.Animals.ToString("N0", CultureInfo.CurrentCulture) + " animals" : null,
+                    s.Locations >= 0 ? s.Locations.ToString("N0", CultureInfo.CurrentCulture) + " locations" : null,
+                    string.IsNullOrEmpty(s.Sensors) ? null : s.Sensors,
+                    "License: " + s.LicenseName,
+                    "Movebank study " + s.Id,
+                }.Where(x => x != null)),
+                "Your Movebank account may not download this study, so nothing can be fetched from it here."
+                    + (s.CanSeeTracks ? " Your account may look at its tracks on Movebank's own map." : ""),
+                "To ask for its data, write to the study's owner and say what you intend to do with them. "
+                    + "Open the study's page at Movebank (the button above, or the study's name in the list) to read more about "
+                    + "the study and its owner.",
+                string.Join(Environment.NewLine, new[]
+                {
+                    string.IsNullOrEmpty(s.Investigator) ? null : "Principal investigator: " + s.Investigator,
+                    string.IsNullOrEmpty(s.InvestigatorAddress) ? null : "Address: " + s.InvestigatorAddress,
+                    string.IsNullOrEmpty(s.InvestigatorEmail) ? null : "Email: " + s.InvestigatorEmail,
+                    string.IsNullOrEmpty(s.Contact) ? null : "Contact person: " + s.Contact,
+                    FixesSentence(s),
+                    double.IsNaN(s.Lat) ? null : "Main location: latitude " + s.Lat.ToString("0.###", CultureInfo.CurrentCulture)
+                        + ", longitude " + s.Lon.ToString("0.###", CultureInfo.CurrentCulture)
+                        + " (one point for the whole study, set by its owner; the animals may travel far from it)",
+                    string.IsNullOrEmpty(s.Citation) ? null : "Citation the study gives: " + s.Citation,
+                }.Where(x => x != null)),
+                s.Objective ?? "");
             ShowChosen();
         }
 
@@ -1058,31 +1154,32 @@ namespace WildlifeTools.OnlineData.Movebank
             _study = s;
             _chosen = null;
             ChooseButton.IsEnabled = true;
-            DetailTitle.Text = s.Name;
-            DetailFacts.Text = string.Join("   ", new[]
-            {
-                string.IsNullOrEmpty(s.Taxa) ? null : s.Taxa,
-                s.Animals >= 0 ? s.Animals.ToString("N0", CultureInfo.CurrentCulture) + " animals" : null,
-                s.Locations >= 0 ? s.Locations.ToString("N0", CultureInfo.CurrentCulture) + " locations" : null,
-                string.IsNullOrEmpty(s.Sensors) ? null : s.Sensors,
-                "License: " + s.LicenseName,
-                "Movebank study " + s.Id,
-            }.Where(x => x != null));
-            DetailFiles.Text = s.Locations < 0 ? "" : "The data file to fetch will be about " + Bytes((long)(s.Locations * 190.0)) + "."
-                + (s.Locations > 2000000 ? " This is a large study: fetching and reading it will take a while." : "");
-            DetailCitation.Text = string.IsNullOrEmpty(s.Citation)
-                ? "The study gives no citation. Ask its owner how to credit it."
-                : "Cite as: " + s.Citation;
-            DetailMore.Text = string.Join(Environment.NewLine, new[]
-            {
-                string.IsNullOrEmpty(s.Investigator) ? null : "Principal investigator: " + s.Investigator,
-                string.IsNullOrEmpty(s.Contact) ? null : "Contact person: " + s.Contact,
-                FixesSentence(s),
-                double.IsNaN(s.Lat) ? null : "Main location: latitude " + s.Lat.ToString("0.###", CultureInfo.CurrentCulture)
-                    + ", longitude " + s.Lon.ToString("0.###", CultureInfo.CurrentCulture)
-                    + " (one point for the whole study, set by its owner; the animals may travel far from it)",
-            }.Where(x => x != null));
-            DetailAbstract.Text = s.Objective ?? "";
+            ShowDetail(
+                s.Name,
+                string.Join("   ", new[]
+                {
+                    string.IsNullOrEmpty(s.Taxa) ? null : s.Taxa,
+                    s.Animals >= 0 ? s.Animals.ToString("N0", CultureInfo.CurrentCulture) + " animals" : null,
+                    s.Locations >= 0 ? s.Locations.ToString("N0", CultureInfo.CurrentCulture) + " locations" : null,
+                    string.IsNullOrEmpty(s.Sensors) ? null : s.Sensors,
+                    "License: " + s.LicenseName,
+                    "Movebank study " + s.Id,
+                }.Where(x => x != null)),
+                s.Locations < 0 ? "" : "The data file to fetch will be about " + Bytes((long)(s.Locations * 190.0)) + "."
+                    + (s.Locations > 2000000 ? " This is a large study: fetching and reading it will take a while." : ""),
+                string.IsNullOrEmpty(s.Citation)
+                    ? "The study gives no citation. Ask its owner how to credit it."
+                    : "Cite as: " + s.Citation,
+                string.Join(Environment.NewLine, new[]
+                {
+                    string.IsNullOrEmpty(s.Investigator) ? null : "Principal investigator: " + s.Investigator,
+                    string.IsNullOrEmpty(s.Contact) ? null : "Contact person: " + s.Contact,
+                    FixesSentence(s),
+                    double.IsNaN(s.Lat) ? null : "Main location: latitude " + s.Lat.ToString("0.###", CultureInfo.CurrentCulture)
+                        + ", longitude " + s.Lon.ToString("0.###", CultureInfo.CurrentCulture)
+                        + " (one point for the whole study, set by its owner; the animals may travel far from it)",
+                }.Where(x => x != null)),
+                s.Objective ?? "");
             if (changed)
             {
                 _terms = 0;

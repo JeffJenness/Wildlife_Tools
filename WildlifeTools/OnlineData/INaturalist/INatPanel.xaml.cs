@@ -112,6 +112,7 @@ namespace WildlifeTools.OnlineData.INaturalist
             TaxonGrid.ItemsSource = _found;
             SpeciesGrid.ItemsSource = _species;
             ChosenList.ItemsSource = _chosen;
+            ReportCopy.Attach(CopyReportButton, LogBox);
             Loaded += OnLoaded;
             Unloaded += (_, _) =>
             {

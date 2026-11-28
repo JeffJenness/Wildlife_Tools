@@ -116,29 +116,26 @@
             <TextBlock x:Name="SearchNote" Style="{StaticResource Note}" VerticalAlignment="Center" />
           </DockPanel>
 
-          <!-- the selected dataset -->
-          <Border DockPanel.Dock="Bottom" Margin="0,8,0,0" Padding="8" BorderThickness="1"
-                  BorderBrush="{DynamicResource {x:Static SystemColors.ActiveBorderBrushKey}}">
-            <DockPanel Height="200">
-              <DockPanel DockPanel.Dock="Top">
-                <Button x:Name="ChooseButton" DockPanel.Dock="Right" Content="Choose this dataset" Height="28" Padding="14,0"
-                        Margin="10,0,0,4" VerticalAlignment="Top" Click="OnChoose" IsEnabled="False"
-                        ToolTipService.ShowOnDisabled="True"
-                        ToolTip="Take the dataset whose details are shown here to tab 2, where you choose what to create and get the data. Nothing is fetched yet. A double-click on a row of the list does the same." />
-                <TextBlock x:Name="DetailTitle" Style="{StaticResource Head}" TextWrapping="Wrap"
-                           Text="Click a dataset in the list to see its details here. Then click Choose this dataset to go on to tab 2." />
-              </DockPanel>
-              <TextBlock x:Name="DetailFacts" DockPanel.Dock="Top" Style="{StaticResource Note}" />
-              <TextBlock x:Name="DetailFiles" DockPanel.Dock="Top" Style="{StaticResource Note}" />
-              <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,6,0,0" Focusable="False">
-                <StackPanel>
-                  <TextBlock x:Name="DetailCitation" TextWrapping="Wrap" />
-                  <TextBlock x:Name="DetailMore" TextWrapping="Wrap" Margin="0,6,0,0" />
-                  <TextBlock x:Name="DetailAbstract" TextWrapping="Wrap" Margin="0,6,0,0" Opacity="0.85" />
-                </StackPanel>
-              </ScrollViewer>
+          <!-- the selected dataset. Its details are ONE read-only box (the code
+               behind fills it, ShowDetail), so that the text can be selected
+               with the mouse and copied, and cannot be changed. -->
+          <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0" Height="218">
+            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+              <Button x:Name="ChooseButton" DockPanel.Dock="Right" Content="Choose this dataset" Height="28" Padding="14,0"
+                      Margin="8,0,0,0" VerticalAlignment="Top" Click="OnChoose" IsEnabled="False"
+                      ToolTipService.ShowOnDisabled="True"
+                      ToolTip="Take the dataset whose details are shown here to tab 2, where you choose what to create and get the data. Nothing is fetched yet. A double-click on a row of the list does the same." />
+              <Button x:Name="CopyDetailButton" DockPanel.Dock="Right" Content="Copy report" Height="28" Padding="14,0"
+                      Margin="8,0,0,0" VerticalAlignment="Top" Click="OnCopyDetail" IsEnabled="False"
+                      ToolTipService.ShowOnDisabled="True"
+                      ToolTip="Copy the details in the box below to the clipboard as text: the title, the species and counts, the license, the citation and the summary. You can also select any part of the text with the mouse and copy it with Ctrl+C. The text cannot be edited." />
+              <TextBlock x:Name="DetailHead" Style="{StaticResource Head}" VerticalAlignment="Center" Margin="0"
+                         Text="Details of the dataset selected in the list" />
             </DockPanel>
-          </Border>
+            <RichTextBox x:Name="DetailBox" IsReadOnly="True" VerticalScrollBarVisibility="Auto">
+              <FlowDocument PagePadding="8,6,8,6" />
+            </RichTextBox>
+          </DockPanel>
 
           <DataGrid x:Name="ResultsGrid" Margin="0,8,0,0" AutoGenerateColumns="False" IsReadOnly="True"
                     CanUserAddRows="False" HeadersVisibility="Column" SelectionMode="Single"
@@ -233,9 +230,13 @@
                       ToolTip="Fetches the dataset's files from the Movebank Data Repository into a folder named after the output, inside Data_Downloads in the project folder, and keeps them there: the data, the reference data about the animals and tags, and the README. It then reads the data and writes the points, the track lines, or both, adds them to the active map, and reports what was written, the dataset's license and how to cite it. Files that are already in the folder at their full size are not fetched again. The work is done by the Movebank Animal Tracks geoprocessing tool, so the run is also recorded in the Geoprocessing History." />
               <Button x:Name="CancelButton" Content="Cancel" Height="30" Padding="14,0" Margin="8,0,0,0"
                       Click="OnCancel" IsEnabled="False" />
+              <Button x:Name="CopyReportButton" Content="Copy report" Height="30" Padding="14,0" Margin="24,0,0,0"
+                      ToolTipService.ShowOnDisabled="True"
+                      ToolTip="Copy the whole report in the box below to the clipboard as text, to paste into a document or a message. You can also select any part of the report with the mouse and copy it with Ctrl+C. The report cannot be edited." />
             </StackPanel>
             <ProgressBar x:Name="Progress" Height="14" Margin="0,10,0,0" Minimum="0" Maximum="100" />
             <TextBlock x:Name="ProgressText" TextWrapping="Wrap" Margin="0,4,0,0" />
+            <!-- the report: read-only, and its text can be selected and copied -->
             <RichTextBox x:Name="LogBox" Height="250" Margin="0,8,0,0" IsReadOnly="True"
                          VerticalScrollBarVisibility="Auto" />
           </StackPanel>

@@ -109,6 +109,7 @@ namespace WildlifeTools.OnlineData.BurnSeverity
             AreaBox.SelectedIndex = 0;
             _filling = false;
             SetProgram("MTBS");
+            ReportCopy.Attach(CopyReportButton, LogBox);
             Loaded += OnLoaded;
             Unloaded += (_, _) =>
             {

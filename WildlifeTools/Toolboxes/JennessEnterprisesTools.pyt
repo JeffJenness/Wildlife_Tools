@@ -615,7 +615,20 @@ class LoCoHStandard(object):
             parameterType="Optional",
             direction="Output")
 
-        return [in_features, k, out_isopleths, out_hulls]
+        individual_field = arcpy.Parameter(
+            displayName="Individual ID field (optional)",
+            name="individual_field",
+            datatype="Field",
+            parameterType="Optional",
+            direction="Input")
+        individual_field.parameterDependencies = [in_features.name]
+        individual_field.filter.list = ["Short", "Long", "BigInteger", "Float",
+                                        "Double", "Text"]
+
+        # The new parameter comes AFTER the outputs on purpose: a script or a
+        # model that calls this tool with its arguments in order keeps working.
+        return [in_features, k, out_isopleths, out_hulls,
+                individual_field]
 
     def isLicensed(self):
         return True
@@ -673,7 +686,8 @@ class LoCoHStandard(object):
                 k=parameters[1].value,
                 out_isopleths=parameters[2].valueAsText,
                 out_hulls=parameters[3].valueAsText or None,
-                messages=messages)
+                messages=messages,
+                individual_field=parameters[4].valueAsText or None)
             # Load the cumulative output into the map with the LoCoH symbology. The
             # individual-hulls output is left to ArcGIS's default single-symbol display.
             if iso_lyrx:
@@ -760,7 +774,20 @@ class LoCoHAdaptive(object):
             parameterType="Optional",
             direction="Output")
 
-        return [in_features, a_method, a_length, out_isopleths, out_hulls]
+        individual_field = arcpy.Parameter(
+            displayName="Individual ID field (optional)",
+            name="individual_field",
+            datatype="Field",
+            parameterType="Optional",
+            direction="Input")
+        individual_field.parameterDependencies = [in_features.name]
+        individual_field.filter.list = ["Short", "Long", "BigInteger", "Float",
+                                        "Double", "Text"]
+
+        # The new parameter comes AFTER the outputs on purpose: a script or a
+        # model that calls this tool with its arguments in order keeps working.
+        return [in_features, a_method, a_length, out_isopleths, out_hulls,
+                individual_field]
 
     def isLicensed(self):
         return True
@@ -836,7 +863,8 @@ class LoCoHAdaptive(object):
                 report_unit=report_unit,
                 out_isopleths=parameters[3].valueAsText,
                 out_hulls=parameters[4].valueAsText or None,
-                messages=messages)
+                messages=messages,
+                individual_field=parameters[5].valueAsText or None)
             if iso_lyrx:
                 try:
                     parameters[3].symbology = iso_lyrx
@@ -921,7 +949,20 @@ class LoCoHFixedSphere(object):
             parameterType="Optional",
             direction="Output")
 
-        return [in_features, r_method, r_radius, out_isopleths, out_hulls]
+        individual_field = arcpy.Parameter(
+            displayName="Individual ID field (optional)",
+            name="individual_field",
+            datatype="Field",
+            parameterType="Optional",
+            direction="Input")
+        individual_field.parameterDependencies = [in_features.name]
+        individual_field.filter.list = ["Short", "Long", "BigInteger", "Float",
+                                        "Double", "Text"]
+
+        # The new parameter comes AFTER the outputs on purpose: a script or a
+        # model that calls this tool with its arguments in order keeps working.
+        return [in_features, r_method, r_radius, out_isopleths, out_hulls,
+                individual_field]
 
     def isLicensed(self):
         return True
@@ -995,7 +1036,8 @@ class LoCoHFixedSphere(object):
                 report_unit=report_unit,
                 out_isopleths=parameters[3].valueAsText,
                 out_hulls=parameters[4].valueAsText or None,
-                messages=messages)
+                messages=messages,
+                individual_field=parameters[5].valueAsText or None)
             if iso_lyrx:
                 try:
                     parameters[3].symbology = iso_lyrx

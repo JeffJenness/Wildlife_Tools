@@ -27,7 +27,8 @@
         </Grid.RowDefinitions>
 
         <!-- ============ controls ============ -->
-        <Grid Grid.Row="0" Margin="0,0,0,8">
+        <StackPanel Grid.Row="0" Margin="0,0,0,8">
+        <Grid>
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="*"/>
@@ -37,7 +38,8 @@
             <StackPanel Grid.Column="0" Orientation="Horizontal">
                 <TextBlock Text="Point features:" VerticalAlignment="Center"/>
                 <ComboBox x:Name="cboLayer" Width="200" Margin="6,0,0,0"
-                          ToolTip="The point feature layers of the active map. A selection on the layer is honored -- select one animal's locations to sweep just that animal."/>
+                          SelectionChanged="OnLayerPicked"
+                          ToolTip="The point feature layers of the active map. The check box below says how many of the layer's points are selected, and whether the sweep uses only those."/>
                 <Button Content="⟳" Padding="6,1" Margin="4,0,10,0"
                         Click="OnRefreshLayers"
                         ToolTip="Re-read the point layers from the active map."/>
@@ -81,6 +83,44 @@
             <Button Grid.Column="3" Content="Close" Padding="14,3"
                     Click="OnClose"/>
         </Grid>
+        <!-- which points: the selected ones, or all of them. The code behind
+             writes the count into the caption and greys the box out while
+             the layer has no selection (RefreshSelectionNote). -->
+        <CheckBox x:Name="chkSelected" Margin="0,7,0,0" IsChecked="False"
+                  IsEnabled="False" HorizontalAlignment="Left"
+                  Content="Use the selected points only (no points are selected in this layer, so all of them are used)"
+                  Checked="OnSelectedOnlyChanged"
+                  Unchecked="OnSelectedOnlyChanged"
+                  ToolTipService.ShowOnDisabled="True"
+                  ToolTip="Checked, the sweep uses only the points that are selected in the layer: select one animal's locations to sweep just that animal. Unchecked, it uses every point of the layer, selected or not. The box can be changed only while the layer has selected points; with none selected, all the points are used. A definition query on the layer is honored either way."/>
+        <!-- one sweep for each individual: the field that names them, and,
+             once a run has individuals to show, which one and which chart -->
+        <StackPanel Orientation="Horizontal" Margin="0,7,0,0">
+            <TextBlock Text="Individual ID field:" VerticalAlignment="Center"/>
+            <ComboBox x:Name="cboIdField" Width="200" Margin="6,0,0,0"
+                      SelectionChanged="OnIdFieldPicked"
+                      ToolTip="When the layer holds the locations of several animals, choose the field that names each point's animal. Run Sweep then makes a separate sweep for each individual, from that individual's points alone: its sweep values and its dashed starting value come from its own number of points and its own distances. The individuals are swept in the order of their IDs, and each can be looked at as soon as it is finished. To sweep only some of them, select their points first. With (none), all the points are swept as one animal."/>
+            <StackPanel x:Name="pnlIndividuals" Orientation="Horizontal"
+                        Visibility="Collapsed">
+                <TextBlock Text="Individual:" VerticalAlignment="Center"
+                           Margin="14,0,0,0"/>
+                <Button x:Name="btnPrev" Content="◀" Padding="6,1"
+                        Margin="6,0,0,0" Click="OnPrevIndividual"
+                        ToolTip="Show the individual before this one."/>
+                <ComboBox x:Name="cboIndividual" Width="200" Margin="3,0,3,0"
+                          SelectionChanged="OnIndividualPicked"
+                          ToolTip="The individuals swept so far, each with its number of points. Pick one to see its chart. While a run is going, the list grows as each individual is finished."/>
+                <Button x:Name="btnNext" Content="▶" Padding="6,1"
+                        Click="OnNextIndividual"
+                        ToolTip="Show the individual after this one."/>
+                <TextBlock Text="Chart:" VerticalAlignment="Center"
+                           Margin="14,0,0,0"/>
+                <ComboBox x:Name="cboChart" Width="236" Margin="6,0,0,0"
+                          SelectionChanged="OnChartKindPicked"
+                          ToolTip="This individual: the usual chart of one individual, its 50, 75 and 95 percent isopleth areas against the parameter. All individuals: one line for every individual, all for the same isopleth, to judge whether one parameter value would serve all the animals. The individual picked at the left is drawn heavy and in color, the others thin and grey, each with a dot at its own starting value. That chart has logarithmic axes, because the individuals' sweeps differ widely."/>
+            </StackPanel>
+        </StackPanel>
+        </StackPanel>
 
         <!-- ============ chart ============ -->
         <Border Grid.Row="1" BorderBrush="#66000000" BorderThickness="1"

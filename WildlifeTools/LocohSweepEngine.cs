@@ -44,8 +44,31 @@ namespace WildlifeTools
     internal sealed class LocohSweepResult
     {
         public string LayerName = "";
+        /// <summary>The individual this sweep is of, when the run was made
+        /// with an Individual ID field; null for a sweep of a whole layer
+        /// (or of its selection).</summary>
+        public string Individual;
         public string Method = "k";            // "k" / "a" / "r"
         public int N;
+        /// <summary>True when the sweep used only the layer's selected
+        /// points; false when it used all of them (none were selected, or
+        /// the user chose all).</summary>
+        public bool UsedSelection;
+        /// <summary>How many of the layer's features were selected when the
+        /// sweep began (0 when none).</summary>
+        public long SelectedInLayer;
+
+        /// <summary>"412 selected points", "3,200 points", or "3,200 points
+        /// (all the points of the layer; 412 are selected)": which points
+        /// the sweep used, for the status line.</summary>
+        public string PointsPhrase =>
+            UsedSelection
+                ? N.ToString("N0") + " selected points"
+                : SelectedInLayer > 0
+                    ? N.ToString("N0") + " points (all the points of the " +
+                      "layer; " + SelectedInLayer.ToString("N0") +
+                      (SelectedInLayer == 1 ? " is" : " are") + " selected)"
+                    : N.ToString("N0") + " points";
         public bool GeographicInput;
         public double HeuristicParam;          // in DISPLAY units (k, or meters)
         public string HeuristicLabel = "";
@@ -77,35 +100,26 @@ namespace WildlifeTools
         // -----------------------------------------------------------------
         //  public entry
         // -----------------------------------------------------------------
+        /// <param name="selectedOnly">True (the rule of the geoprocessing
+        /// tools): a layer with selected points is swept on those points
+        /// alone. False: every point of the layer is used, selected or not.
+        /// A layer with no selection is swept whole either way, and its
+        /// definition query is honored either way.</param>
         public static LocohSweepResult Run(FeatureLayer lyr, string method,
             int nSteps, Action<int, int, string> progress,
-            CancellationToken ct)
+            CancellationToken ct, bool selectedOnly = true)
         {
             nSteps = Math.Max(4, Math.Min(nSteps, 40));
             var result = new LocohSweepResult
             { LayerName = lyr.Name, Method = method };
 
-            // ---- read the (selected) points --------------------------------
-            var raw = new List<MapPoint>();
-            bool selected = false;
-            using (var sel = lyr.GetSelection())
-            {
-                var ids = sel.GetObjectIDs();
-                var qf = new QueryFilter();
-                if (ids != null && ids.Count > 0)
-                { qf.ObjectIDs = ids.ToList(); selected = true; }
-                using (var cur = lyr.Search(qf))
-                    while (cur.MoveNext())
-                        using (var f = (Feature)cur.Current)
-                        {
-                            if (f.GetShape() is MapPoint mp && !mp.IsEmpty)
-                                raw.Add((MapPoint)mp.Clone());
-                            else if (f.GetShape() is Multipoint mpt
-                                     && !mpt.IsEmpty)
-                                foreach (var p in mpt.Points)
-                                    raw.Add((MapPoint)p.Clone());
-                        }
-            }
+            // ---- read the points: the selected ones, or all ----------------
+            PointsRead read = ReadPoints(lyr, null, selectedOnly);
+            var raw = read.Groups.Count > 0 ? read.Groups[0].Points
+                                            : new List<MapPoint>();
+            bool selected = read.UsedSelection;
+            result.SelectedInLayer = read.SelectedInLayer;
+            result.UsedSelection = selected;
             if (selected) result.LayerName += " (selection)";
             if (raw.Count < 5)
                 throw new InvalidOperationException(
@@ -117,7 +131,227 @@ namespace WildlifeTools
                 ?? lyr.GetSpatialReference()
                 ?? throw new InvalidOperationException(
                     "The layer has no coordinate system.");
+            Sweep(raw, sr, result, method, nSteps, progress, ct);
+            return result;
+        }
 
+        // -----------------------------------------------------------------
+        //  one sweep for each individual
+        // -----------------------------------------------------------------
+        /// <summary>
+        /// The same analysis made separately for each individual named by
+        /// <paramref name="idField"/>: each is swept on its own points, with
+        /// sweep values and a starting heuristic that come from those points
+        /// alone (k up to ITS number of points, a up to ITS greatest
+        /// distance, r from ITS nearest-neighbor distances), exactly as if
+        /// its points were a layer of their own.
+        ///
+        /// <paramref name="set"/> is filled as the run goes: its header
+        /// first, then the individuals in the order of their IDs, each
+        /// handed to <paramref name="individualDone"/> the moment it is
+        /// finished (on this thread, the MCT), so the window can show the
+        /// first ones while the rest are swept and keeps them when the run
+        /// is cancelled. An individual that cannot be swept (fewer than 5
+        /// points, all its points in one place or in a line) is listed in
+        /// set.LeftOut with the reason, and the others go on.
+        /// </summary>
+        public static void RunByIndividual(FeatureLayer lyr, string method,
+            int nSteps, string idField, LocohSweepSet set,
+            Action<int, int, string> progress, CancellationToken ct,
+            bool selectedOnly, Action<LocohSweepResult> individualDone)
+        {
+            nSteps = Math.Max(4, Math.Min(nSteps, 40));
+            PointsRead read = ReadPoints(lyr, idField, selectedOnly);
+            set.LayerName = lyr.Name +
+                (read.UsedSelection ? " (selection)" : "");
+            set.Method = method;
+            set.FieldName = idField;
+            set.UsedSelection = read.UsedSelection;
+            set.SelectedInLayer = read.SelectedInLayer;
+            set.WithoutId = read.WithoutId;
+            set.IndividualsFound = read.Groups.Count;
+            if (read.Groups.Count == 0)
+                throw new InvalidOperationException(
+                    "No point" +
+                    (read.UsedSelection ? " of the selection" : "") +
+                    " has a value in the field '" + idField + "'.");
+            var layerSr = lyr.GetSpatialReference();
+
+            // progress in ten-thousandths of all the work, each individual's
+            // share in proportion to its points
+            const int Units = 10000;
+            double all = read.Groups.Sum(g => (double)g.Points.Count);
+            double before = 0;
+            for (int gi = 0; gi < read.Groups.Count; gi++)
+            {
+                ct.ThrowIfCancellationRequested();
+                LocohPointGroup g = read.Groups[gi];
+                double share = g.Points.Count;
+                double start = before;
+                before += share;
+                string who = "\"" + g.Label + "\" (" +
+                    (gi + 1).ToString("N0") + " of " +
+                    read.Groups.Count.ToString("N0") + ")";
+                if (g.Points.Count < 5)
+                {
+                    set.LeftOut.Add(new LocohLeftOut
+                    {
+                        Label = g.Label, N = g.Points.Count,
+                        Reason = "a sweep needs at least 5 points",
+                    });
+                    continue;
+                }
+                var r = new LocohSweepResult
+                {
+                    LayerName = set.LayerName, Method = method,
+                    Individual = g.Label,
+                    UsedSelection = read.UsedSelection,
+                    SelectedInLayer = read.SelectedInLayer,
+                };
+                try
+                {
+                    var sr = g.Points[0].SpatialReference ?? layerSr
+                        ?? throw new InvalidOperationException(
+                            "The layer has no coordinate system.");
+                    Sweep(g.Points, sr, r, method, nSteps,
+                        (done, total, label) => progress?.Invoke(
+                            (int)Math.Min(Units, Math.Round(
+                                (start + share * done / Math.Max(total, 1))
+                                / all * Units)),
+                            Units, who + " — " + label), ct);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    // this individual's points allow no sweep: the others go on
+                    set.LeftOut.Add(new LocohLeftOut
+                    { Label = g.Label, N = g.Points.Count, Reason = ex.Message });
+                    continue;
+                }
+                set.Individuals.Add(r);
+                individualDone?.Invoke(r);
+            }
+            if (set.Individuals.Count == 0)
+                throw new InvalidOperationException(
+                    "None of the " + read.Groups.Count.ToString("N0") +
+                    " individuals could be swept. The first: " +
+                    set.LeftOut[0] + ".");
+            progress?.Invoke(Units, Units, "Done.");
+        }
+
+        // -----------------------------------------------------------------
+        //  reading
+        // -----------------------------------------------------------------
+        /// <summary>The points of one individual (or of the whole layer,
+        /// when no ID field is given: then Label is null).</summary>
+        private sealed class LocohPointGroup
+        {
+            public string Label;
+            public double? Number;      // the ID's value, for a numeric field
+            public readonly List<MapPoint> Points = new List<MapPoint>();
+        }
+
+        private sealed class PointsRead
+        {
+            public readonly List<LocohPointGroup> Groups =
+                new List<LocohPointGroup>();
+            public bool UsedSelection;
+            public long SelectedInLayer;
+            public long WithoutId;
+        }
+
+        /// <summary>Reads the layer's points: the selected ones when
+        /// <paramref name="selectedOnly"/> and the layer has a selection,
+        /// else all (the layer's definition query is honored either way).
+        /// Without an ID field they are one group. With one they are a group
+        /// for each individual, in the order of the IDs
+        /// (<see cref="LocohIndividuals"/>); a point whose ID names no
+        /// individual is counted in WithoutId and left out. Every point of a
+        /// multipoint feature is read, each with its feature's ID.</summary>
+        private static PointsRead ReadPoints(FeatureLayer lyr, string idField,
+            bool selectedOnly)
+        {
+            var read = new PointsRead();
+            var byLabel = new Dictionary<string, LocohPointGroup>(
+                StringComparer.Ordinal);
+            LocohPointGroup whole = null;
+            if (idField == null)
+            {
+                whole = new LocohPointGroup();
+                read.Groups.Add(whole);
+            }
+            using (var sel = lyr.GetSelection())
+            {
+                var ids = sel.GetObjectIDs();
+                var qf = new QueryFilter();
+                read.SelectedInLayer = ids?.Count ?? 0;
+                if (selectedOnly && ids != null && ids.Count > 0)
+                { qf.ObjectIDs = ids.ToList(); read.UsedSelection = true; }
+                using (var cur = lyr.Search(qf))
+                {
+                    int fi = -1;
+                    if (idField != null)
+                    {
+                        fi = cur.FindField(idField);
+                        if (fi < 0)
+                            throw new InvalidOperationException(
+                                "The layer has no field named '" + idField +
+                                "'.");
+                    }
+                    while (cur.MoveNext())
+                        using (var f = (Feature)cur.Current)
+                        {
+                            LocohPointGroup g = whole;
+                            if (g == null)
+                            {
+                                object value = f[fi];
+                                string label = LocohIndividuals.Label(value);
+                                if (label != null &&
+                                    !byLabel.TryGetValue(label, out g))
+                                {
+                                    g = new LocohPointGroup { Label = label };
+                                    if (LocohIndividuals.IsNumber(value))
+                                        g.Number = Convert.ToDouble(value,
+                                            CultureInfo.InvariantCulture);
+                                    byLabel.Add(label, g);
+                                    read.Groups.Add(g);
+                                }
+                            }
+                            var shape = f.GetShape();
+                            if (shape is MapPoint mp && !mp.IsEmpty)
+                            {
+                                if (g == null) read.WithoutId++;
+                                else g.Points.Add((MapPoint)mp.Clone());
+                            }
+                            else if (shape is Multipoint mpt && !mpt.IsEmpty)
+                                foreach (var p in mpt.Points)
+                                {
+                                    if (g == null) read.WithoutId++;
+                                    else g.Points.Add((MapPoint)p.Clone());
+                                }
+                        }
+                }
+            }
+            if (idField != null)
+            {
+                // an individual all of whose features are empty is no individual
+                read.Groups.RemoveAll(g => g.Points.Count == 0);
+                read.Groups.Sort((a, b) => LocohIndividuals.Compare(
+                    a.Label, a.Number, b.Label, b.Number));
+            }
+            return read;
+        }
+
+        // -----------------------------------------------------------------
+        //  the sweep of one set of points
+        // -----------------------------------------------------------------
+        /// <summary>Sweeps one set of points (a whole layer, a selection, or
+        /// one individual) and fills <paramref name="result"/>. The points
+        /// are in <paramref name="sr"/>; geographic ones are projected here,
+        /// in place, to an equal-area projection centered on these points.</summary>
+        private static void Sweep(List<MapPoint> raw, SpatialReference sr,
+            LocohSweepResult result, string method, int nSteps,
+            Action<int, int, string> progress, CancellationToken ct)
+        {
             // ---- working space: geographic data go to a data-centered LAEA
             //      so hull areas are equal-area-true; projected data stay in
             //      their own SR with a meters-per-unit factor
@@ -369,7 +603,6 @@ namespace WildlifeTools
                     "points in degenerate (collinear/duplicate) hulls; " +
                     "those points are omitted from the 95% curve.";
             progress?.Invoke(total, total, "Done.");
-            return result;
         }
 
         // -----------------------------------------------------------------

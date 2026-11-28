@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Checks the "Copy report" button of the Online Data windows, the
+       read-only details box of the Movebank Animal Tracks window, and the
+       captions of the LoCoH Parameter Explorer's selection check box, from
+       the BUILT add-in DLL, without ArcGIS Pro. No request is sent to any
+       service, no account is signed in, and the clipboard is not touched.
+       Build the add-in first (Release); see the top of Program.cs. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>disable</Nullable>
+    <RootNamespace>ReportCopyTest</RootNamespace>
+  </PropertyGroup>
+</Project>

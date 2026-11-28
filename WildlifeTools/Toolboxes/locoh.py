@@ -90,11 +90,125 @@ def read_points(in_features):
 
 
 # ---------------------------------------------------------------------------
+# One analysis for each individual (the optional Individual ID field)
+# ---------------------------------------------------------------------------
+class _Unusable(arcpy.ExecuteError):
+    """A set of points from which the analysis cannot be made: too few points,
+    k greater than their number, no hull that is a polygon. For a whole layer
+    it stops the tool with its message, as before. For one individual of
+    several, that individual is left out with a warning and the others go on."""
+
+
+class _Individual(object):
+    """The points of one individual: the value of the ID field (None when the
+    layer is analysed as a whole), that value as text, and the coordinates."""
+    __slots__ = ("value", "label", "xy")
+
+    def __init__(self, value, label, xy):
+        self.value, self.label, self.xy = value, label, xy
+
+
+def _id_key(value):
+    """(key, label) for one value of the Individual ID field, or (None, None)
+    for a value that names no individual: null, blank text, not a number.
+
+    Text is compared without the spaces around it, and exactly otherwise
+    ('Owl 7' and 'owl 7' are two individuals, as they are to a query)."""
+    if value is None:
+        return None, None
+    if isinstance(value, str):
+        text = value.strip()
+        return (text, text) if text else (None, None)
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return None, None
+        return value, (str(int(value)) if value == int(value) else repr(value))
+    if isinstance(value, int):
+        return value, str(value)
+    text = str(value).strip()                  # a date, a GUID
+    return (text, text) if text else (None, None)
+
+
+def _id_order(key):
+    """Sort key for the individuals: numbers by value; text without regard to
+    case, and with the digits in it read as numbers (Owl_2 before Owl_10)."""
+    if not isinstance(key, str):
+        return (0, key)
+    import re
+    parts = re.split(r"(\d+)", key)            # text, digits, text, ... always in that order
+    return (1, [int(p) if i % 2 else p.lower() for i, p in enumerate(parts)], key)
+
+
+def _find_field(in_features, name):
+    """The field of in_features with this name (any case), or an ExecuteError."""
+    wanted = str(name).strip().lower()
+    for f in arcpy.ListFields(in_features):
+        if f.name.lower() == wanted:
+            return f
+    raise arcpy.ExecuteError(
+        "The Individual ID field '{}' is not a field of the input point features.".format(name))
+
+
+def read_individuals(in_features, individual_field):
+    """Read the points of in_features, one set for each value of individual_field.
+
+    Returns (individuals, spatial_reference, is_geographic, n_without_id, field).
+    individuals is a list of _Individual in the order of their IDs. Points
+    whose ID is null or blank belong to no individual: they are counted in
+    n_without_id and left out. Every point of a multipoint feature is read,
+    each with its feature's ID.
+    """
+    desc = arcpy.Describe(in_features)
+    sr = desc.spatialReference
+    is_geographic = (sr is not None and sr.type == "Geographic")
+    field = _find_field(in_features, individual_field)
+
+    coords, labels, without = {}, {}, 0
+    with arcpy.da.SearchCursor(in_features, ["SHAPE@XY", field.name],
+                               explode_to_points=True) as cur:
+        for xy, value in cur:
+            if xy is None or xy[0] is None or xy[1] is None:
+                continue
+            key, label = _id_key(value)
+            if key is None:
+                without += 1
+                continue
+            coords.setdefault(key, []).append((xy[0], xy[1]))
+            labels[key] = label
+    individuals = [_Individual(key, labels[key], np.asarray(coords[key], dtype=float))
+                   for key in sorted(coords, key=_id_order)]
+    return individuals, sr, is_geographic, without, field
+
+
+class _OneIndividualMessages(object):
+    """The messages object handed to the hull builders while one individual of
+    several is analysed: their progress lines are dropped (thirty individuals
+    would write hundreds of them), and a warning is passed on with the
+    individual's name in front of it."""
+
+    def __init__(self, messages, label):
+        self._messages, self._label = messages, label
+
+    def addMessage(self, text):
+        pass
+
+    def addWarningMessage(self, text):
+        if self._messages is not None:
+            self._messages.addWarningMessage('"{}": {}'.format(self._label, text))
+
+    def addErrorMessage(self, text):
+        self.addWarningMessage(text)
+
+
+# ---------------------------------------------------------------------------
 # Progress (determinate; standing rule)
 # ---------------------------------------------------------------------------
+_PROGRESS_PREFIX = ""      # the individual being analysed, when there are several
+
+
 def _prog_start(label, total):
     try:
-        arcpy.SetProgressor("step", label, 0, max(int(total), 1), 1)
+        arcpy.SetProgressor("step", _PROGRESS_PREFIX + label, 0, max(int(total), 1), 1)
     except Exception:
         pass
 
@@ -314,19 +428,36 @@ def _clean_sr(sr):
         return sr
 
 
+def _target_type(field_def, shp):
+    """(type, length) of a field in the target format. A shapefile has no
+    64-bit integer field: there a BIGINTEGER is written as text, which keeps
+    every digit (a DOUBLE would not)."""
+    ftype = field_def[1]
+    length = field_def[3] if len(field_def) > 3 else None
+    if ftype == "BIGINTEGER" and shp:
+        return "TEXT", 20
+    if ftype == "TEXT":
+        return "TEXT", min(int(length or 255), 254) if shp else int(length or 255)
+    return ftype, None
+
+
 def _create_polygon_fc(out_path, sr, field_defs):
     out_ws, out_name = os.path.split(out_path)
     arcpy.management.CreateFeatureclass(out_ws, out_name, "POLYGON",
                                         spatial_reference=_clean_sr(sr))
     shp = _is_shapefile(out_path)
     # one AddFields call, not one AddField per field (standing rule)
-    arcpy.management.AddFields(out_path, [
-        [shp_name if shp else gdb_name, ftype, "", "", "", ""]
-        for gdb_name, ftype, shp_name in field_defs])
+    rows = []
+    for fd in field_defs:
+        ftype, length = _target_type(fd, shp)
+        rows.append([fd[2] if shp else fd[0], ftype, "", length or "", "", ""])
+    arcpy.management.AddFields(out_path, rows)
     if shp:
         # Shapefiles are created with a default "Id" field; drop it now that our own
         # fields exist (a shapefile must always retain at least one attribute field).
-        if any(f.name.lower() == "id" for f in arcpy.ListFields(out_path)):
+        # (Not when "Id" is one of our own: the user's Individual ID field.)
+        ours = {fd[2].lower() for fd in field_defs}
+        if "id" not in ours and any(f.name.lower() == "id" for f in arcpy.ListFields(out_path)):
             arcpy.management.DeleteField(out_path, "Id")
     return out_path
 
@@ -334,15 +465,71 @@ def _create_polygon_fc(out_path, sr, field_defs):
 def _write_rows(out_path, rows, field_defs):
     """rows: iterable of (geometry, value1, value2, ...) matching field_defs order.
 
-    LONG fields are cast to int; other numeric values are written as-is.
+    LONG and BIGINTEGER fields are cast to int and TEXT fields to text (cut to
+    the field's length); other numeric values are written as-is.
     """
+    shp = _is_shapefile(out_path)
     names = _field_names(out_path, field_defs)
+    kinds = [_target_type(fd, shp) for fd in field_defs]
+
+    def cast(value, kind):
+        ftype, length = kind
+        if ftype in ("LONG", "BIGINTEGER"):
+            return int(value)
+        if ftype == "TEXT":
+            text = value if isinstance(value, str) else str(value)
+            return text[:length] if length else text
+        return value
+
     with arcpy.da.InsertCursor(out_path, ["SHAPE@"] + names) as cur:
         for row in rows:
-            geom = row[0]
-            vals = [int(v) if fd[1] == "LONG" else v
-                    for v, fd in zip(row[1:], field_defs)]
-            cur.insertRow([geom] + vals)
+            cur.insertRow([row[0]] + [cast(v, kind) for v, kind in zip(row[1:], kinds)])
+
+
+# Names an Individual ID field may not take in the output: the tool's own
+# fields in both spellings, and the fields every feature class has.
+_RESERVED_FIELD_NAMES = {
+    "area", "point_count", "point_cnt", "point_proportion", "point_prop", "pts_per_sqkm",
+    "pts_sqkm", "adaptive_cumulative_dist", "cum_dist", "sphere_point_count", "sphere_pts",
+    "shape", "shape_length", "shape_area", "objectid", "fid", "oid",
+}
+
+
+def _id_field_def(field, individuals):
+    """Definition of the output's copy of the Individual ID field, in the form
+    of the *_FIELDS lists with a length added: (geodatabase name, type,
+    shapefile name, length).
+
+    The field keeps the input field's name, so the output joins and queries
+    on the same name as the input, unless that name is one of the tool's own:
+    then "_ID" is added. Whole numbers stay whole numbers (64-bit ones too),
+    decimal numbers stay DOUBLE, and everything else is text as long as the
+    longest ID.
+    """
+    import re
+    name = re.sub(r"[^0-9A-Za-z_]", "_", field.name.split(".")[-1]) or "Individual"
+    if name[0].isdigit():
+        name = "F" + name
+    gdb_name = name[:60]
+    if gdb_name.lower() in _RESERVED_FIELD_NAMES:
+        gdb_name += "_ID"
+    shp_name = gdb_name[:10]
+    if shp_name.lower() in _RESERVED_FIELD_NAMES:
+        shp_name = gdb_name[:7] + "_ID"
+    kind = (field.type or "").lower()
+    if kind in ("smallinteger", "integer", "oid"):
+        return (gdb_name, "LONG", shp_name, None)
+    if kind == "biginteger":
+        return (gdb_name, "BIGINTEGER", shp_name, None)
+    if kind in ("single", "double"):
+        return (gdb_name, "DOUBLE", shp_name, None)
+    longest = max([len(i.label) for i in individuals] + [1])
+    return (gdb_name, "TEXT", shp_name, longest)
+
+
+def _id_value(individual, id_def):
+    """The individual's ID as it is written to the output field."""
+    return individual.label if id_def[1] == "TEXT" else individual.value
 
 
 # ---------------------------------------------------------------------------
@@ -388,19 +575,68 @@ _ENTITY_HULLS = ("Individual Local Convex Hull (LoCoH) hulls, one per input poin
                  "built from that point's local neighbourhood.")
 
 
-def _apply_field_metadata(out_path, field_defs, is_isopleth):
+def _apply_field_metadata(out_path, field_defs, is_isopleth, group=None):
     """Write entity + per-field descriptions onto a LoCoH output (handles shapefile
-    short field names)."""
+    short field names). `group` is the _Group of a run made for each individual,
+    whose ID field is described and whose counts are of one individual's points."""
     names = _field_names(out_path, field_defs)
-    fields = [{"name": actual, "description": _FIELD_DESCRIPTIONS[gdb_name]}
-              for (gdb_name, _t, _s), actual in zip(field_defs, names)
-              if gdb_name in _FIELD_DESCRIPTIONS]
-    tmeta.set_entity_and_fields(
-        out_path, entity=(_ENTITY_ISOPLETH if is_isopleth else _ENTITY_HULLS),
-        fields=fields)
+    descriptions = dict(_FIELD_DESCRIPTIONS)
+    entity = _ENTITY_ISOPLETH if is_isopleth else _ENTITY_HULLS
+    if group is not None:
+        descriptions[group.id_def[0]] = (
+            "The individual this polygon belongs to: the value of the field '{}' of the "
+            "input points from which it was built.".format(group.field_name))
+        descriptions["Point_Count"] = (
+            "Number of the individual's points enclosed by this polygon: the cumulative "
+            "count for isopleths, or the hull's own neighbour count for individual hulls.")
+        descriptions["Point_Proportion"] = (
+            "Proportion of the individual's points enclosed (Point_Count divided by the "
+            "number of points of that individual).")
+        entity += (" The analysis was made separately for each individual, and each "
+                   "polygon belongs to one individual.")
+    fields = [{"name": actual, "description": descriptions[fd[0]]}
+              for fd, actual in zip(field_defs, names) if fd[0] in descriptions]
+    tmeta.set_entity_and_fields(out_path, entity=entity, fields=fields)
 
 
-def write_metadata(out_path, in_base_name, k, n_points, is_geographic, individual_hulls, is_isopleth):
+class _Group(object):
+    """What a run made for each individual has to say in its outputs."""
+
+    def __init__(self, field_name, id_def, analysed, left_out, without_id):
+        self.field_name = field_name    # the Individual ID field of the input
+        self.id_def = id_def            # its copy in the output (_id_field_def)
+        self.analysed = analysed        # number of individuals analysed
+        self.left_out = left_out        # number that could not be analysed
+        self.without_id = without_id    # points with no value in the field
+
+    def defs(self, field_defs):
+        """The output's fields: the ID first, then the tool's own."""
+        return [self.id_def] + [tuple(fd) for fd in field_defs]
+
+    def sentence(self):
+        """For the Description of the outputs."""
+        s = (" The analysis was made separately for each of {:,} individuals named by the "
+             "field '{}' of the input points. The field '{}' of each polygon names its "
+             "individual, and its point count and point proportion are of that "
+             "individual's own points.").format(self.analysed, self.field_name, self.id_def[0])
+        if self.left_out:
+            s += (" {:,} individual(s) were left out because the analysis could not be made "
+                  "from their points (see the messages of the run).").format(self.left_out)
+        if self.without_id:
+            s += " {:,} point(s) with no value in that field were left out.".format(self.without_id)
+        return s
+
+
+def _range_text(values, unit):
+    """'1,234.50 Meters' for one value, '900.00 to 1,234.50 Meters' for several."""
+    lo, hi = min(values), max(values)
+    if abs(hi - lo) < 0.005:
+        return "{:,.2f} {}".format(lo, unit)
+    return "{:,.2f} to {:,.2f} {}".format(lo, hi, unit)
+
+
+def write_metadata(out_path, in_base_name, k, n_points, is_geographic, individual_hulls, is_isopleth,
+                   group=None):
     coord_kind = "geographic" if is_geographic else "projected"
     method = "Haversine (spherical) formula" if is_geographic else "planar (Euclidean) distance"
     product = ("dissolved cumulative isopleth polygons" if is_isopleth
@@ -425,21 +661,32 @@ def write_metadata(out_path, in_base_name, k, n_points, is_geographic, individua
     ).format(product=product, base=in_base_name, coord=coord_kind, method=method,
              k=k, km1=k - 1, n=n_points,
              hulls=("also created" if individual_hulls else "not created"))
-
-    _apply_field_metadata(out_path, STANDARD_FIELDS, is_isopleth)
+    if group is not None:
+        description += group.sentence()
+        _apply_field_metadata(out_path, group.defs(STANDARD_FIELDS), is_isopleth, group)
+    else:
+        _apply_field_metadata(out_path, STANDARD_FIELDS, is_isopleth)
     _apply_metadata(out_path, summary, description)
 
 
 def write_metadata_adaptive(out_path, in_base_name, a_report, report_unit, used_max,
-                            n_points, is_geographic, individual_hulls, is_isopleth):
+                            n_points, is_geographic, individual_hulls, is_isopleth,
+                            group=None, a_values=None):
+    """a_values: for a run made for each individual with the automatic length,
+    every individual's own length in the reporting unit."""
     coord_kind = "geographic" if is_geographic else "projected"
     method = ("Haversine (spherical) formula" if is_geographic
               else "planar distance converted to meters")
     product = ("dissolved cumulative isopleth polygons" if is_isopleth
                else "individual local convex hulls")
-    a_phrase = ("set automatically to the maximum distance between any pair of points "
-                "({a:,.2f} {unit})" if used_max
-                else "specified as {a:,.2f} {unit}").format(a=a_report, unit=report_unit)
+    if group is not None and used_max:
+        a_phrase = ("set automatically, for each individual, to the maximum distance between "
+                    "any pair of that individual's points ({})").format(
+                        _range_text(a_values or [a_report], report_unit))
+    else:
+        a_phrase = ("set automatically to the maximum distance between any pair of points "
+                    "({a:,.2f} {unit})" if used_max
+                    else "specified as {a:,.2f} {unit}").format(a=a_report, unit=report_unit)
 
     summary = (
         'Adaptive (a-) Local Convex Hulls, calculated according to methods described by '
@@ -461,8 +708,11 @@ def write_metadata_adaptive(out_path, in_base_name, a_report, report_unit, used_
     ).format(product=product, a_phrase=a_phrase, base=in_base_name, coord=coord_kind,
              method=method, n=n_points, unit=report_unit,
              hulls=("also created" if individual_hulls else "not created"))
-
-    _apply_field_metadata(out_path, ADAPTIVE_FIELDS, is_isopleth)
+    if group is not None:
+        description += group.sentence()
+        _apply_field_metadata(out_path, group.defs(ADAPTIVE_FIELDS), is_isopleth, group)
+    else:
+        _apply_field_metadata(out_path, ADAPTIVE_FIELDS, is_isopleth)
     _apply_metadata(out_path, summary, description)
 
 
@@ -590,76 +840,202 @@ def _reproject_in_place(fc, src_sr, messages=None):
 
 
 # ---------------------------------------------------------------------------
-# Entry point
+# The run shared by the three variants
 # ---------------------------------------------------------------------------
-def run_locoh_standard(in_features, k, out_isopleths, out_hulls=None, messages=None):
+def _run(variant, in_features, individual_field, out_isopleths, out_hulls, messages,
+         field_defs, analyse, write_meta):
+    """Read the points, analyse them, and write the outputs: as one set, or,
+    with an Individual ID field, as one set for each individual.
+
+    analyse(xy, sr, is_geographic, dist_mpu, messages, say) returns
+        (iso_rows, hull_rows, facts). iso_rows are the cumulative isopleths,
+        largest first; hull_rows the individual hulls; each row is (geometry,
+        Area, Point_Count, Point_Proportion, ...) in the order of field_defs.
+        facts is what the metadata needs to know of this analysis, with an
+        optional "note" for the message line of an individual. It raises
+        _Unusable when the analysis cannot be made from these points.
+    write_meta(out_path, is_isopleth, hulls_made, in_base, n_points,
+        is_geographic, facts_list, group) writes an output's metadata.
+
+    Returns the path of the isopleths' layer file, or None.
+    """
+    global _PROGRESS_PREFIX
+
     def log(msg):
         if messages is not None:
             messages.addMessage(msg)
 
-    k = int(k)
-    xy, sr, is_geographic = read_points(in_features)
-    n = xy.shape[0]
-    dist_mpu = None if is_geographic else float(sr.metersPerUnit)
-    if n == 0:
-        raise arcpy.ExecuteError("Input contains no non-empty point features.")
-    if k < 3:
-        raise arcpy.ExecuteError("Number of nearest neighbours (k) must be at least 3.")
-    if k > n:
+    def warn(msg):
+        if messages is not None:
+            messages.addWarningMessage(msg)
+
+    grouped = bool(individual_field)
+    without, field = 0, None
+    if grouped:
+        individuals, sr, is_geographic, without, field = read_individuals(
+            in_features, individual_field)
+    else:
+        xy, sr, is_geographic = read_points(in_features)
+        individuals = [_Individual(None, None, xy)] if xy.shape[0] else []
+    n_read = sum(ind.xy.shape[0] for ind in individuals)
+    if n_read == 0:
         raise arcpy.ExecuteError(
-            "k ({}) cannot exceed the number of points ({}).".format(k, n))
+            "Input contains no non-empty point features."
+            + (" (No point has a value in the field '{}'.)".format(field.name) if grouped else ""))
+    dist_mpu = None if is_geographic else float(sr.metersPerUnit)
+    kind = "geographic" if is_geographic else "projected"
+    if grouped:
+        log("Read {:,} points of {:,} individuals, named by the field '{}' ({} coordinate "
+            "system). The analysis is made separately for each individual.".format(
+                n_read, len(individuals), field.name, kind))
+        if without:
+            warn("{:,} point(s) have no value in the field '{}' and were left out.".format(
+                without, field.name))
+    else:
+        log("Read {:,} points ({} coordinate system).".format(n_read, kind))
 
-    log("Read {:,} points ({} coordinate system).".format(
-        n, "geographic" if is_geographic else "projected"))
+    done = []                  # (individual, iso_rows, hull_rows, facts)
+    left_out = 0
+    try:
+        for number, ind in enumerate(individuals, start=1):
+            if not grouped:
+                done.append((ind,) + tuple(analyse(ind.xy, sr, is_geographic, dist_mpu,
+                                                   messages, log)))
+                continue
+            n_i = ind.xy.shape[0]
+            _PROGRESS_PREFIX = '"{}" ({:,} of {:,}): '.format(ind.label, number, len(individuals))
+            try:
+                if n_i < 3:
+                    raise _Unusable("a hull needs at least 3 points.")
+                iso_rows, hull_rows, facts = analyse(
+                    ind.xy, sr, is_geographic, dist_mpu,
+                    _OneIndividualMessages(messages, ind.label), lambda _msg: None)
+            except _Unusable as e:
+                left_out += 1
+                warn('Individual "{}" ({:,} point{}) was left out: {}'.format(
+                    ind.label, n_i, "" if n_i == 1 else "s", e))
+                continue
+            done.append((ind, iso_rows, hull_rows, facts))
+            log('  {:,} of {:,}: "{}", {:,} points, {:,} isopleths{}.'.format(
+                number, len(individuals), ind.label, n_i, len(iso_rows), facts.get("note", "")))
+    finally:
+        _PROGRESS_PREFIX = ""
+    if not done:
+        raise arcpy.ExecuteError(
+            "None of the {:,} individuals could be analysed. The warnings above say why "
+            "each was left out.".format(len(individuals)))
 
-    log("Pass 1: building local convex hulls...")
-    hulls_sorted, areas_sorted = build_local_hulls(xy, k, sr, is_geographic, messages)
-    if not hulls_sorted:
-        raise arcpy.ExecuteError("No valid convex hulls could be built from the input.")
+    group, defs = None, field_defs
+    if grouped:
+        group = _Group(field.name, _id_field_def(field, [d[0] for d in done]),
+                       len(done), left_out, without)
+        defs = group.defs(field_defs)
 
-    log("Pass 2: building cumulative isopleths...")
-    cumulative = cumulative_unions(hulls_sorted, messages)
+    def rows_of(which, largest_first):
+        """All the rows of one output: 1 = isopleths, 2 = individual hulls."""
+        if not grouped:
+            return done[0][which]
+        pairs = [(d[0], row) for d in done for row in d[which]]
+        if largest_first:
+            # One drawing order for all the individuals together: the widest
+            # isopleths first (by proportion of the individual's points), so
+            # the cores of every individual are drawn over the outer
+            # isopleths of the others. The sort is stable and an individual's
+            # own rows already run from its widest isopleth to its smallest,
+            # so their order among themselves is exactly as it was. (Area is
+            # NOT part of the key: two isopleths of one individual can be the
+            # same polygon, their areas one bit apart either way.)
+            pairs.sort(key=lambda p: -float(p[1][3]))
+        return [(row[0], _id_value(ind, group.id_def)) + tuple(row[1:]) for ind, row in pairs]
 
-    log("Pass 3: counting enclosed points and measuring areas...")
-    counts = cumulative_point_counts(cumulative, xy, sr)
-    iso_areas = [_polygon_area(geom, is_geographic) for geom in cumulative]
-    proportions = counts / float(n)
-
+    n_used = sum(d[0].xy.shape[0] for d in done)
+    facts_list = [d[3] for d in done]
     in_base = arcpy.Describe(in_features).baseName
 
     # --- primary output: dissolved cumulative isopleths -----------------
-    # Write largest -> smallest so nested isopleths stack with smaller on top.
+    # Written largest -> smallest so nested isopleths stack with smaller on top.
     log("Writing isopleth polygons: {}".format(out_isopleths))
-    _create_polygon_fc(out_isopleths, sr, STANDARD_FIELDS)
-    iso_rows = [(cumulative[i], iso_areas[i], counts[i], proportions[i],
-                 _density_per_sqkm(counts[i], iso_areas[i], is_geographic, dist_mpu))
-                for i in range(len(cumulative) - 1, -1, -1)]
-    _write_rows(out_isopleths, iso_rows, STANDARD_FIELDS)
+    iso_all = rows_of(1, True)
+    _create_polygon_fc(out_isopleths, sr, defs)
+    _write_rows(out_isopleths, iso_all, defs)
     _reproject_in_place(out_isopleths, sr, messages)
-    write_metadata(out_isopleths, in_base, k, n, is_geographic,
-                   individual_hulls=bool(out_hulls), is_isopleth=True)
+    write_meta(out_isopleths, True, bool(out_hulls), in_base, n_used, is_geographic,
+               facts_list, group)
     iso_lyrx = write_layer_file(out_isopleths, messages)
     if iso_lyrx:
         log("Created layer file: {}".format(iso_lyrx))
 
     # --- optional output: individual hulls ------------------------------
-    # Each hull reports its OWN statistics over its OWN area: every k-LoCoH
-    # hull is built from exactly k points (the focal point and its k-1 nearest
-    # neighbours), so Point_Count is k and Pts_per_SqKm is k over the hull area.
     if out_hulls:
         log("Writing individual hulls: {}".format(out_hulls))
-        _create_polygon_fc(out_hulls, sr, STANDARD_FIELDS)
+        _create_polygon_fc(out_hulls, sr, defs)
+        _write_rows(out_hulls, rows_of(2, False), defs)
+        _reproject_in_place(out_hulls, sr, messages)
+        write_meta(out_hulls, False, True, in_base, n_used, is_geographic, facts_list, group)
+
+    if grouped:
+        log("LoCoH ({}) complete: {:,} isopleths for {:,} individuals{}.".format(
+            variant, len(iso_all), len(done),
+            "" if not left_out else " ({:,} left out)".format(left_out)))
+    else:
+        log("LoCoH ({}) complete: {:,} isopleths.".format(variant, len(iso_all)))
+    return iso_lyrx
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+def run_locoh_standard(in_features, k, out_isopleths, out_hulls=None, messages=None,
+                       individual_field=None):
+    """Standard (k-) LoCoH.
+
+    individual_field: an optional field of in_features that names the
+        individual each point belongs to. With it the analysis is made
+        separately for each individual, and the outputs carry the field.
+        The same k is used for every individual; one with fewer than k
+        points is left out with a warning.
+    """
+    k = int(k)
+
+    def analyse(xy, sr, is_geographic, dist_mpu, msgs, say):
+        n = xy.shape[0]
+        if k < 3:
+            raise arcpy.ExecuteError("Number of nearest neighbours (k) must be at least 3.")
+        if k > n:
+            raise _Unusable("k ({}) cannot exceed the number of points ({}).".format(k, n))
+
+        say("Pass 1: building local convex hulls...")
+        hulls_sorted, areas_sorted = build_local_hulls(xy, k, sr, is_geographic, msgs)
+        if not hulls_sorted:
+            raise _Unusable("No valid convex hulls could be built from the input.")
+
+        say("Pass 2: building cumulative isopleths...")
+        cumulative = cumulative_unions(hulls_sorted, msgs)
+
+        say("Pass 3: counting enclosed points and measuring areas...")
+        counts = cumulative_point_counts(cumulative, xy, sr)
+        iso_areas = [_polygon_area(geom, is_geographic) for geom in cumulative]
+        proportions = counts / float(n)
+
+        iso_rows = [(cumulative[i], iso_areas[i], counts[i], proportions[i],
+                     _density_per_sqkm(counts[i], iso_areas[i], is_geographic, dist_mpu))
+                    for i in range(len(cumulative) - 1, -1, -1)]
+        # Each hull reports its OWN statistics over its OWN area: every k-LoCoH
+        # hull is built from exactly k points (the focal point and its k-1 nearest
+        # neighbours), so Point_Count is k and Pts_per_SqKm is k over the hull area.
         k_prop = k / float(n)
         hull_rows = [(hulls_sorted[i], areas_sorted[i], k, k_prop,
                       _density_per_sqkm(k, areas_sorted[i], is_geographic, dist_mpu))
                      for i in range(len(hulls_sorted))]
-        _write_rows(out_hulls, hull_rows, STANDARD_FIELDS)
-        _reproject_in_place(out_hulls, sr, messages)
-        write_metadata(out_hulls, in_base, k, n, is_geographic,
-                       individual_hulls=True, is_isopleth=False)
+        return iso_rows, hull_rows, {}
 
-    log("LoCoH (Standard) complete: {:,} isopleths.".format(len(cumulative)))
-    return iso_lyrx
+    def write_meta(out_path, is_isopleth, hulls_made, in_base, n_points, is_geographic,
+                   facts_list, group):
+        write_metadata(out_path, in_base, k, n_points, is_geographic,
+                       individual_hulls=hulls_made, is_isopleth=is_isopleth, group=group)
+
+    return _run("Standard", in_features, individual_field, out_isopleths, out_hulls, messages,
+                STANDARD_FIELDS, analyse, write_meta)
 
 
 # ---------------------------------------------------------------------------
@@ -732,7 +1108,7 @@ def build_adaptive_hulls(xy, sr, is_geographic, dist_mpu, a_meters, messages=Non
 
 
 def run_locoh_adaptive(in_features, a_meters, report_factor, report_unit,
-                       out_isopleths, out_hulls=None, messages=None):
+                       out_isopleths, out_hulls=None, messages=None, individual_field=None):
     """Adaptive (a-) LoCoH.
 
     a_meters: the maximum cumulative length in meters, or None to use the maximum
@@ -740,79 +1116,64 @@ def run_locoh_adaptive(in_features, a_meters, report_factor, report_unit,
     report_factor: meters per reporting unit (1.0 for meters); Adaptive_Cumulative_Dist
         is reported as meters / report_factor.
     report_unit: name of the reporting unit (e.g. "Meters", "Feet") for metadata.
+    individual_field: an optional field of in_features that names the
+        individual each point belongs to. With it the analysis is made
+        separately for each individual, and the outputs carry the field. The
+        automatic length is then found for each individual from its own points.
     """
-    def log(msg):
-        if messages is not None:
-            messages.addMessage(msg)
-
-    xy, sr, is_geographic = read_points(in_features)
-    n = xy.shape[0]
-    if n == 0:
-        raise arcpy.ExecuteError("Input contains no non-empty point features.")
-    dist_mpu = None if is_geographic else float(sr.metersPerUnit)
-
-    log("Read {:,} points ({} coordinate system).".format(
-        n, "geographic" if is_geographic else "projected"))
-
     used_max = a_meters is None
-    if used_max:
-        log("Computing the maximum distance between any pair of points...")
-        a_meters = _max_pairwise_distance_m(xy, is_geographic, dist_mpu)
-        log("  maximum pairwise distance a = {:,.2f} m".format(a_meters))
-    if a_meters <= 0:
-        raise arcpy.ExecuteError("The maximum cumulative length (a) must be greater than zero.")
 
-    log("Pass 1: building adaptive local convex hulls (a = {:,.2f} m)...".format(a_meters))
-    hulls_sorted, areas_sorted, counts_sorted, cumdists_sorted = build_adaptive_hulls(
-        xy, sr, is_geographic, dist_mpu, a_meters, messages)
-    if not hulls_sorted:
-        raise arcpy.ExecuteError(
-            "No valid hulls were built: every focal point had fewer than 3 neighbours "
-            "within the cumulative length a. Try a larger value.")
+    def analyse(xy, sr, is_geographic, dist_mpu, msgs, say):
+        n = xy.shape[0]
+        a = a_meters
+        if used_max:
+            say("Computing the maximum distance between any pair of points...")
+            a = _max_pairwise_distance_m(xy, is_geographic, dist_mpu)
+            say("  maximum pairwise distance a = {:,.2f} m".format(a))
+            if a <= 0:
+                raise _Unusable("The maximum cumulative length (a) must be greater than zero.")
+        elif a <= 0:
+            raise arcpy.ExecuteError("The maximum cumulative length (a) must be greater than zero.")
 
-    log("Pass 2: building cumulative isopleths...")
-    cumulative = cumulative_unions(hulls_sorted, messages)
+        say("Pass 1: building adaptive local convex hulls (a = {:,.2f} m)...".format(a))
+        hulls_sorted, areas_sorted, counts_sorted, cumdists_sorted = build_adaptive_hulls(
+            xy, sr, is_geographic, dist_mpu, a, msgs)
+        if not hulls_sorted:
+            raise _Unusable(
+                "No valid hulls were built: every focal point had fewer than 3 neighbours "
+                "within the cumulative length a. Try a larger value.")
 
-    log("Pass 3: counting enclosed points and measuring areas...")
-    counts = cumulative_point_counts(cumulative, xy, sr)
-    iso_areas = [_polygon_area(geom, is_geographic) for geom in cumulative]
-    proportions = counts / float(n)
-    cumdist_report = [cd / report_factor for cd in cumdists_sorted]   # meters -> report unit
-    a_report = a_meters / report_factor
+        say("Pass 2: building cumulative isopleths...")
+        cumulative = cumulative_unions(hulls_sorted, msgs)
 
-    in_base = arcpy.Describe(in_features).baseName
+        say("Pass 3: counting enclosed points and measuring areas...")
+        counts = cumulative_point_counts(cumulative, xy, sr)
+        iso_areas = [_polygon_area(geom, is_geographic) for geom in cumulative]
+        proportions = counts / float(n)
+        cumdist_report = [cd / report_factor for cd in cumdists_sorted]   # meters -> report unit
 
-    # --- primary output: dissolved cumulative isopleths (largest -> smallest) ---
-    log("Writing isopleth polygons: {}".format(out_isopleths))
-    _create_polygon_fc(out_isopleths, sr, ADAPTIVE_FIELDS)
-    iso_rows = [(cumulative[i], iso_areas[i], counts[i], proportions[i], cumdist_report[i],
-                 _density_per_sqkm(counts[i], iso_areas[i], is_geographic, dist_mpu))
-                for i in range(len(cumulative) - 1, -1, -1)]
-    _write_rows(out_isopleths, iso_rows, ADAPTIVE_FIELDS)
-    _reproject_in_place(out_isopleths, sr, messages)
-    write_metadata_adaptive(out_isopleths, in_base, a_report, report_unit, used_max,
-                            n, is_geographic, bool(out_hulls), is_isopleth=True)
-    iso_lyrx = write_layer_file(out_isopleths, messages)
-    if iso_lyrx:
-        log("Created layer file: {}".format(iso_lyrx))
-
-    # --- optional output: individual hulls ---
-    # Each hull reports its OWN statistics: Point_Count is the hull's own
-    # neighbour count and Pts_per_SqKm is that count over the hull's own area.
-    if out_hulls:
-        log("Writing individual hulls: {}".format(out_hulls))
-        _create_polygon_fc(out_hulls, sr, ADAPTIVE_FIELDS)
+        # dissolved cumulative isopleths (largest -> smallest)
+        iso_rows = [(cumulative[i], iso_areas[i], counts[i], proportions[i], cumdist_report[i],
+                     _density_per_sqkm(counts[i], iso_areas[i], is_geographic, dist_mpu))
+                    for i in range(len(cumulative) - 1, -1, -1)]
+        # Each hull reports its OWN statistics: Point_Count is the hull's own
+        # neighbour count and Pts_per_SqKm is that count over the hull's own area.
         hull_rows = [(hulls_sorted[i], areas_sorted[i], counts_sorted[i],
                       counts_sorted[i] / float(n), cumdist_report[i],
                       _density_per_sqkm(counts_sorted[i], areas_sorted[i], is_geographic, dist_mpu))
                      for i in range(len(hulls_sorted))]
-        _write_rows(out_hulls, hull_rows, ADAPTIVE_FIELDS)
-        _reproject_in_place(out_hulls, sr, messages)
-        write_metadata_adaptive(out_hulls, in_base, a_report, report_unit, used_max,
-                                n, is_geographic, True, is_isopleth=False)
+        return iso_rows, hull_rows, {
+            "a_m": a, "note": ", a = {:,.2f} m".format(a) if used_max else ""}
 
-    log("LoCoH (Adaptive) complete: {:,} isopleths.".format(len(cumulative)))
-    return iso_lyrx
+    def write_meta(out_path, is_isopleth, hulls_made, in_base, n_points, is_geographic,
+                   facts_list, group):
+        values = [f["a_m"] / report_factor for f in facts_list]
+        write_metadata_adaptive(out_path, in_base, values[0], report_unit, used_max,
+                                n_points, is_geographic, hulls_made, is_isopleth=is_isopleth,
+                                group=group, a_values=values)
+
+    return _run("Adaptive", in_features, individual_field, out_isopleths, out_hulls, messages,
+                ADAPTIVE_FIELDS, analyse, write_meta)
 
 
 # ---------------------------------------------------------------------------
@@ -874,15 +1235,23 @@ def build_fixed_sphere_hulls(xy, sr, is_geographic, dist_mpu, r_meters, messages
 
 
 def write_metadata_fixed_sphere(out_path, in_base_name, r_report, report_unit, used_auto,
-                                n_points, is_geographic, individual_hulls, is_isopleth):
+                                n_points, is_geographic, individual_hulls, is_isopleth,
+                                group=None, r_values=None):
+    """r_values: for a run made for each individual with the automatic radius,
+    every individual's own radius in the reporting unit."""
     coord_kind = "geographic" if is_geographic else "projected"
     method = ("Haversine (spherical) formula" if is_geographic
               else "planar distance converted to meters")
     product = ("dissolved cumulative isopleth polygons" if is_isopleth
                else "individual local convex hulls")
-    r_phrase = ("set automatically to half the maximum nearest-neighbour distance "
-                "(r = {r:,.2f} {unit})" if used_auto
-                else "specified as r = {r:,.2f} {unit}").format(r=r_report, unit=report_unit)
+    if group is not None and used_auto:
+        r_phrase = ("set automatically, for each individual, to half the maximum "
+                    "nearest-neighbour distance among that individual's points (r = {})").format(
+                        _range_text(r_values or [r_report], report_unit))
+    else:
+        r_phrase = ("set automatically to half the maximum nearest-neighbour distance "
+                    "(r = {r:,.2f} {unit})" if used_auto
+                    else "specified as r = {r:,.2f} {unit}").format(r=r_report, unit=report_unit)
 
     summary = (
         'Fixed-sphere (r-) Local Convex Hulls, calculated according to methods described by '
@@ -902,75 +1271,59 @@ def write_metadata_fixed_sphere(out_path, in_base_name, r_report, report_unit, u
     ).format(product=product, r_phrase=r_phrase, base=in_base_name, coord=coord_kind,
              method=method, n=n_points,
              hulls=("also created" if individual_hulls else "not created"))
-
-    _apply_field_metadata(out_path, FIXEDSPHERE_FIELDS, is_isopleth)
+    if group is not None:
+        description += group.sentence()
+        _apply_field_metadata(out_path, group.defs(FIXEDSPHERE_FIELDS), is_isopleth, group)
+    else:
+        _apply_field_metadata(out_path, FIXEDSPHERE_FIELDS, is_isopleth)
     _apply_metadata(out_path, summary, description)
 
 
 def run_locoh_fixed_sphere(in_features, r_meters, report_factor, report_unit,
-                           out_isopleths, out_hulls=None, messages=None):
+                           out_isopleths, out_hulls=None, messages=None, individual_field=None):
     """Fixed-sphere (r-) LoCoH.
 
     r_meters: the sphere radius in meters, or None to use half the maximum
         nearest-neighbour distance (Getz r1 heuristic).
     report_factor / report_unit: meters per reporting unit and its name (the radius
         is recorded in metadata in this unit).
+    individual_field: an optional field of in_features that names the
+        individual each point belongs to. With it the analysis is made
+        separately for each individual, and the outputs carry the field. The
+        automatic radius is then found for each individual from its own points.
     """
-    def log(msg):
-        if messages is not None:
-            messages.addMessage(msg)
-
-    xy, sr, is_geographic = read_points(in_features)
-    n = xy.shape[0]
-    if n == 0:
-        raise arcpy.ExecuteError("Input contains no non-empty point features.")
-    dist_mpu = None if is_geographic else float(sr.metersPerUnit)
-
-    log("Read {:,} points ({} coordinate system).".format(
-        n, "geographic" if is_geographic else "projected"))
-
     used_auto = r_meters is None
-    if used_auto:
-        log("Computing the radius (half the maximum nearest-neighbour distance)...")
-        max_nn = _max_nearest_neighbor_distance_m(xy, is_geographic, dist_mpu)
-        r_meters = max_nn / 2.0
-        log("  max nearest-neighbour distance = {:,.2f} m; radius r = {:,.2f} m".format(max_nn, r_meters))
-    if r_meters <= 0:
-        raise arcpy.ExecuteError("The radius (r) must be greater than zero.")
 
-    log("Pass 1: building fixed-sphere local convex hulls (r = {:,.2f} m)...".format(r_meters))
-    hulls_sorted, areas_sorted, counts_sorted, sphere_sorted = build_fixed_sphere_hulls(
-        xy, sr, is_geographic, dist_mpu, r_meters, messages)
-    if not hulls_sorted:
-        raise arcpy.ExecuteError("No valid hulls were built from the input.")
+    def analyse(xy, sr, is_geographic, dist_mpu, msgs, say):
+        n = xy.shape[0]
+        r = r_meters
+        if used_auto:
+            say("Computing the radius (half the maximum nearest-neighbour distance)...")
+            max_nn = _max_nearest_neighbor_distance_m(xy, is_geographic, dist_mpu)
+            r = max_nn / 2.0
+            say("  max nearest-neighbour distance = {:,.2f} m; radius r = {:,.2f} m".format(max_nn, r))
+            if r <= 0:
+                raise _Unusable("The radius (r) must be greater than zero.")
+        elif r <= 0:
+            raise arcpy.ExecuteError("The radius (r) must be greater than zero.")
 
-    log("Pass 2: building cumulative isopleths...")
-    cumulative = cumulative_unions(hulls_sorted, messages)
+        say("Pass 1: building fixed-sphere local convex hulls (r = {:,.2f} m)...".format(r))
+        hulls_sorted, areas_sorted, counts_sorted, sphere_sorted = build_fixed_sphere_hulls(
+            xy, sr, is_geographic, dist_mpu, r, msgs)
+        if not hulls_sorted:
+            raise _Unusable("No valid hulls were built from the input.")
 
-    log("Pass 3: counting enclosed points and measuring areas...")
-    counts = cumulative_point_counts(cumulative, xy, sr)
-    iso_areas = [_polygon_area(geom, is_geographic) for geom in cumulative]
-    proportions = counts / float(n)
-    r_report = r_meters / report_factor
+        say("Pass 2: building cumulative isopleths...")
+        cumulative = cumulative_unions(hulls_sorted, msgs)
 
-    in_base = arcpy.Describe(in_features).baseName
+        say("Pass 3: counting enclosed points and measuring areas...")
+        counts = cumulative_point_counts(cumulative, xy, sr)
+        iso_areas = [_polygon_area(geom, is_geographic) for geom in cumulative]
+        proportions = counts / float(n)
 
-    log("Writing isopleth polygons: {}".format(out_isopleths))
-    _create_polygon_fc(out_isopleths, sr, FIXEDSPHERE_FIELDS)
-    iso_rows = [(cumulative[i], iso_areas[i], counts[i], proportions[i], sphere_sorted[i],
-                 _density_per_sqkm(counts[i], iso_areas[i], is_geographic, dist_mpu))
-                for i in range(len(cumulative) - 1, -1, -1)]
-    _write_rows(out_isopleths, iso_rows, FIXEDSPHERE_FIELDS)
-    _reproject_in_place(out_isopleths, sr, messages)
-    write_metadata_fixed_sphere(out_isopleths, in_base, r_report, report_unit, used_auto,
-                                n, is_geographic, bool(out_hulls), is_isopleth=True)
-    iso_lyrx = write_layer_file(out_isopleths, messages)
-    if iso_lyrx:
-        log("Created layer file: {}".format(iso_lyrx))
-
-    if out_hulls:
-        log("Writing individual hulls: {}".format(out_hulls))
-        _create_polygon_fc(out_hulls, sr, FIXEDSPHERE_FIELDS)
+        iso_rows = [(cumulative[i], iso_areas[i], counts[i], proportions[i], sphere_sorted[i],
+                     _density_per_sqkm(counts[i], iso_areas[i], is_geographic, dist_mpu))
+                    for i in range(len(cumulative) - 1, -1, -1)]
         # Each hull reports its OWN statistics: Point_Count is the number of
         # points used to build the hull (focal point + within-r neighbours,
         # at least 3); Sphere_Point_Count is the true count within radius r;
@@ -979,10 +1332,15 @@ def run_locoh_fixed_sphere(in_features, r_meters, report_factor, report_unit,
                       counts_sorted[i] / float(n), sphere_sorted[i],
                       _density_per_sqkm(counts_sorted[i], areas_sorted[i], is_geographic, dist_mpu))
                      for i in range(len(hulls_sorted))]
-        _write_rows(out_hulls, hull_rows, FIXEDSPHERE_FIELDS)
-        _reproject_in_place(out_hulls, sr, messages)
-        write_metadata_fixed_sphere(out_hulls, in_base, r_report, report_unit, used_auto,
-                                    n, is_geographic, True, is_isopleth=False)
+        return iso_rows, hull_rows, {
+            "r_m": r, "note": ", r = {:,.2f} m".format(r) if used_auto else ""}
 
-    log("LoCoH (Fixed Sphere) complete: {:,} isopleths.".format(len(cumulative)))
-    return iso_lyrx
+    def write_meta(out_path, is_isopleth, hulls_made, in_base, n_points, is_geographic,
+                   facts_list, group):
+        values = [f["r_m"] / report_factor for f in facts_list]
+        write_metadata_fixed_sphere(out_path, in_base, values[0], report_unit, used_auto,
+                                    n_points, is_geographic, hulls_made, is_isopleth=is_isopleth,
+                                    group=group, r_values=values)
+
+    return _run("Fixed Sphere", in_features, individual_field, out_isopleths, out_hulls, messages,
+                FIXEDSPHERE_FIELDS, analyse, write_meta)

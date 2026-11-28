@@ -132,12 +132,20 @@ internal static class Program
         Console.WriteLine("the Wyoming pronghorn study is row " + pick);
         ok &= pick >= 0;
         grid.SelectedIndex = pick;
-        var files = Find<TextBlock>("DetailFiles");
-        Pump(60, () => files.Text.StartsWith("Files to fetch"));
-        Console.WriteLine("details: " + Find<TextBlock>("DetailFacts").Text);
-        Console.WriteLine("files: " + files.Text);
-        Console.WriteLine("citation: " + Find<TextBlock>("DetailCitation").Text);
-        ok &= files.Text.StartsWith("Files to fetch: 1 data file") && Find<TextBlock>("DetailCitation").Text.Contains("10.5441/001/1.74pf3n2p");
+        // The details are ONE read-only box (DetailBox): Detail() is its text as Copy report gives it,
+        // DetailLine() one line of that, Shown() whatever the box shows (the hint, when nothing is selected).
+        string Detail() => (string)panelType.GetMethod("DetailText", Any).Invoke(panel, null);
+        string DetailLine(string start) => Detail().Split(new[] { "\r\n", "\n" }, StringSplitOptions.None)
+            .FirstOrDefault(l => l.StartsWith(start)) ?? "";
+        string Shown()
+        {
+            var doc = Find<RichTextBox>("DetailBox").Document;
+            return new System.Windows.Documents.TextRange(doc.ContentStart, doc.ContentEnd).Text.Trim();
+        }
+        Pump(60, () => DetailLine("Files to fetch").Length > 0);
+        Console.WriteLine("details:" + Environment.NewLine + Detail());
+        ok &= DetailLine("Files to fetch").StartsWith("Files to fetch: 1 data file") && DetailLine("Cite as:").Contains("10.5441/001/1.74pf3n2p")
+            && Find<Button>("CopyDetailButton").IsEnabled;
         Layout(host);
         Save(host, Path.Combine(outDir, "movebank_tab1_find.png"));
         // Choose this dataset goes on to tab 2 with it
@@ -151,7 +159,7 @@ internal static class Program
         Click("OnClear");
         Layout(host);
         Console.WriteLine("after Clear: " + grid.Items.Count + " rows; box '" + Find<TextBox>("SearchBox").Text + "'; Choose enabled: " + choose.IsEnabled
-            + "; details: " + Find<TextBlock>("DetailTitle").Text + "; tab 2 says: " + Find<TextBlock>("ChosenText").Text);
+            + "; details: " + Shown() + "; tab 2 says: " + Find<TextBlock>("ChosenText").Text);
         ok &= grid.Items.Count == 0 && !choose.IsEnabled && Find<TextBlock>("ChosenText").Text.StartsWith("No dataset is chosen");
         Save(host, Path.Combine(outDir, "movebank_tab1_cleared.png"));
 
@@ -215,12 +223,9 @@ internal static class Program
             ok &= bats >= 0;
             grid.SelectedIndex = bats;
             Pump(1);
-            Console.WriteLine("study details: " + Find<TextBlock>("DetailFacts").Text);
-            Console.WriteLine("   " + Find<TextBlock>("DetailFiles").Text);
-            Console.WriteLine("   " + Find<TextBlock>("DetailMore").Text.Replace(Environment.NewLine, " | "));
-            Console.WriteLine("   " + Find<TextBlock>("DetailCitation").Text);
+            Console.WriteLine("study details:" + Environment.NewLine + Detail());
             Console.WriteLine("Choose button: " + Find<Button>("ChooseButton").Content + ", enabled " + Find<Button>("ChooseButton").IsEnabled);
-            ok &= Find<TextBlock>("DetailFacts").Text.Contains("Movebank study 433126") && Find<Button>("ChooseButton").IsEnabled;
+            ok &= Detail().Contains("Movebank study 433126") && Find<Button>("ChooseButton").IsEnabled;
             Layout(host);
             Save(host, Path.Combine(outDir, "movebank_tab1_studies.png"));
             Click("OnChoose");

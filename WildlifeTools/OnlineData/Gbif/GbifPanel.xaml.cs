@@ -123,6 +123,7 @@ namespace WildlifeTools.OnlineData.Gbif
             SuggestGrid.ItemsSource = _suggest;
             DownloadsGrid.ItemsSource = _downloads;
             SourcesGrid.ItemsSource = _sources;
+            ReportCopy.Attach(CopyReportButton, LogBox);
             _typing = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
             _typing.Tick += async (_, _) =>
             {
