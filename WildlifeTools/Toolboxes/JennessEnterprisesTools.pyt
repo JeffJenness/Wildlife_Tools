@@ -312,6 +312,76 @@ def _resolve_length(in_value, p_len, messages):
     return value * factor, factor, resolved_unit
 
 
+# ---------------------------------------------------------------------------
+# Points at the same location (the three LoCoH tools)
+# ---------------------------------------------------------------------------
+DUP_LEAVE = "Leave them where they are"
+DUP_OFFSET = "Offset each repeated point by a small random distance"
+
+
+def _duplicates_params():
+    """The two parameters on points at the same location, which every LoCoH
+    tool has LAST (after the parameters it had before, so that a script which
+    gives its arguments in order keeps working). The choice to offset is what
+    the adehabitat package for R does with duplicated points (Calenge 2006);
+    see locoh.offset_repeated_points. With that choice the points of any hull
+    that still comes out as a line are offset too (locoh.offset_points_in_a_line),
+    which adehabitat does not do but which serves the same purpose."""
+    duplicates = arcpy.Parameter(
+        displayName="Points at the same location (optional)",
+        name="duplicates",
+        datatype="GPString",
+        parameterType="Optional",
+        direction="Input")
+    duplicates.filter.type = "ValueList"
+    duplicates.filter.list = [DUP_LEAVE, DUP_OFFSET]
+    duplicates.value = DUP_LEAVE
+
+    offset_distance = arcpy.Parameter(
+        displayName="Greatest offset distance (optional)",
+        name="offset_distance",
+        datatype="GPLinearUnit",
+        parameterType="Optional",
+        direction="Input")
+    offset_distance.value = "1 Meters"
+    offset_distance.enabled = False
+    return duplicates, offset_distance
+
+
+def _duplicates_update(p_dup, p_dist):
+    """The distance box is only for the choice to offset."""
+    p_dist.enabled = (p_dup.valueAsText == DUP_OFFSET)
+
+
+def _duplicates_messages(p_dup, p_dist):
+    if p_dup.valueAsText != DUP_OFFSET:
+        return
+    text = p_dist.valueAsText
+    if not text:
+        p_dist.setErrorMessage(
+            "Enter the greatest distance (with units) that a repeated point may be moved.")
+        return
+    try:
+        if float(str(text).split()[0]) <= 0:
+            p_dist.setErrorMessage("The distance must be greater than zero.")
+    except Exception:
+        pass
+
+
+def _duplicates_args(in_features, p_dup, p_dist, messages):
+    """What the locoh run functions are told of the choice: the offset in
+    meters and its words for the messages and the metadata, or neither."""
+    if p_dup.valueAsText != DUP_OFFSET:
+        return {"offset_m": None, "offset_text": None}
+    if not p_dist.valueAsText:
+        raise arcpy.ExecuteError(
+            "Enter the greatest distance (with units) that a repeated point may be moved.")
+    meters, factor, unit = _resolve_length(in_features, p_dist, messages)
+    if not meters > 0:
+        raise arcpy.ExecuteError("The greatest offset distance must be greater than zero.")
+    return {"offset_m": meters, "offset_text": "{:g} {}".format(meters / factor, unit)}
+
+
 def _tool_defaults_path():
     """The per-project JSON where Jenness tools remember last-used choices
     (stored beside the .aprx). None when no project is open (standalone runs)."""
@@ -571,6 +641,26 @@ class Toolbox(object):
 
 
 class LoCoHStandard(object):
+    # k from the number of points, for each set of points from its own number.
+    # The square root is the starting value k1 of Getz et al. (2007); they
+    # report that half the square root worked better with 1,000 points, and
+    # name two thirds of it as a rule that would have come within 50% of the
+    # best k (in their Table 2 the best k was 0.46 to 0.96 times k1).
+    K_NUMBER = "Use the number entered for k"
+    K_RULES = [("Half the square root of the number of points", 0.5, "half_sqrtN"),
+               ("Two thirds of the square root of the number of points", 2.0 / 3.0,
+                "twothirds_sqrtN"),
+               ("Square root of the number of points", 1.0, "sqrtN")]
+
+    @classmethod
+    def _k_rule(cls, text):
+        """(multiple, word for the output's name) of a rule, or (None, None)
+        for the number in the k box."""
+        for label, multiple, word in cls.K_RULES:
+            if text == label:
+                return multiple, word
+        return None, None
+
     def __init__(self):
         self.label = "Local Convex Hull (LoCoH) - Standard"
         self.description = (
@@ -627,8 +717,20 @@ class LoCoHStandard(object):
 
         # The new parameter comes AFTER the outputs on purpose: a script or a
         # model that calls this tool with its arguments in order keeps working.
+        k_method = arcpy.Parameter(
+            displayName="Set k from the number of points (optional)",
+            name="k_method",
+            datatype="GPString",
+            parameterType="Optional",
+            direction="Input")
+        k_method.filter.type = "ValueList"
+        k_method.filter.list = [self.K_NUMBER] + [rule[0] for rule in self.K_RULES]
+        k_method.value = self.K_NUMBER
+
+        duplicates, offset_distance = _duplicates_params()
+
         return [in_features, k, out_isopleths, out_hulls,
-                individual_field]
+                individual_field, k_method, duplicates, offset_distance]
 
     def isLicensed(self):
         return True
@@ -640,7 +742,11 @@ class LoCoHStandard(object):
         # "<input>_LoCoHStandard" name and tracks input/k changes, but leaves any
         # genuinely custom name the user has typed.
         p_in, p_k, p_out = parameters[0], parameters[1], parameters[2]
-        if p_in.value is None or p_k.value is None:
+        # With a rule for k the number in the k box is not used.
+        rule_word = self._k_rule(parameters[5].valueAsText)[1]
+        p_k.enabled = rule_word is None
+        _duplicates_update(parameters[6], parameters[7])
+        if p_in.value is None or (p_k.value is None and rule_word is None):
             return
         try:
             desc = arcpy.Describe(p_in.value)
@@ -655,7 +761,10 @@ class LoCoHStandard(object):
                 else arcpy.ValidateTableName(base)
         except Exception:
             legal = _legalize(base)
-        proposed = "{}_Cumulative_{}k".format(legal, int(p_k.value))
+        if rule_word is None:
+            proposed = "{}_Cumulative_{}k".format(legal, int(p_k.value))
+        else:
+            proposed = "{}_Cumulative_k_{}".format(legal, rule_word)
         full = os.path.join(workspace, proposed) if workspace else proposed
 
         current = p_out.valueAsText or ""
@@ -666,12 +775,14 @@ class LoCoHStandard(object):
         # own pattern (e.g. k changed), or holds Pro's derived "..._LoCoHStandard" name.
         if (cur_name == "" or cur_name == self._auto_name
                 or re.search(r"_Cumulative_\d+k$", cur_name, re.IGNORECASE)
+                or re.search(r"_Cumulative_k_[a-z]*sqrtN$", cur_name, re.IGNORECASE)
                 or re.search(r"_LoCoHStandard\d*$", cur_name, re.IGNORECASE)):
             p_out.value = full
             self._auto_name = proposed
         return
 
     def updateMessages(self, parameters):
+        _duplicates_messages(parameters[6], parameters[7])
         k = parameters[1]
         if k.value is not None and k.value < 3:
             k.setErrorMessage("k must be at least 3 so each hull forms a polygon.")
@@ -687,7 +798,10 @@ class LoCoHStandard(object):
                 out_isopleths=parameters[2].valueAsText,
                 out_hulls=parameters[3].valueAsText or None,
                 messages=messages,
-                individual_field=parameters[4].valueAsText or None)
+                individual_field=parameters[4].valueAsText or None,
+                k_multiple=self._k_rule(parameters[5].valueAsText)[0],
+                **_duplicates_args(parameters[0].valueAsText, parameters[6], parameters[7],
+                                   messages))
             # Load the cumulative output into the map with the LoCoH symbology. The
             # individual-hulls output is left to ArcGIS's default single-symbol display.
             if iso_lyrx:
@@ -720,6 +834,37 @@ class LoCoHStandard(object):
 class LoCoHAdaptive(object):
     A_MAX = "Maximum distance between any pair of points"
     A_SPECIFY = "Specify a length"
+    # Multiples of that maximum distance (a1, the starting value of Getz et al.
+    # 2007), offered beside it. a1 is a place to begin, not the answer: in
+    # their Table 2 the best a was 0.71 to 1.24 times a1 on three made-up data
+    # sets, and in their Table 3 the value they settled on for four buffalo
+    # was 1.0 to 2.0 times a1. The steps are wide (a factor of 2 or 2.5)
+    # because the authors found the a- method the least sensitive of the
+    # three to its parameter. The small multiples are there because a sweep
+    # in the LoCoH Parameter Explorer often levels off far below a1 when the
+    # points lie in clusters. With an Individual ID field a multiple is taken
+    # of EACH individual's own distance, which no single length can do.
+    A_TIMES = "{} x the maximum distance between any pair of points"
+    A_MULTIPLES = [0.1, 0.25, 0.5, 2.0]
+
+    @classmethod
+    def _a_label(cls, multiple):
+        return cls.A_TIMES.format("{:g}".format(multiple))
+
+    @classmethod
+    def _a_choices(cls):
+        """The choices of the method box, smallest length first."""
+        below = [cls._a_label(m) for m in cls.A_MULTIPLES if m < 1]
+        above = [cls._a_label(m) for m in cls.A_MULTIPLES if m > 1]
+        return below + [cls.A_MAX] + above + [cls.A_SPECIFY]
+
+    @classmethod
+    def _a_multiple(cls, text):
+        """The multiple a choice stands for (1 for the maximum distance itself)."""
+        for m in cls.A_MULTIPLES:
+            if text == cls._a_label(m):
+                return m
+        return 1.0
 
     def __init__(self):
         self.label = "Local Convex Hull (LoCoH) - Adaptive"
@@ -749,7 +894,7 @@ class LoCoHAdaptive(object):
             parameterType="Required",
             direction="Input")
         a_method.filter.type = "ValueList"
-        a_method.filter.list = [self.A_MAX, self.A_SPECIFY]
+        a_method.filter.list = self._a_choices()
         a_method.value = self.A_MAX
 
         a_length = arcpy.Parameter(
@@ -786,8 +931,10 @@ class LoCoHAdaptive(object):
 
         # The new parameter comes AFTER the outputs on purpose: a script or a
         # model that calls this tool with its arguments in order keeps working.
+        duplicates, offset_distance = _duplicates_params()
+
         return [in_features, a_method, a_length, out_isopleths, out_hulls,
-                individual_field]
+                individual_field, duplicates, offset_distance]
 
     def isLicensed(self):
         return True
@@ -797,6 +944,7 @@ class LoCoHAdaptive(object):
                                         parameters[2], parameters[3])
         # The length box is only relevant when the user chooses to specify a length.
         p_len.enabled = (p_method.valueAsText == self.A_SPECIFY)
+        _duplicates_update(parameters[6], parameters[7])
 
         if p_in.value is None:
             return
@@ -828,6 +976,7 @@ class LoCoHAdaptive(object):
         return
 
     def updateMessages(self, parameters):
+        _duplicates_messages(parameters[6], parameters[7])
         p_method, p_len = parameters[1], parameters[2]
         if p_method.valueAsText == self.A_SPECIFY:
             text = p_len.valueAsText
@@ -864,7 +1013,10 @@ class LoCoHAdaptive(object):
                 out_isopleths=parameters[3].valueAsText,
                 out_hulls=parameters[4].valueAsText or None,
                 messages=messages,
-                individual_field=parameters[5].valueAsText or None)
+                individual_field=parameters[5].valueAsText or None,
+                a_multiple=self._a_multiple(parameters[1].valueAsText),
+                **_duplicates_args(parameters[0].valueAsText, parameters[6], parameters[7],
+                                   messages))
             if iso_lyrx:
                 try:
                     parameters[3].symbology = iso_lyrx
@@ -895,6 +1047,35 @@ class LoCoHAdaptive(object):
 class LoCoHFixedSphere(object):
     R_AUTO = "Automatic (half the maximum nearest-neighbor distance)"
     R_SPECIFY = "Specify a radius"
+    # Multiples of that automatic radius (r1, the starting value of Getz et
+    # al. 2007), offered beside it. In their Table 2 the best r was 1.4 to 3.1
+    # times r1 on three made-up data sets, and they name the maximum
+    # nearest-neighbor distance itself (2 x r1) as a rule that would have come
+    # closer. The steps above r1 are close together because the authors found
+    # the r- method the most sensitive of the three to its parameter. With an
+    # Individual ID field a multiple is taken of EACH individual's own radius.
+    R_TIMES = "{} x the automatic radius"
+    R_TWICE = "2 x the automatic radius (the maximum nearest-neighbor distance)"
+    R_MULTIPLES = [0.5, 1.5, 2.0, 3.0]
+
+    @classmethod
+    def _r_label(cls, multiple):
+        return cls.R_TWICE if multiple == 2.0 else cls.R_TIMES.format("{:g}".format(multiple))
+
+    @classmethod
+    def _r_choices(cls):
+        """The choices of the method box, smallest radius first."""
+        below = [cls._r_label(m) for m in cls.R_MULTIPLES if m < 1]
+        above = [cls._r_label(m) for m in cls.R_MULTIPLES if m > 1]
+        return below + [cls.R_AUTO] + above + [cls.R_SPECIFY]
+
+    @classmethod
+    def _r_multiple(cls, text):
+        """The multiple a choice stands for (1 for the automatic radius itself)."""
+        for m in cls.R_MULTIPLES:
+            if text == cls._r_label(m):
+                return m
+        return 1.0
 
     def __init__(self):
         self.label = "Local Convex Hull (LoCoH) - Fixed Sphere"
@@ -924,7 +1105,7 @@ class LoCoHFixedSphere(object):
             parameterType="Required",
             direction="Input")
         r_method.filter.type = "ValueList"
-        r_method.filter.list = [self.R_AUTO, self.R_SPECIFY]
+        r_method.filter.list = self._r_choices()
         r_method.value = self.R_AUTO
 
         r_radius = arcpy.Parameter(
@@ -961,8 +1142,10 @@ class LoCoHFixedSphere(object):
 
         # The new parameter comes AFTER the outputs on purpose: a script or a
         # model that calls this tool with its arguments in order keeps working.
+        duplicates, offset_distance = _duplicates_params()
+
         return [in_features, r_method, r_radius, out_isopleths, out_hulls,
-                individual_field]
+                individual_field, duplicates, offset_distance]
 
     def isLicensed(self):
         return True
@@ -971,6 +1154,7 @@ class LoCoHFixedSphere(object):
         p_in, p_method, p_r, p_out = (parameters[0], parameters[1],
                                       parameters[2], parameters[3])
         p_r.enabled = (p_method.valueAsText == self.R_SPECIFY)
+        _duplicates_update(parameters[6], parameters[7])
 
         if p_in.value is None:
             return
@@ -1002,6 +1186,7 @@ class LoCoHFixedSphere(object):
         return
 
     def updateMessages(self, parameters):
+        _duplicates_messages(parameters[6], parameters[7])
         p_method, p_r = parameters[1], parameters[2]
         if p_method.valueAsText == self.R_SPECIFY:
             text = p_r.valueAsText
@@ -1037,7 +1222,10 @@ class LoCoHFixedSphere(object):
                 out_isopleths=parameters[3].valueAsText,
                 out_hulls=parameters[4].valueAsText or None,
                 messages=messages,
-                individual_field=parameters[5].valueAsText or None)
+                individual_field=parameters[5].valueAsText or None,
+                r_multiple=self._r_multiple(parameters[1].valueAsText),
+                **_duplicates_args(parameters[0].valueAsText, parameters[6], parameters[7],
+                                   messages))
             if iso_lyrx:
                 try:
                     parameters[3].symbology = iso_lyrx

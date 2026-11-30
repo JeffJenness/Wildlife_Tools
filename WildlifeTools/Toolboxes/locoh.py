@@ -50,6 +50,7 @@ import tool_metadata as tmeta   # shared field-level metadata writer
 
 GETZ_WILMERS_DOI = "https://doi.org/10.1111/j.0906-7590.2004.03835.x"
 GETZ_2007_DOI = "https://doi.org/10.1371/journal.pone.0000207"
+ADEHABITAT_DOI = "https://doi.org/10.1016/j.ecolmodel.2006.03.017"     # Calenge (2006)
 
 # Same tags authored for the tool metadata, applied to output feature classes.
 LOCOH_TAGS = ("home range, LoCoH, local convex hull, utilization distribution, isopleth, "
@@ -87,6 +88,139 @@ def read_points(in_features):
             coords.append((x, y))
 
     return np.asarray(coords, dtype=float), sr, is_geographic
+
+
+# ---------------------------------------------------------------------------
+# Points at the same location
+# ---------------------------------------------------------------------------
+_OFFSET_SEED = 20261130      # the same on every run: a run can be repeated exactly
+
+
+def offset_repeated_points(xy, is_geographic, dist_mpu, max_m, seed=_OFFSET_SEED):
+    """(a copy of xy, the number of points moved): every point at a location
+    that an EARLIER point already had is moved up to max_m meters in a random
+    direction; the first point of each location stays where it is.
+
+    This is what the adehabitat package for R does with duplicated points in
+    its LoCoH functions (Calenge 2006: NNCH displaces them a set amount in a
+    random direction; LoCoH.k, LoCoH.r and LoCoH.a of adehabitatHR move them
+    slightly at random by default), and T-LoCoH offsets them one map unit by
+    default. It is offered because a place recorded many times (a roost, a
+    nest box) cannot form a hull: its points are then at one location, the
+    hull has no area, and the place can end up outside every isopleth.
+
+    The offsets are spread evenly over a circle of radius max_m. They come
+    from a generator started from the same seed for every set of points, so
+    the same points in the same order always move the same way: a run can be
+    repeated, and an individual analysed with others is offset exactly as it
+    is when analysed alone. The input features are never changed.
+    """
+    out = np.array(xy, dtype=float, copy=True)
+    seen, repeats = set(), []
+    for i in range(out.shape[0]):
+        key = (float(out[i, 0]), float(out[i, 1]))
+        if key in seen:
+            repeats.append(i)
+        else:
+            seen.add(key)
+    if not repeats or not max_m or not max_m > 0:
+        return out, 0
+    _shift(out, repeats, is_geographic, dist_mpu, max_m, np.random.default_rng(seed))
+    return out, len(repeats)
+
+
+def _shift(out, indices, is_geographic, dist_mpu, max_m, rng):
+    """Move the points of `out` at `indices`, in place, each in a random
+    direction by a distance spread evenly over a circle of radius max_m meters."""
+    angle = rng.random(len(indices)) * 2.0 * np.pi
+    dist = float(max_m) * np.sqrt(1.0 - rng.random(len(indices)))      # in (0, max_m]
+    east, north = dist * np.cos(angle), dist * np.sin(angle)           # meters
+    idx = np.asarray(indices)
+    if is_geographic:
+        per_degree = wg.HAVERSINE_RADIUS * np.pi / 180.0
+        cos_lat = np.maximum(np.cos(np.radians(out[idx, 1])), 1e-6)
+        out[idx, 0] += east / (per_degree * cos_lat)
+        out[idx, 1] += north / per_degree
+    else:
+        out[idx, 0] += east / dist_mpu
+        out[idx, 1] += north / dist_mpu
+
+
+def offset_points_in_a_line(original, current, index_sets, is_geographic, dist_mpu, max_m, seed):
+    """(a copy of current, the number of points moved): the points named in
+    index_sets, the points of hulls that came out as a line, are each moved up
+    to max_m meters in a random direction, like the repeated points.
+
+    A hull is a line when its points lie exactly in one line without being at
+    one location: GPS coordinates are recorded in steps, so three fixes apart
+    from the rest can share one latitude or one longitude to the last digit
+    (three barn owls of 29 each had such a group). offset_repeated_points does
+    not move them, since no two are at one location. adehabitat, whose
+    treatment of duplicated points that is, does NOT do this; it is done here
+    because it serves the same purpose, a hull for every point (Jeff,
+    2026-11-30: only the points of such hulls, not every point).
+
+    A point that was already moved (current differs from original) is left
+    where it is, so that no point ends farther than max_m from where it was
+    recorded. The input features are never changed.
+    """
+    out = np.array(current, dtype=float, copy=True)
+    wanted = sorted({int(j) for one in index_sets for j in one})
+    idx = [j for j in wanted
+           if out[j, 0] == original[j, 0] and out[j, 1] == original[j, 1]]
+    if not idx or not max_m or not max_m > 0:
+        return out, 0
+    _shift(out, idx, is_geographic, dist_mpu, max_m, np.random.default_rng(seed))
+    return out, len(idx)
+
+
+def _fine_sr(sr, factor=100.0):
+    """A copy of sr whose coordinate grid and XY tolerance are `factor` times
+    finer, for the geometry of points that were offset.
+
+    ArcGIS merges vertices closer than the XY tolerance, about 1 mm in the
+    usual spatial reference. Sixty points offset within a meter of one place
+    lie centimeters apart, some of them millimeters, and the hulls built on
+    them are a few centimeters across: on a real barn owl (RenPc2 of Huysman,
+    Castaneda and Johnson 2021, 62 fixes at one place) the union of those
+    hulls failed at the 284th hull with the usual tolerance, and ran with one
+    100 times finer. The outputs are written to a feature class with the
+    usual grid; only the hulls, their unions and the point counts are worked
+    out on the finer one. Returns sr itself if the copy cannot be made.
+    """
+    try:
+        clean = _clean_sr(sr)
+        fx, fy, units = str(clean.falseOriginAndUnits).split()[:3]
+        tol = float(clean.XYTolerance)
+        head = str(clean.exportToString()).split(";")[0]
+        fine = arcpy.SpatialReference()
+        fine.loadFromString("{};{} {} {!r};-100000 10000;-100000 10000;{!r};0.001;0.001;"
+                            "IsHighPrecision".format(head, fx, fy, float(units) * factor, tol / factor))
+        if not fine.XYTolerance < tol * 0.5:
+            return sr
+        return fine
+    except Exception:
+        return sr
+
+
+# ---------------------------------------------------------------------------
+# k from the number of points (Standard)
+# ---------------------------------------------------------------------------
+def k_from_points(n, multiple):
+    """k for n points as `multiple` times the square root of n, to the nearest
+    whole number, never less than 3 nor more than n. With multiple = 1 this
+    is the starting value k1 of Getz et al. (2007); they report that half the
+    square root worked better with 1,000 points, and name two thirds of it as
+    a rule that would have come within 50% of the best k."""
+    return max(3, min(int(n), int(round(float(multiple) * float(np.sqrt(n))))))
+
+
+def _k_rule_text(multiple):
+    for value, text in ((1.0, "the square root"), (2.0 / 3.0, "two thirds of the square root"),
+                        (0.5, "half the square root")):
+        if abs(float(multiple) - value) < 1e-9:
+            return text
+    return "{:g} times the square root".format(float(multiple))
 
 
 # ---------------------------------------------------------------------------
@@ -277,7 +411,7 @@ def _convex_hull(xy_subset, sr):
 # ---------------------------------------------------------------------------
 # Core algorithm
 # ---------------------------------------------------------------------------
-def build_local_hulls(xy, k, sr, is_geographic, messages=None):
+def build_local_hulls(xy, k, sr, is_geographic, messages=None, lines_out=None):
     """Build one convex hull per point from its k nearest neighbours.
 
     Returns (hulls, areas) as parallel lists, already sorted by area ascending.
@@ -304,6 +438,8 @@ def build_local_hulls(xy, k, sr, is_geographic, messages=None):
         hull = _convex_hull(xy[nearest], sr)
         if hull is None or hull.type != "polygon" or hull.area == 0:
             skipped += 1
+            if lines_out is not None:          # the caller wants the points of such hulls
+                lines_out.append(np.array(nearest))
             continue
         hulls.append(hull)
         areas.append(_polygon_area(hull, is_geographic))
@@ -311,7 +447,7 @@ def build_local_hulls(xy, k, sr, is_geographic, messages=None):
         if messages is not None and (i + 1) % 250 == 0:
             messages.addMessage("  ...hulls built for {:,} of {:,} points".format(i + 1, n))
 
-    if skipped and messages is not None:
+    if skipped and messages is not None and lines_out is None:
         messages.addWarningMessage(
             "{} hull(s) were degenerate (collinear or duplicate points) and skipped.".format(skipped))
 
@@ -329,7 +465,20 @@ def cumulative_unions(hulls_sorted, messages=None):
     _prog_start("Building cumulative isopleths...", len(hulls_sorted))
     for idx, hull in enumerate(hulls_sorted[1:], start=1):
         _prog(idx + 1, len(hulls_sorted))
-        acc = acc.union(hull)
+        try:
+            acc = acc.union(hull)
+        except ValueError:
+            # The geometry engine could not merge the two (shapes with
+            # vertices closer than the tolerance): once more, on shapes it
+            # has cleaned itself. Until 1.121.84 this stopped the tool with
+            # a traceback.
+            try:
+                acc = acc.buffer(0).union(hull.buffer(0))
+            except ValueError:
+                raise arcpy.ExecuteError(
+                    "The hulls could not be merged into isopleths: hull {:,} of {:,} is too small "
+                    "or too thin for the coordinate system's tolerance. If points were offset, "
+                    "try a greater offset distance.".format(idx + 1, len(hulls_sorted)))
         cumulative.append(acc)
         if messages is not None and (idx + 1) % 250 == 0:
             messages.addMessage("  ...unioned {:,} of {:,} hulls".format(idx + 1, len(hulls_sorted)))
@@ -342,16 +491,48 @@ def cumulative_point_counts(cumulative, xy, sr):
     Cumulative unions are nested, so each point is assigned to the first (lowest)
     isopleth it intersects; the count at index i is the number of points assigned
     at or below i. Matches the legacy "intersects" semantics.
+
+    The first isopleth of a point is found by halving: because the unions are
+    nested, "this isopleth does not touch the point" is true up to some index
+    and false from there on, so about log2(m) tests find the index. The test
+    itself (isopleth.disjoint(point)) is the one cumulative_point_counts_one_by_one
+    asks of every isopleth in turn, and the counts are the same; on 2,619 points
+    with k = 10 it is 30 thousand tests in place of some millions (2 seconds in
+    place of 140). A point that the widest isopleth does not touch is in none
+    of them (its own hull was degenerate and no other hull reaches it).
     """
+    n = len(xy)
+    m = len(cumulative)
+    counts = np.zeros(m, dtype=np.int64)
+    widest = cumulative[m - 1]
+
+    _prog_start("Counting the points each isopleth encloses...", n)
+    for q, (px, py) in enumerate(xy):
+        _prog(q + 1, n)
+        pt = arcpy.PointGeometry(arcpy.Point(float(px), float(py)), sr)
+        if widest.disjoint(pt):
+            continue                               # enclosed by no isopleth
+        lo, hi = 0, m - 1                          # cumulative[hi] touches the point
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if cumulative[mid].disjoint(pt):
+                lo = mid + 1
+            else:
+                hi = mid
+        counts[lo] += 1
+    return np.cumsum(counts)     # cumulative because unions are nested
+
+
+def cumulative_point_counts_one_by_one(cumulative, xy, sr):
+    """The counts of cumulative_point_counts as they were found until version
+    1.121.83: every isopleth in turn against every point not yet enclosed.
+    Kept as the reference the tests compare the faster search with."""
     point_geoms = [arcpy.PointGeometry(arcpy.Point(float(px), float(py)), sr) for px, py in xy]
     n = len(point_geoms)
     m = len(cumulative)
-    first_idx = [m] * n          # m == "never enclosed" (should not happen)
+    first_idx = [m] * n          # m == enclosed by no isopleth
     remaining = list(range(n))
-
-    _prog_start("Counting the points each isopleth encloses...", m)
     for i, poly in enumerate(cumulative):
-        _prog(i + 1, m)
         if not remaining:
             break
         still = []
@@ -366,8 +547,7 @@ def cumulative_point_counts(cumulative, xy, sr):
     for fi in first_idx:
         if fi < m:
             counts[fi] += 1
-    counts = np.cumsum(counts)   # cumulative because unions are nested
-    return counts
+    return np.cumsum(counts)
 
 
 # ---------------------------------------------------------------------------
@@ -540,15 +720,99 @@ def _long_date():
     return "{:%B} {}, {}".format(now, now.day, now.year)
 
 
-def _apply_metadata(out_path, summary, description):
-    """Set Title (= feature class name), Tags, Summary, and Description."""
+CREDITS_2004 = ("Tool by Jeff Jenness, Jenness Enterprises (https://www.jennessent.com). Method: "
+                "Getz and Wilmers (2004), " + GETZ_WILMERS_DOI + ".")
+CREDITS_2007 = ("Tool by Jeff Jenness, Jenness Enterprises (https://www.jennessent.com). Method: "
+                "Getz et al. (2007), " + GETZ_2007_DOI + ", building on Getz and Wilmers (2004), "
+                + GETZ_WILMERS_DOI + ".")
+
+
+def _apply_metadata(out_path, summary, description, credits=None):
+    """Set Title (= feature class name), Tags, Summary, Description and Credits."""
     from arcpy import metadata as md
     m = md.Metadata(out_path)
     m.title = arcpy.Describe(out_path).baseName
     m.tags = LOCOH_TAGS
     m.summary = summary
     m.description = description
+    if credits:
+        m.credits = credits
     m.save()
+
+
+def _analysis_facts(n, n_hulls, counts, msgs):
+    """What the messages and the metadata say of one analysis: its points, its
+    isopleths, the hulls that were degenerate, and the points that no isopleth
+    encloses. A degenerate hull adds no area (Getz et al. 2007 say the same of
+    a point with one neighbour or none in the r- method), so the points whose
+    only hulls are degenerate stay outside, and the widest isopleth holds less
+    than all of the points. The warning says so, since the row of the widest
+    isopleth is otherwise the only place it shows."""
+    outside = n - int(counts[-1])
+    if outside and msgs is not None:
+        if outside == 1:
+            said = ("1 of the {:,} points is in no isopleth: its hull was degenerate (repeated or "
+                    "collinear locations) and no other hull reaches it.").format(n)
+        else:
+            said = ("{:,} of the {:,} points are in no isopleth: the hull of each was degenerate "
+                    "(repeated or collinear locations) and no other hull reaches it.").format(outside, n)
+        msgs.addWarningMessage(
+            said + " The widest isopleth holds {:.1%} of the points.".format(counts[-1] / float(n)))
+    return {"n": n, "isopleths": n_hulls, "skipped": n - n_hulls, "outside": outside}
+
+
+def _facts_text(facts):
+    """', 508 hulls were degenerate (...) and left out, 398 points are in no
+    isopleth (the widest isopleth holds 62.7% of the points)', or '' when
+    neither happened."""
+    text = ""
+    if facts.get("skipped"):
+        text += (", 1 hull was" if facts["skipped"] == 1 else ", {:,} hulls were".format(
+            facts["skipped"])) + " degenerate (repeated or collinear locations) and left out"
+    if facts.get("outside"):
+        text += (", 1 point is" if facts["outside"] == 1 else ", {:,} points are".format(
+            facts["outside"])) + " in no isopleth (the widest isopleth holds {:.1%} of the points)".format(
+                (facts["n"] - facts["outside"]) / float(facts["n"]))
+    return text
+
+
+def _described(description, facts_list, group, params=None):
+    """The Description of an output, finished: for a run of one set of points,
+    the text with a sentence on degenerate hulls when there were any; for a run
+    made for each individual, the text, what the run says of the individuals,
+    and a list with a line for each individual (its points, its own value of the
+    parameter in `params`, its isopleths, and what was left out)."""
+    import html
+    offset = ""
+    moved = [f for f in facts_list if f.get("offset_text")]
+    if moved:
+        lined = sum(f.get("lined", 0) for f in moved)
+        offset = (" Before the analysis, each point at a location that an earlier point already had "
+                  "was offset by up to {} in a random direction ({:,} point(s) in all), as the "
+                  "adehabitat package for R does with duplicated points (Calenge 2006, {}).").format(
+                      moved[0]["offset_text"], sum(f.get("moved", 0) for f in moved), ADEHABITAT_DOI)
+        if lined:
+            offset += (" The points of each hull that still had no area, because they lay exactly "
+                       "in one line, were offset in the same way ({:,} point(s) in all); adehabitat "
+                       "does not do this, but it serves the same purpose.").format(lined)
+        offset += " The input points themselves were not changed."
+    if group is None:
+        extra = _facts_text(facts_list[0]) if facts_list else ""
+        return description + offset + (" " + extra[2:] + "." if extra else "")
+    items = []
+    for i, (label, facts) in enumerate(group.members):
+        line = "{}: {:,} points".format(label, facts.get("n", 0))
+        if params:
+            line += ", " + params[i]
+        line += ", {:,} isopleths".format(facts.get("isopleths", 0))
+        if facts.get("offset_text"):
+            line += ", {:,} repeated point(s) offset".format(facts.get("moved", 0))
+            if facts.get("lined"):
+                line += ", {:,} point(s) in a line offset".format(facts["lined"])
+        line += _facts_text(facts)
+        items.append("<li>" + html.escape(line, quote=False) + "</li>")
+    return ("<p>" + html.escape(description + group.sentence() + offset, quote=False) + "</p>"
+            + "<p><b>The individuals:</b></p><ul>" + "".join(items) + "</ul>")
 
 
 # Per-field descriptions for the LoCoH outputs (keyed by geodatabase field name;
@@ -602,12 +866,13 @@ def _apply_field_metadata(out_path, field_defs, is_isopleth, group=None):
 class _Group(object):
     """What a run made for each individual has to say in its outputs."""
 
-    def __init__(self, field_name, id_def, analysed, left_out, without_id):
+    def __init__(self, field_name, id_def, analysed, left_out, without_id, members=None):
         self.field_name = field_name    # the Individual ID field of the input
         self.id_def = id_def            # its copy in the output (_id_field_def)
         self.analysed = analysed        # number of individuals analysed
         self.left_out = left_out        # number that could not be analysed
         self.without_id = without_id    # points with no value in the field
+        self.members = members or []    # (label, facts) of each individual analysed
 
     def defs(self, field_defs):
         """The output's fields: the ID first, then the tool's own."""
@@ -636,7 +901,24 @@ def _range_text(values, unit):
 
 
 def write_metadata(out_path, in_base_name, k, n_points, is_geographic, individual_hulls, is_isopleth,
-                   group=None):
+                   group=None, facts_list=None, k_multiple=None):
+    """k_multiple: None when k was given as a number; otherwise the multiple
+    of the square root of the number of points that k was set to, for each
+    set of points from its own number (facts_list holds each k)."""
+    ks = [f.get("k", k) for f in (facts_list or [])] or [k]
+    if k_multiple is None:
+        k_phrase = ("{} (each local hull is built from a focal point and its {} nearest "
+                    "neighbours)").format(k, k - 1)
+    elif group is None:
+        k_phrase = ("{}, set automatically to {} of the number of points (each local hull is "
+                    "built from a focal point and its {} nearest neighbours)").format(
+                        ks[0], _k_rule_text(k_multiple), ks[0] - 1)
+    else:
+        k_phrase = ("set automatically, for each individual, to {} of the number of that "
+                    "individual's points (k = {}; each local hull is built from a focal point "
+                    "and its k - 1 nearest neighbours)").format(
+                        _k_rule_text(k_multiple),
+                        str(min(ks)) if min(ks) == max(ks) else "{} to {}".format(min(ks), max(ks)))
     coord_kind = "geographic" if is_geographic else "projected"
     method = "Haversine (spherical) formula" if is_geographic else "planar (Euclidean) distance"
     product = ("dissolved cumulative isopleth polygons" if is_isopleth
@@ -654,39 +936,44 @@ def write_metadata(out_path, in_base_name, k, n_points, is_geographic, individua
         "Convex Hull (LoCoH) home-range analysis. "
         "Input point features: '{base}' ({coord} coordinate system; "
         "nearest-neighbour distances computed using the {method}). "
-        "Number of nearest neighbours (k): {k} (each local hull is built from a "
-        "focal point and its {km1} nearest neighbours). "
+        "Number of nearest neighbours (k): {k_phrase}. "
         "{n:,} points were used in the analysis. "
         "The optional individual-hull output was {hulls}."
     ).format(product=product, base=in_base_name, coord=coord_kind, method=method,
-             k=k, km1=k - 1, n=n_points,
+             k_phrase=k_phrase, n=n_points,
              hulls=("also created" if individual_hulls else "not created"))
     if group is not None:
-        description += group.sentence()
         _apply_field_metadata(out_path, group.defs(STANDARD_FIELDS), is_isopleth, group)
     else:
         _apply_field_metadata(out_path, STANDARD_FIELDS, is_isopleth)
-    _apply_metadata(out_path, summary, description)
+    _apply_metadata(out_path, summary,
+                    _described(description, facts_list or [], group,
+                               ["k = {}".format(v) for v in ks] if group else None),
+                    CREDITS_2004)
 
 
 def write_metadata_adaptive(out_path, in_base_name, a_report, report_unit, used_max,
                             n_points, is_geographic, individual_hulls, is_isopleth,
-                            group=None, a_values=None):
-    """a_values: for a run made for each individual with the automatic length,
-    every individual's own length in the reporting unit."""
+                            group=None, a_values=None, facts_list=None, a_multiple=1.0):
+    """a_values: for a run made for each individual, every individual's own
+    length in the reporting unit. a_multiple: the multiple of the maximum
+    distance between two points that the automatic length was set to."""
     coord_kind = "geographic" if is_geographic else "projected"
     method = ("Haversine (spherical) formula" if is_geographic
               else "planar distance converted to meters")
     product = ("dissolved cumulative isopleth polygons" if is_isopleth
                else "individual local convex hulls")
+    of_what = ("the maximum distance" if a_multiple == 1.0
+               else "{:g} times the maximum distance".format(a_multiple))
     if group is not None and used_max:
-        a_phrase = ("set automatically, for each individual, to the maximum distance between "
+        a_phrase = ("set automatically, for each individual, to {} between "
                     "any pair of that individual's points ({})").format(
-                        _range_text(a_values or [a_report], report_unit))
+                        of_what, _range_text(a_values or [a_report], report_unit))
     else:
-        a_phrase = ("set automatically to the maximum distance between any pair of points "
+        a_phrase = ("set automatically to {of} between any pair of points "
                     "({a:,.2f} {unit})" if used_max
-                    else "specified as {a:,.2f} {unit}").format(a=a_report, unit=report_unit)
+                    else "specified as {a:,.2f} {unit}").format(of=of_what, a=a_report,
+                                                                unit=report_unit)
 
     summary = (
         'Adaptive (a-) Local Convex Hulls, calculated according to methods described by '
@@ -709,11 +996,13 @@ def write_metadata_adaptive(out_path, in_base_name, a_report, report_unit, used_
              method=method, n=n_points, unit=report_unit,
              hulls=("also created" if individual_hulls else "not created"))
     if group is not None:
-        description += group.sentence()
         _apply_field_metadata(out_path, group.defs(ADAPTIVE_FIELDS), is_isopleth, group)
     else:
         _apply_field_metadata(out_path, ADAPTIVE_FIELDS, is_isopleth)
-    _apply_metadata(out_path, summary, description)
+    params = (["a = {:,.2f} {}".format(v, report_unit) for v in a_values]
+              if group is not None and a_values else None)
+    _apply_metadata(out_path, summary, _described(description, facts_list or [], group, params),
+                    CREDITS_2007)
 
 
 def write_layer_file(out_fc, messages=None):
@@ -843,11 +1132,13 @@ def _reproject_in_place(fc, src_sr, messages=None):
 # The run shared by the three variants
 # ---------------------------------------------------------------------------
 def _run(variant, in_features, individual_field, out_isopleths, out_hulls, messages,
-         field_defs, analyse, write_meta):
+         field_defs, analyse, write_meta, offset_m=None, offset_text=None):
     """Read the points, analyse them, and write the outputs: as one set, or,
     with an Individual ID field, as one set for each individual.
 
-    analyse(xy, sr, is_geographic, dist_mpu, messages, say) returns
+    analyse(xy, sr, is_geographic, dist_mpu, messages, say, lines=None) returns
+        None when `lines` is a list and some hulls came out as a line (it has
+        then put the indices of their points into the list); otherwise
         (iso_rows, hull_rows, facts). iso_rows are the cumulative isopleths,
         largest first; hull_rows the individual hulls; each row is (geometry,
         Area, Point_Count, Point_Proportion, ...) in the order of field_defs.
@@ -893,23 +1184,72 @@ def _run(variant, in_features, individual_field, out_isopleths, out_hulls, messa
                 without, field.name))
     else:
         log("Read {:,} points ({} coordinate system).".format(n_read, kind))
+    if grouped and offset_m:
+        log("Each point at a location that an earlier point of the same individual already had is "
+            "offset by up to {} in a random direction, and so are the points of any hull that "
+            "still comes out as a line. The input points are not changed.".format(offset_text))
+
+    def analysed(ind, msgs, say, tell):
+        """analyse() for one set of points. With the offset chosen (offset_m)
+        the analysis is made on a COPY of the points in which
+          1. each point at a location an earlier point already had is moved
+             up to offset_m meters (offset_repeated_points), and then
+          2. the points of any hull that still comes out as a line are moved
+             in the same way (offset_points_in_a_line), and the hulls are
+             built again. adehabitat, whose treatment of duplicated points
+             step 1 is, does not do step 2; it serves the same purpose.
+        The counts are of that copy; ind.xy, and the input, stay as they
+        were. `tell`, when given, is told of each step in words."""
+        if not offset_m:
+            return analyse(ind.xy, sr, is_geographic, dist_mpu, msgs, say)
+        xy_i, moved = offset_repeated_points(ind.xy, is_geographic, dist_mpu, offset_m)
+        if tell:
+            tell("Offset {:,} point(s) at a location that an earlier point already had, by "
+                 "up to {} in a random direction. The input points are not changed.".format(
+                     moved, offset_text))
+        lined, result = 0, None
+        for attempt in (1, 2, 3):
+            lines = []
+            sr_i = _fine_sr(sr) if (moved or lined) else sr        # see _fine_sr
+            result = analyse(xy_i, sr_i, is_geographic, dist_mpu, msgs, say, lines)
+            if result is not None:
+                break
+            xy_i, more = offset_points_in_a_line(ind.xy, xy_i, lines, is_geographic, dist_mpu,
+                                                 offset_m, _OFFSET_SEED + attempt)
+            if not more:
+                break
+            lined += more
+            if tell:
+                tell("{:,} hull(s) came out as a line, their points lying exactly in one line: "
+                     "offset those {:,} point(s) in the same way, and building the hulls "
+                     "again.".format(len(lines), more))
+        if result is None:
+            # Still a line after three tries, or no point left that may be
+            # moved: as without the offset, with the usual warning.
+            sr_i = _fine_sr(sr) if (moved or lined) else sr
+            result = analyse(xy_i, sr_i, is_geographic, dist_mpu, msgs, say)
+        result[2].update({"moved": moved, "lined": lined, "offset_text": offset_text})
+        return result
 
     done = []                  # (individual, iso_rows, hull_rows, facts)
     left_out = 0
     try:
         for number, ind in enumerate(individuals, start=1):
             if not grouped:
-                done.append((ind,) + tuple(analyse(ind.xy, sr, is_geographic, dist_mpu,
-                                                   messages, log)))
+                done.append((ind,) + tuple(analysed(ind, messages, log, log)))
                 continue
             n_i = ind.xy.shape[0]
             _PROGRESS_PREFIX = '"{}" ({:,} of {:,}): '.format(ind.label, number, len(individuals))
             try:
                 if n_i < 3:
                     raise _Unusable("a hull needs at least 3 points.")
-                iso_rows, hull_rows, facts = analyse(
-                    ind.xy, sr, is_geographic, dist_mpu,
-                    _OneIndividualMessages(messages, ind.label), lambda _msg: None)
+                iso_rows, hull_rows, facts = analysed(
+                    ind, _OneIndividualMessages(messages, ind.label), lambda _msg: None, None)
+                if offset_m:
+                    facts["note"] = (facts.get("note", "")
+                                     + ", {:,} repeated point(s) offset".format(facts["moved"])
+                                     + ("" if not facts["lined"] else
+                                        ", {:,} point(s) in a line offset".format(facts["lined"])))
             except _Unusable as e:
                 left_out += 1
                 warn('Individual "{}" ({:,} point{}) was left out: {}'.format(
@@ -928,7 +1268,8 @@ def _run(variant, in_features, individual_field, out_isopleths, out_hulls, messa
     group, defs = None, field_defs
     if grouped:
         group = _Group(field.name, _id_field_def(field, [d[0] for d in done]),
-                       len(done), left_out, without)
+                       len(done), left_out, without,
+                       members=[(d[0].label, d[3]) for d in done])
         defs = group.defs(field_defs)
 
     def rows_of(which, largest_first):
@@ -986,26 +1327,42 @@ def _run(variant, in_features, individual_field, out_isopleths, out_hulls, messa
 # Entry point
 # ---------------------------------------------------------------------------
 def run_locoh_standard(in_features, k, out_isopleths, out_hulls=None, messages=None,
-                       individual_field=None):
+                       individual_field=None, k_multiple=None, offset_m=None, offset_text=None):
     """Standard (k-) LoCoH.
 
     individual_field: an optional field of in_features that names the
         individual each point belongs to. With it the analysis is made
         separately for each individual, and the outputs carry the field.
-        The same k is used for every individual; one with fewer than k
-        points is left out with a warning.
+        The same k is used for every individual, unless k_multiple is given;
+        one with fewer than k points is left out with a warning.
+    k_multiple: None to use k as given. Otherwise k is this multiple of the
+        square root of the number of points (k_from_points), and the k
+        argument is not used: 1 is the starting value of Getz et al. (2007),
+        and they also name two thirds and half of the square root. With an
+        Individual ID field each individual gets its own k from its own
+        number of points.
+    offset_m, offset_text: see _run and offset_repeated_points.
     """
-    k = int(k)
+    by_rule = k_multiple is not None
+    if by_rule and not float(k_multiple) > 0:
+        raise arcpy.ExecuteError("The multiple of the square root of the number of points must be "
+                                 "greater than zero.")
+    k_given = int(k) if k is not None else 0
 
-    def analyse(xy, sr, is_geographic, dist_mpu, msgs, say):
+    def analyse(xy, sr, is_geographic, dist_mpu, msgs, say, lines=None):
         n = xy.shape[0]
+        k = k_from_points(n, k_multiple) if by_rule else k_given
         if k < 3:
             raise arcpy.ExecuteError("Number of nearest neighbours (k) must be at least 3.")
         if k > n:
             raise _Unusable("k ({}) cannot exceed the number of points ({}).".format(k, n))
+        if by_rule:
+            say("k = {} ({} of the number of points, {:,}).".format(k, _k_rule_text(k_multiple), n))
 
         say("Pass 1: building local convex hulls...")
-        hulls_sorted, areas_sorted = build_local_hulls(xy, k, sr, is_geographic, msgs)
+        hulls_sorted, areas_sorted = build_local_hulls(xy, k, sr, is_geographic, msgs, lines)
+        if lines:
+            return None            # hulls that are lines: _run offsets their points and asks again
         if not hulls_sorted:
             raise _Unusable("No valid convex hulls could be built from the input.")
 
@@ -1027,15 +1384,20 @@ def run_locoh_standard(in_features, k, out_isopleths, out_hulls=None, messages=N
         hull_rows = [(hulls_sorted[i], areas_sorted[i], k, k_prop,
                       _density_per_sqkm(k, areas_sorted[i], is_geographic, dist_mpu))
                      for i in range(len(hulls_sorted))]
-        return iso_rows, hull_rows, {}
+        facts = _analysis_facts(n, len(hulls_sorted), counts, msgs)
+        facts["k"] = k
+        if by_rule:
+            facts["note"] = ", k = {}".format(k)
+        return iso_rows, hull_rows, facts
 
     def write_meta(out_path, is_isopleth, hulls_made, in_base, n_points, is_geographic,
                    facts_list, group):
-        write_metadata(out_path, in_base, k, n_points, is_geographic,
-                       individual_hulls=hulls_made, is_isopleth=is_isopleth, group=group)
+        write_metadata(out_path, in_base, k_given, n_points, is_geographic,
+                       individual_hulls=hulls_made, is_isopleth=is_isopleth, group=group,
+                       facts_list=facts_list, k_multiple=k_multiple)
 
     return _run("Standard", in_features, individual_field, out_isopleths, out_hulls, messages,
-                STANDARD_FIELDS, analyse, write_meta)
+                STANDARD_FIELDS, analyse, write_meta, offset_m=offset_m, offset_text=offset_text)
 
 
 # ---------------------------------------------------------------------------
@@ -1062,7 +1424,7 @@ def _max_pairwise_distance_m(xy, is_geographic, dist_mpu):
     return mx
 
 
-def build_adaptive_hulls(xy, sr, is_geographic, dist_mpu, a_meters, messages=None):
+def build_adaptive_hulls(xy, sr, is_geographic, dist_mpu, a_meters, messages=None, lines_out=None):
     """Build one hull per point from its adaptive (cumulative-distance <= a) neighbours.
 
     Returns (hulls, areas, counts, cumdists) as parallel lists sorted by point count
@@ -1087,6 +1449,8 @@ def build_adaptive_hulls(xy, sr, is_geographic, dist_mpu, a_meters, messages=Non
         hull = _convex_hull(xy[sel], sr)
         if hull is None or hull.type != "polygon" or hull.area == 0:
             skipped += 1
+            if lines_out is not None:          # the caller wants the points of such hulls
+                lines_out.append(np.array(sel))
             continue
         hulls.append(hull)
         areas.append(_polygon_area(hull, is_geographic))
@@ -1095,7 +1459,7 @@ def build_adaptive_hulls(xy, sr, is_geographic, dist_mpu, a_meters, messages=Non
         if messages is not None and (i + 1) % 250 == 0:
             messages.addMessage("  ...hulls built for {:,} of {:,} points".format(i + 1, n))
 
-    if skipped and messages is not None:
+    if skipped and messages is not None and lines_out is None:
         messages.addWarningMessage(
             "{} hull(s) were degenerate (collinear or duplicate points) and skipped.".format(skipped))
 
@@ -1108,7 +1472,8 @@ def build_adaptive_hulls(xy, sr, is_geographic, dist_mpu, a_meters, messages=Non
 
 
 def run_locoh_adaptive(in_features, a_meters, report_factor, report_unit,
-                       out_isopleths, out_hulls=None, messages=None, individual_field=None):
+                       out_isopleths, out_hulls=None, messages=None, individual_field=None,
+                       a_multiple=1.0, offset_m=None, offset_text=None):
     """Adaptive (a-) LoCoH.
 
     a_meters: the maximum cumulative length in meters, or None to use the maximum
@@ -1120,16 +1485,28 @@ def run_locoh_adaptive(in_features, a_meters, report_factor, report_unit,
         individual each point belongs to. With it the analysis is made
         separately for each individual, and the outputs carry the field. The
         automatic length is then found for each individual from its own points.
+    a_multiple: with a_meters None, a is this multiple of the maximum distance
+        between any pair of points (1 = that distance itself, the starting
+        value a1 of Getz et al. 2007; 0.5 = half of it). With an Individual ID
+        field it is the same multiple of each individual's own distance.
     """
     used_max = a_meters is None
+    a_multiple = float(a_multiple or 1.0)
+    if used_max and not a_multiple > 0:
+        raise arcpy.ExecuteError("The multiple of the maximum distance must be greater than zero.")
 
-    def analyse(xy, sr, is_geographic, dist_mpu, msgs, say):
+    def analyse(xy, sr, is_geographic, dist_mpu, msgs, say, lines=None):
         n = xy.shape[0]
         a = a_meters
         if used_max:
             say("Computing the maximum distance between any pair of points...")
-            a = _max_pairwise_distance_m(xy, is_geographic, dist_mpu)
-            say("  maximum pairwise distance a = {:,.2f} m".format(a))
+            a_max = _max_pairwise_distance_m(xy, is_geographic, dist_mpu)
+            a = a_max * a_multiple
+            if a_multiple == 1.0:
+                say("  maximum pairwise distance a = {:,.2f} m".format(a))
+            else:
+                say("  maximum pairwise distance = {:,.2f} m; a = {:g} x that = {:,.2f} m".format(
+                    a_max, a_multiple, a))
             if a <= 0:
                 raise _Unusable("The maximum cumulative length (a) must be greater than zero.")
         elif a <= 0:
@@ -1137,7 +1514,9 @@ def run_locoh_adaptive(in_features, a_meters, report_factor, report_unit,
 
         say("Pass 1: building adaptive local convex hulls (a = {:,.2f} m)...".format(a))
         hulls_sorted, areas_sorted, counts_sorted, cumdists_sorted = build_adaptive_hulls(
-            xy, sr, is_geographic, dist_mpu, a, msgs)
+            xy, sr, is_geographic, dist_mpu, a, msgs, lines)
+        if lines:
+            return None            # hulls that are lines: _run offsets their points and asks again
         if not hulls_sorted:
             raise _Unusable(
                 "No valid hulls were built: every focal point had fewer than 3 neighbours "
@@ -1162,18 +1541,25 @@ def run_locoh_adaptive(in_features, a_meters, report_factor, report_unit,
                       counts_sorted[i] / float(n), cumdist_report[i],
                       _density_per_sqkm(counts_sorted[i], areas_sorted[i], is_geographic, dist_mpu))
                      for i in range(len(hulls_sorted))]
-        return iso_rows, hull_rows, {
-            "a_m": a, "note": ", a = {:,.2f} m".format(a) if used_max else ""}
+        facts = _analysis_facts(n, len(hulls_sorted), counts, msgs)
+        note = ""
+        if used_max:
+            note = ", a = {:,.2f} m".format(a)
+            if a_multiple != 1.0:
+                note += " ({:g} x {:,.2f} m)".format(a_multiple, a / a_multiple)
+        facts.update({"a_m": a, "note": note})
+        return iso_rows, hull_rows, facts
 
     def write_meta(out_path, is_isopleth, hulls_made, in_base, n_points, is_geographic,
                    facts_list, group):
         values = [f["a_m"] / report_factor for f in facts_list]
         write_metadata_adaptive(out_path, in_base, values[0], report_unit, used_max,
                                 n_points, is_geographic, hulls_made, is_isopleth=is_isopleth,
-                                group=group, a_values=values)
+                                group=group, a_values=values, facts_list=facts_list,
+                                a_multiple=a_multiple if used_max else 1.0)
 
     return _run("Adaptive", in_features, individual_field, out_isopleths, out_hulls, messages,
-                ADAPTIVE_FIELDS, analyse, write_meta)
+                ADAPTIVE_FIELDS, analyse, write_meta, offset_m=offset_m, offset_text=offset_text)
 
 
 # ---------------------------------------------------------------------------
@@ -1193,7 +1579,8 @@ def _max_nearest_neighbor_distance_m(xy, is_geographic, dist_mpu):
     return mx
 
 
-def build_fixed_sphere_hulls(xy, sr, is_geographic, dist_mpu, r_meters, messages=None):
+def build_fixed_sphere_hulls(xy, sr, is_geographic, dist_mpu, r_meters, messages=None,
+                             lines_out=None):
     """Build one hull per point from the points within radius r (the "sphere of
     influence"), always including at least the focal point and its two nearest
     neighbours (Getz et al. 2007).
@@ -1216,6 +1603,8 @@ def build_fixed_sphere_hulls(xy, sr, is_geographic, dist_mpu, r_meters, messages
         hull = _convex_hull(xy[sel], sr)
         if hull is None or hull.type != "polygon" or hull.area == 0:
             skipped += 1
+            if lines_out is not None:          # the caller wants the points of such hulls
+                lines_out.append(np.array(sel))
             continue
         hulls.append(hull)
         areas.append(_polygon_area(hull, is_geographic))
@@ -1224,7 +1613,7 @@ def build_fixed_sphere_hulls(xy, sr, is_geographic, dist_mpu, r_meters, messages
         if messages is not None and (i + 1) % 250 == 0:
             messages.addMessage("  ...hulls built for {:,} of {:,} points".format(i + 1, n))
 
-    if skipped and messages is not None:
+    if skipped and messages is not None and lines_out is None:
         messages.addWarningMessage(
             "{} hull(s) were degenerate (collinear or duplicate points) and skipped.".format(skipped))
 
@@ -1236,22 +1625,26 @@ def build_fixed_sphere_hulls(xy, sr, is_geographic, dist_mpu, r_meters, messages
 
 def write_metadata_fixed_sphere(out_path, in_base_name, r_report, report_unit, used_auto,
                                 n_points, is_geographic, individual_hulls, is_isopleth,
-                                group=None, r_values=None):
-    """r_values: for a run made for each individual with the automatic radius,
-    every individual's own radius in the reporting unit."""
+                                group=None, r_values=None, facts_list=None, r_multiple=1.0):
+    """r_values: for a run made for each individual, every individual's own
+    radius in the reporting unit. r_multiple: the multiple of half the maximum
+    nearest-neighbour distance that the automatic radius was set to."""
     coord_kind = "geographic" if is_geographic else "projected"
     method = ("Haversine (spherical) formula" if is_geographic
               else "planar distance converted to meters")
     product = ("dissolved cumulative isopleth polygons" if is_isopleth
                else "individual local convex hulls")
+    of_what = ("half the maximum" if r_multiple == 1.0
+               else "{:g} times half the maximum".format(r_multiple))
     if group is not None and used_auto:
-        r_phrase = ("set automatically, for each individual, to half the maximum "
+        r_phrase = ("set automatically, for each individual, to {} "
                     "nearest-neighbour distance among that individual's points (r = {})").format(
-                        _range_text(r_values or [r_report], report_unit))
+                        of_what, _range_text(r_values or [r_report], report_unit))
     else:
-        r_phrase = ("set automatically to half the maximum nearest-neighbour distance "
+        r_phrase = ("set automatically to {of} nearest-neighbour distance "
                     "(r = {r:,.2f} {unit})" if used_auto
-                    else "specified as r = {r:,.2f} {unit}").format(r=r_report, unit=report_unit)
+                    else "specified as r = {r:,.2f} {unit}").format(of=of_what, r=r_report,
+                                                                    unit=report_unit)
 
     summary = (
         'Fixed-sphere (r-) Local Convex Hulls, calculated according to methods described by '
@@ -1272,15 +1665,18 @@ def write_metadata_fixed_sphere(out_path, in_base_name, r_report, report_unit, u
              method=method, n=n_points,
              hulls=("also created" if individual_hulls else "not created"))
     if group is not None:
-        description += group.sentence()
         _apply_field_metadata(out_path, group.defs(FIXEDSPHERE_FIELDS), is_isopleth, group)
     else:
         _apply_field_metadata(out_path, FIXEDSPHERE_FIELDS, is_isopleth)
-    _apply_metadata(out_path, summary, description)
+    params = (["r = {:,.2f} {}".format(v, report_unit) for v in r_values]
+              if group is not None and r_values else None)
+    _apply_metadata(out_path, summary, _described(description, facts_list or [], group, params),
+                    CREDITS_2007)
 
 
 def run_locoh_fixed_sphere(in_features, r_meters, report_factor, report_unit,
-                           out_isopleths, out_hulls=None, messages=None, individual_field=None):
+                           out_isopleths, out_hulls=None, messages=None, individual_field=None,
+                           r_multiple=1.0, offset_m=None, offset_text=None):
     """Fixed-sphere (r-) LoCoH.
 
     r_meters: the sphere radius in meters, or None to use half the maximum
@@ -1291,17 +1687,30 @@ def run_locoh_fixed_sphere(in_features, r_meters, report_factor, report_unit,
         individual each point belongs to. With it the analysis is made
         separately for each individual, and the outputs carry the field. The
         automatic radius is then found for each individual from its own points.
+    r_multiple: with r_meters None, r is this multiple of half the maximum
+        nearest-neighbour distance (1 = that half, the starting value r1 of
+        Getz et al. 2007; 2 = the maximum nearest-neighbour distance itself).
+        With an Individual ID field it is the same multiple of each
+        individual's own value.
     """
     used_auto = r_meters is None
+    r_multiple = float(r_multiple or 1.0)
+    if used_auto and not r_multiple > 0:
+        raise arcpy.ExecuteError("The multiple of the automatic radius must be greater than zero.")
 
-    def analyse(xy, sr, is_geographic, dist_mpu, msgs, say):
+    def analyse(xy, sr, is_geographic, dist_mpu, msgs, say, lines=None):
         n = xy.shape[0]
         r = r_meters
         if used_auto:
             say("Computing the radius (half the maximum nearest-neighbour distance)...")
             max_nn = _max_nearest_neighbor_distance_m(xy, is_geographic, dist_mpu)
-            r = max_nn / 2.0
-            say("  max nearest-neighbour distance = {:,.2f} m; radius r = {:,.2f} m".format(max_nn, r))
+            r = max_nn / 2.0 * r_multiple
+            if r_multiple == 1.0:
+                say("  max nearest-neighbour distance = {:,.2f} m; radius r = {:,.2f} m".format(
+                    max_nn, r))
+            else:
+                say("  max nearest-neighbour distance = {:,.2f} m; radius r = {:g} x half of that "
+                    "= {:,.2f} m".format(max_nn, r_multiple, r))
             if r <= 0:
                 raise _Unusable("The radius (r) must be greater than zero.")
         elif r <= 0:
@@ -1309,7 +1718,9 @@ def run_locoh_fixed_sphere(in_features, r_meters, report_factor, report_unit,
 
         say("Pass 1: building fixed-sphere local convex hulls (r = {:,.2f} m)...".format(r))
         hulls_sorted, areas_sorted, counts_sorted, sphere_sorted = build_fixed_sphere_hulls(
-            xy, sr, is_geographic, dist_mpu, r, msgs)
+            xy, sr, is_geographic, dist_mpu, r, msgs, lines)
+        if lines:
+            return None            # hulls that are lines: _run offsets their points and asks again
         if not hulls_sorted:
             raise _Unusable("No valid hulls were built from the input.")
 
@@ -1332,15 +1743,22 @@ def run_locoh_fixed_sphere(in_features, r_meters, report_factor, report_unit,
                       counts_sorted[i] / float(n), sphere_sorted[i],
                       _density_per_sqkm(counts_sorted[i], areas_sorted[i], is_geographic, dist_mpu))
                      for i in range(len(hulls_sorted))]
-        return iso_rows, hull_rows, {
-            "r_m": r, "note": ", r = {:,.2f} m".format(r) if used_auto else ""}
+        facts = _analysis_facts(n, len(hulls_sorted), counts, msgs)
+        note = ""
+        if used_auto:
+            note = ", r = {:,.2f} m".format(r)
+            if r_multiple != 1.0:
+                note += " ({:g} x {:,.2f} m)".format(r_multiple, r / r_multiple)
+        facts.update({"r_m": r, "note": note})
+        return iso_rows, hull_rows, facts
 
     def write_meta(out_path, is_isopleth, hulls_made, in_base, n_points, is_geographic,
                    facts_list, group):
         values = [f["r_m"] / report_factor for f in facts_list]
         write_metadata_fixed_sphere(out_path, in_base, values[0], report_unit, used_auto,
                                     n_points, is_geographic, hulls_made, is_isopleth=is_isopleth,
-                                    group=group, r_values=values)
+                                    group=group, r_values=values, facts_list=facts_list,
+                                    r_multiple=r_multiple if used_auto else 1.0)
 
     return _run("Fixed Sphere", in_features, individual_field, out_isopleths, out_hulls, messages,
-                FIXEDSPHERE_FIELDS, analyse, write_meta)
+                FIXEDSPHERE_FIELDS, analyse, write_meta, offset_m=offset_m, offset_text=offset_text)

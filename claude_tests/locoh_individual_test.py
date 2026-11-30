@@ -376,10 +376,13 @@ for tool, lead in (("LoCoHStandard", [8]),
                    ("LoCoHAdaptive", ["Maximum distance between any pair of points", None]),
                    ("LoCoHFixedSphere", ["Automatic (half the maximum nearest-neighbor distance)", None])):
     params = arcpy.GetParameterInfo(tool + "_jenness")
-    last = params[-1]
-    check("%s: the Individual ID field is its last parameter, optional, a field of the input" % tool,
+    # The field is the first parameter after the outputs. (It was the last one
+    # until 1.121.84, which added parameters AFTER it: locoh_multiples_test.py.)
+    names = [p.name for p in params]
+    last = params[names.index("out_hulls") + 1]
+    check("%s: the Individual ID field comes right after the outputs, optional, a field of the input" % tool,
           last.name == "individual_field" and last.parameterType == "Optional" and last.datatype == "Field"
-          and [p.name for p in params][-2] == "out_hulls", "%s %s" % (last.name, last.datatype))
+          and names.index("individual_field") == len(lead) + 3, "%s %s %s" % (last.name, last.datatype, names))
     run = getattr(arcpy.jenness, tool)
     # (An output named ..._LoCoHStandard would be taken for ArcGIS Pro's own
     # suggestion and replaced by the tool's default name: other names here.)
