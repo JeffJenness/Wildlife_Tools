@@ -268,6 +268,103 @@ internal static class Program
             SaveModel(over, Path.Combine(outDir, "chart_all_individuals_95.png"));
         }
 
+        // ---- the sweep values: where each method's sweep runs, and its starting value ------------
+        // (the values come from the add-in; the areas drawn from them below are made up)
+        Type eng = T("LocohSweepEngine");
+        double[] Values(string method, int n, double maxPair, double maxNN, int steps, out double start)
+        {
+            var a = new object[] { method, n, maxPair, maxNN, steps, 0.0 };
+            var v = (double[])eng.GetMethod("SweepValues", Any).Invoke(null, a);
+            start = (double)a[5];
+            return v;
+        }
+        bool Near(double a, double b) => Math.Abs(a - b) <= 1e-9 * Math.Max(Math.Abs(a), Math.Abs(b));
+        string Show(double[] v) => string.Join(", ", v.Select(x => x.ToString("0.###", CultureInfo.InvariantCulture)));
+        // the spacing the engine has always used, written out again here
+        double[] Spaced(double lo, double hi, int steps, double include)
+        {
+            var vals = new SortedSet<double>();
+            double llo = Math.Log(lo), lhi = Math.Log(hi);
+            for (int i = 0; i < steps; i++) vals.Add(Math.Exp(llo + (lhi - llo) * i / (steps - 1.0)));
+            if (include >= lo && include <= hi) vals.Add(include);
+            return vals.ToArray();
+        }
+        const double A1 = 5210.0, NN = 320.0;       // greatest distance between two points; greatest nearest-neighbor distance
+        const int Points = 1067;
+
+        double[] av = Values("a", Points, A1, NN, 12, out double aStart);
+        Check("the Adaptive sweep's starting value is the greatest distance between two points, and is one of the sweep values",
+            aStart == A1 && av.Contains(A1), Show(av));
+        Check("the Adaptive sweep runs from 2 percent of that distance to twice it",
+            Near(av.First(), 0.02 * A1) && Near(av.Last(), 2.0 * A1), Show(av));
+        Check("with the 12 steps the window starts with, 10 Adaptive sweep values are below the starting value and 2 above it",
+            av.Length == 13 && av.Count(v => v < A1) == 10 && av.Count(v => v > A1) == 2, Show(av));
+        Check("the other 12 Adaptive sweep values are evenly spaced on a logarithmic scale between those two ends",
+            av.Where(v => v != A1).SequenceEqual(Spaced(0.02 * A1, 2.0 * A1, 12, -1.0)));
+
+        double[] rv = Values("r", Points, A1, NN, 12, out double rStart);
+        Check("the Fixed Sphere sweep is as it was: from a quarter of r1 to 8 times r1, r1 half the greatest nearest-neighbor distance",
+            rStart == NN / 2.0 && rv.SequenceEqual(Spaced(NN / 8.0, NN * 4.0, 12, NN / 2.0)), Show(rv));
+        double[] rCapped = Values("r", Points, 1000.0, NN, 12, out _);
+        Check("the Fixed Sphere sweep still stops at half the greatest distance between two points",
+            Near(rCapped.Last(), 500.0) && rCapped.Contains(NN / 2.0), Show(rCapped));
+        double[] kv = Values("k", Points, A1, NN, 12, out double kStart);
+        var kWant = new SortedSet<int> { 33 };
+        for (int i = 0; i < 12; i++)
+            kWant.Add((int)Math.Round(Math.Exp(Math.Log(3) + (Math.Log(Points) - Math.Log(3)) * i / 11.0)));
+        Check("the Standard sweep is as it was: whole numbers from 3 to the number of points, starting value its square root",
+            kStart == 33.0 && kv.First() == 3.0 && kv.Last() == Points && kv.SequenceEqual(kWant.Select(k => (double)k)), Show(kv));
+
+        string faulty = "";
+        for (int steps = 4; steps <= 40; steps++)
+            foreach (string method in new[] { "k", "a", "r" })
+            {
+                double[] v = Values(method, Points, A1, NN, steps, out double start);
+                bool ok = v.Contains(start) && v.Zip(v.Skip(1), (p, q) => q > p && !Near(p, q)).All(b => b);
+                if (method == "a") ok = ok && v.First() < start && v.Last() > start;
+                if (!ok) faulty += method + " with " + steps + " steps; ";
+            }
+        Check("for every number of steps (4 to 40) the sweep values rise, none is swept twice, and the starting value is one of them; "
+            + "the Adaptive sweep always has values on both sides of it", faulty.Length == 0, faulty);
+        double[] r6 = Values("r", Points, A1, NN, 6, out _);
+        Check("a step that lands on the starting value is that value, not a second one beside it (Fixed Sphere, 6 steps)",
+            r6.Length == 6 && r6.Contains(NN / 2.0), Show(r6));
+
+        // an Adaptive chart: the dashed line is inside the chart, with points of the curves on both sides
+        object adaptive = Activator.CreateInstance(res, true);
+        Set(adaptive, "LayerName", "Owl_6_Points");
+        Set(adaptive, "Method", "a");
+        Set(adaptive, "N", Points);
+        Set(adaptive, "HeuristicParam", A1);
+        Set(adaptive, "HeuristicLabel", "a₁ = max pairwise = 5210 m");
+        var aSteps = (IList)Get(adaptive, "Steps");
+        foreach (double v in av)
+        {
+            double shape = 1.0 - Math.Exp(-v / 3000.0);                       // made up
+            object s = Activator.CreateInstance(T("LocohSweepStep"), true);
+            Set(s, "Param", v);
+            Set(s, "AreaKm95", 6.0 * shape);
+            Set(s, "AreaKm75", 2.8 * shape);
+            Set(s, "AreaKm50", 1.0 * shape);
+            aSteps.Add(s);
+        }
+        object aChart = One(adaptive);
+        double X(object pt) => (double)Get(pt, "X");
+        var dashed = Elements(aChart).Where(e => Get(e, "Kind").ToString() == "Line" && Get(e, "Dash").ToString() == "Dash").ToList();
+        double lineX = dashed.Count == 1 ? X(((IEnumerable)Get(dashed[0], "Points")).Cast<object>().First()) : double.NaN;
+        var curveXs = Elements(aChart).Where(e => Get(e, "Kind").ToString() == "Polyline"
+                && Math.Abs((double)Get(e, "StrokeWidthPt") - 1.8) < 1e-9)
+            .Select(e => ((IEnumerable)Get(e, "Points")).Cast<object>().Select(X).ToList()).ToList();
+        Check("the Adaptive chart's dashed line has 10 points of each curve to its left and 2 to its right",
+            dashed.Count == 1 && curveXs.Count == 3
+            && curveXs.All(xs => xs.Count == 13 && xs.Count(x => x < lineX - 1e-6) == 10 && xs.Count(x => x > lineX + 1e-6) == 2),
+            "line at " + lineX.ToString("0.###", CultureInfo.InvariantCulture));
+        object aLabel = Elements(aChart).FirstOrDefault(e => Get(e, "Kind").ToString() == "Text" && ((string)Get(e, "Text")).StartsWith("a₁"));
+        Check("the starting value's words are to the right of the dashed line, inside the chart",
+            aLabel != null && Get(aLabel, "Anchor").ToString() == "Start" && X(Get(aLabel, "Center")) > lineX
+            && X(Get(aLabel, "Center")) < curveXs[0].Max());
+        if (outDir != null) SaveModel(aChart, Path.Combine(outDir, "chart_adaptive.png"));
+
         // ---- the set: its summary and its table --------------------------------------------------
         Type setType = T("LocohSweepSet");
         object set = Activator.CreateInstance(setType, true);

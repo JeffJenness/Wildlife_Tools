@@ -142,7 +142,7 @@ namespace WildlifeTools
         /// The same analysis made separately for each individual named by
         /// <paramref name="idField"/>: each is swept on its own points, with
         /// sweep values and a starting heuristic that come from those points
-        /// alone (k up to ITS number of points, a up to ITS greatest
+        /// alone (k up to ITS number of points, a up to twice ITS greatest
         /// distance, r from ITS nearest-neighbor distances), exactly as if
         /// its points were a layer of their own.
         ///
@@ -430,31 +430,22 @@ namespace WildlifeTools
                     "The points all coincide -- no sweep is possible.");
 
             // ---- the sweep sequence + the published heuristic --------------
-            double[] sweep;
-            double heuristic;
+            double[] sweep = SweepValues(method, n, maxPair, maxNN, nSteps,
+                                         out double heuristic);
             if (method == "k")
             {
-                heuristic = Math.Max(3, Math.Min(n,
-                    (int)Math.Round(Math.Sqrt(n))));
-                sweep = LogSpacedInts(3, n, nSteps, (int)heuristic);
                 result.HeuristicParam = heuristic;
                 result.HeuristicLabel = "k₁ = √n = " +
                     (int)heuristic;
             }
             else if (method == "a")
             {
-                heuristic = maxPair;
-                sweep = LogSpaced(maxPair * 0.02, maxPair, nSteps, heuristic);
                 result.HeuristicParam = heuristic * mpu;
                 result.HeuristicLabel = "a₁ = max pairwise = " +
                     FormatMeters(heuristic * mpu);
             }
             else
             {
-                heuristic = maxNN / 2.0;
-                double hi = Math.Min(heuristic * 8.0, maxPair / 2.0);
-                if (hi <= heuristic) hi = heuristic * 2.0;
-                sweep = LogSpaced(heuristic / 4.0, hi, nSteps, heuristic);
                 result.HeuristicParam = heuristic * mpu;
                 result.HeuristicLabel = "r₁ = ½ max NN dist = " +
                     FormatMeters(heuristic * mpu);
@@ -646,15 +637,71 @@ namespace WildlifeTools
             return Math.Sqrt(best);
         }
 
+        /// <summary>The Adaptive sweep runs from this share of a₁ ...</summary>
+        internal const double AdaptiveSweepLow = 0.02;
+
+        /// <summary>... to this multiple of it. a₁ (the greatest distance
+        /// between two points) is the published STARTING value, not a
+        /// ceiling: a is a budget for the SUM of the distances to a point's
+        /// neighbors, so the hulls keep growing above it, and in Table 2 of
+        /// Getz et al. (2007) the best a lay above a₁ for one of the three
+        /// made-up datasets (24.4 against 19.7) and below it for the others.
+        /// The sweep used to stop AT a₁, which put the dashed line on the
+        /// last sweep value of every chart, with nothing to its right to
+        /// judge it by.</summary>
+        internal const double AdaptiveSweepHigh = 2.0;
+
+        /// <summary>
+        /// The parameter values of one sweep, ascending, in WORKING units
+        /// (k: a count), and the published starting value, which is always
+        /// one of them. No geometry: tested from the built DLL by
+        /// claude_tests/LocohExplorerTest.
+        ///   k: whole numbers from 3 to n; starting value the square root of n.
+        ///   a: from AdaptiveSweepLow to AdaptiveSweepHigh times a₁.
+        ///   r: from a quarter of r₁ to 8 times r₁ (no more than half the
+        ///      greatest distance between two points); r₁ = half the greatest
+        ///      nearest-neighbor distance.
+        /// </summary>
+        internal static double[] SweepValues(string method, int n,
+            double maxPair, double maxNN, int nSteps, out double heuristic)
+        {
+            if (method == "k")
+            {
+                heuristic = Math.Max(3, Math.Min(n,
+                    (int)Math.Round(Math.Sqrt(n))));
+                return LogSpacedInts(3, n, nSteps, (int)heuristic);
+            }
+            if (method == "a")
+            {
+                heuristic = maxPair;
+                return LogSpaced(maxPair * AdaptiveSweepLow,
+                                 maxPair * AdaptiveSweepHigh, nSteps,
+                                 heuristic);
+            }
+            heuristic = maxNN / 2.0;
+            double hi = Math.Min(heuristic * 8.0, maxPair / 2.0);
+            if (hi <= heuristic) hi = heuristic * 2.0;
+            return LogSpaced(heuristic / 4.0, hi, nSteps, heuristic);
+        }
+
         private static double[] LogSpaced(double lo, double hi, int steps,
             double include)
         {
-            var vals = new SortedSet<double>();
+            var vals = new List<double>();
             double llo = Math.Log(lo), lhi = Math.Log(hi);
             for (int i = 0; i < steps; i++)
                 vals.Add(Math.Exp(llo + (lhi - llo) * i / (steps - 1.0)));
-            if (include >= lo && include <= hi) vals.Add(include);
-            return vals.ToArray();
+            if (include >= lo && include <= hi)
+            {
+                // An evenly spaced value that lands on the starting value
+                // (to within rounding: r₁ is 2/5 of the way along its range,
+                // so 6, 11, 16 ... steps hit it) IS the starting value, and
+                // is not swept a second time one bit away from it.
+                int at = vals.FindIndex(v =>
+                    Math.Abs(v - include) <= 1e-9 * Math.Abs(include));
+                if (at >= 0) vals[at] = include; else vals.Add(include);
+            }
+            return vals.Distinct().OrderBy(v => v).ToArray();
         }
 
         private static double[] LogSpacedInts(int lo, int hi, int steps,
