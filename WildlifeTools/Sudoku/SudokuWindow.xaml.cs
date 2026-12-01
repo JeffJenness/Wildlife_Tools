@@ -595,6 +595,86 @@ namespace WildlifeTools.Sudoku
             Keyboard.Focus(this);
         }
 
+        // ------------------------------------------------------------------
+        //  the puzzle by itself: a picture to paste, a page to print
+        // ------------------------------------------------------------------
+        /// <summary>The puzzle as it stands now, for <see cref="SudokuPicture"/>:
+        /// the digits, the notes, and the ink each digit is shown in.</summary>
+        private SudokuSnapshot Snapshot()
+        {
+            var s = new SudokuSnapshot();
+            for (int r = 0; r < 9; r++)
+                for (int c = 0; c < 9; c++)
+                {
+                    s.Entry[r, c] = _entry[r, c];
+                    s.Given[r, c] = _given[r, c];
+                    Brush ink = _cellT[r, c].Foreground;
+                    s.Ink[r, c] = _given[r, c] ? SudokuInk.Given
+                        : ReferenceEquals(ink, _inkCorrect) ? SudokuInk.Correct
+                        : ReferenceEquals(ink, _inkWrong) ? SudokuInk.Wrong
+                        : SudokuInk.Entry;
+                    for (int d = 0; d < 9; d++)
+                        s.Notes[r, c, d] = _notes[r, c, d];
+                }
+            return s;
+        }
+
+        private System.Windows.Threading.DispatcherTimer _copyFlash;
+
+        /// <summary>Copy Image: a picture of the board alone, in the colors
+        /// of the skin in use, on the clipboard. The button says "Image
+        /// Copied" for a moment, as the Copy report buttons of the Online
+        /// Data windows say "Copied".</summary>
+        private void OnCopyImage(object sender, RoutedEventArgs e)
+        {
+            bool ok;
+            try
+            {
+                ok = SudokuPicture.PutOnClipboard(SudokuPicture.Bitmap(Snapshot(), _skin));
+            }
+            catch (Exception)
+            {
+                ok = false;
+            }
+            CopyLabel.Text = ok ? "Image Copied" : "Not copied";
+            if (_copyFlash == null)
+            {
+                _copyFlash = new System.Windows.Threading.DispatcherTimer(
+                    System.Windows.Threading.DispatcherPriority.Normal, Dispatcher);
+                _copyFlash.Tick += (_, __) =>
+                {
+                    _copyFlash.Stop();
+                    CopyLabel.Text = "Copy Image";
+                };
+            }
+            _copyFlash.Stop();
+            _copyFlash.Interval = SudokuPicture.FlashTime;
+            _copyFlash.Start();
+            Keyboard.Focus(this);
+        }
+
+        /// <summary>Print: the board alone on one page, on the printer chosen
+        /// in the print box of Windows, with the entries and notes made so
+        /// far. It prints in paper colors (white cells, black lines) in the
+        /// skin's lettering: see <see cref="SudokuPicture"/>.</summary>
+        private void OnPrint(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                string printer = SudokuPicture.Print(Snapshot(), _skin);
+                if (printer != null)
+                    StatusText.Text = printer.Length > 0
+                        ? $"{_difficultyName} — sent to {printer}."
+                        : $"{_difficultyName} — sent to the printer.";
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("The puzzle could not be printed.\n\n" + ex.Message,
+                    "Sudoku", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            Keyboard.Focus(this);
+        }
+
         private void UpdateStatus()
         {
             int remaining = 0;

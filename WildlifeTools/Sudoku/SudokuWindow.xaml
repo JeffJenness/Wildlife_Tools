@@ -4,7 +4,7 @@
         xmlns:controls="clr-namespace:ArcGIS.Desktop.Framework.Controls;assembly=ArcGIS.Desktop.Framework"
         Title="Sudoku"
         WindowStartupLocation="CenterOwner"
-        Width="470" Height="660" MinWidth="400" MinHeight="540"
+        Width="470" Height="660" MinWidth="444" MinHeight="540"
         ShowInTaskbar="False" Focusable="True">
   <!-- SKINNING: every color below is a DynamicResource that ApplySkin()
        replaces at runtime from the SudokuSkin palettes in the code-behind
@@ -140,6 +140,23 @@
           <ComboBox DockPanel.Dock="Left" x:Name="SkinBox" Width="130" Margin="6,0,0,0"
                     VerticalAlignment="Center" SelectionChanged="OnSkinChanged" />
           <Button DockPanel.Dock="Right" Style="{StaticResource HelpRound}" Click="OnHelp" />
+          <!-- the puzzle by itself (no buttons, no settings), with the
+               entries and notes made so far: on paper, or as a picture on
+               the clipboard -->
+          <Button DockPanel.Dock="Right" x:Name="PrintButton" Content="Print"
+                  Style="{StaticResource PuzzleButton}" Click="OnPrint"
+                  ToolTip="Print the puzzle as it stands, with your entries and notes, on any printer" />
+          <Button DockPanel.Dock="Right" x:Name="CopyButton"
+                  Style="{StaticResource PuzzleButton}" Click="OnCopyImage"
+                  ToolTip="Copy a picture of the puzzle as it stands, with your entries and notes, to paste somewhere else">
+            <Grid>
+              <!-- the longest thing the button says, drawn unseen, so that
+                   the button keeps one width whatever it says -->
+              <TextBlock Text="Image Copied" Visibility="Hidden" />
+              <TextBlock Text="Not copied" Visibility="Hidden" />
+              <TextBlock x:Name="CopyLabel" Text="Copy Image" HorizontalAlignment="Center" />
+            </Grid>
+          </Button>
         </DockPanel>
 
         <!-- row 3: the board (scales with the window) -->
@@ -179,8 +196,15 @@
           </Grid>
         </Viewbox>
 
-        <!-- row 4: status -->
-        <TextBlock Grid.Row="3" x:Name="StatusText" Margin="2,10,2,0"
+        <!-- row 4: status. It wraps: in one line it is wider than the
+             window as it opens in the Blueprint skin, and a line that is
+             wider than the window makes everything above it wider too, so
+             that the buttons at the right fall off the edge (seen 30
+             November 2026 when Copy Image and Print were added). The
+             window's least width, 444, is the width at which the two rows
+             of controls fit in the widest lettering (Blueprint: 391 of the
+             398 there are). claude_tests/SudokuPictureTest measures both. -->
+        <TextBlock Grid.Row="3" x:Name="StatusText" Margin="2,10,2,0" TextWrapping="Wrap"
                    FontFamily="{DynamicResource LabelFontFam}" FontStyle="Italic" FontSize="13"
                    Foreground="{DynamicResource InkBrush}" />
       </Grid>

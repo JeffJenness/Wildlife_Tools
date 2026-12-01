@@ -561,6 +561,53 @@ def _given_on_first_pass(parameters, *params):
             and any(p.altered for p in params))
 
 
+def _keep_suggested_output(parameters, p_in, p_out, workspace, proposed, ours, pros):
+    """Keeps a suggested output name in step with the input WITHOUT moving
+    the output out of the place the user put it.
+
+    The LoCoH tools suggest an output named after the input (and, for the
+    Standard tool, after k), in the input's own workspace, and keep the name
+    in step for as long as it is still a suggested name. They used to put
+    the WHOLE PATH back, workspace and all, on every pass through the dialog
+    on which the name was still a suggested one. So a user who pressed
+    Browse, went to another geodatabase and kept the suggested name was sent
+    straight back to the input's geodatabase (Jeff, 30 November 2026: the
+    Standard tool, with a warning that the dataset there already exists);
+    and a script that gave an output in another geodatabase under such a
+    name had it made beside the input instead.
+
+    ``proposed`` is the name the tool would suggest now; ``ours`` are the
+    patterns of the names it suggests, ``pros`` those of the names ArcGIS
+    Pro makes up by itself for an output. The rules:
+
+    - A value given on the first pass (a script, a model, a dialog opened
+      with its values filled in) is kept as it is.
+    - An empty box, a name with no folder, a name ArcGIS Pro made up, or a
+      suggested name when the INPUT has just been chosen or changed: the
+      whole suggestion, in the input's workspace.
+    - Otherwise a suggested name that is no longer the right one (k was
+      changed): the new name, in the folder the box already holds, with a
+      shapefile's extension if it has one.
+    - Anything else is the user's own and is left alone.
+    """
+    if _given_on_first_pass(parameters, p_out):
+        return
+    current = (p_out.valueAsText or "").strip()
+    folder, name = os.path.split(current.rstrip("\\/"))
+    extension = ""
+    if name.lower().endswith(".shp"):
+        name, extension = name[:-4], name[-4:]
+    by_pro = any(re.search(rx, name, re.IGNORECASE) for rx in pros)
+    by_us = any(re.search(rx, name, re.IGNORECASE) for rx in ours)
+    full = os.path.join(workspace, proposed) if workspace else proposed
+    if (name == "" or by_pro
+            or (by_us and (not folder or not p_in.hasBeenValidated))):
+        if current != full:
+            p_out.value = full
+    elif by_us and name != proposed:
+        p_out.value = os.path.join(folder, proposed + extension)
+
+
 def _resolve_raster_path(param):
     """A usable catalog path for a raster input parameter. A GPRasterLayer bound
     to a map layer can report its value as a 'CIMPATH=...' string (or a bare
@@ -740,7 +787,8 @@ class LoCoHStandard(object):
         #   <legal input name>_Cumulative_<k>k
         # in the input's workspace. This overrides ArcGIS Pro's auto-derived
         # "<input>_LoCoHStandard" name and tracks input/k changes, but leaves any
-        # genuinely custom name the user has typed.
+        # genuinely custom name the user has typed, and leaves the output in
+        # the place the user chose for it (_keep_suggested_output).
         p_in, p_k, p_out = parameters[0], parameters[1], parameters[2]
         # With a rule for k the number in the k box is not used.
         rule_word = self._k_rule(parameters[5].valueAsText)[1]
@@ -765,20 +813,11 @@ class LoCoHStandard(object):
             proposed = "{}_Cumulative_{}k".format(legal, int(p_k.value))
         else:
             proposed = "{}_Cumulative_k_{}".format(legal, rule_word)
-        full = os.path.join(workspace, proposed) if workspace else proposed
-
-        current = p_out.valueAsText or ""
-        cur_name = os.path.basename(current)
-        if cur_name.lower().endswith(".shp"):
-            cur_name = cur_name[:-4]
-        # Overwrite when the box is empty, still holds our last auto value, matches our
-        # own pattern (e.g. k changed), or holds Pro's derived "..._LoCoHStandard" name.
-        if (cur_name == "" or cur_name == self._auto_name
-                or re.search(r"_Cumulative_\d+k$", cur_name, re.IGNORECASE)
-                or re.search(r"_Cumulative_k_[a-z]*sqrtN$", cur_name, re.IGNORECASE)
-                or re.search(r"_LoCoHStandard\d*$", cur_name, re.IGNORECASE)):
-            p_out.value = full
-            self._auto_name = proposed
+        # The name follows the input and k; the place the user chose stays.
+        _keep_suggested_output(
+            parameters, p_in, p_out, workspace, proposed,
+            ours=(r"_Cumulative_\d+k$", r"_Cumulative_k_[a-z_]*sqrtN$"),
+            pros=(r"_LoCoHStandard\d*$",))
         return
 
     def updateMessages(self, parameters):
@@ -962,17 +1001,10 @@ class LoCoHAdaptive(object):
         except Exception:
             legal = _legalize(base)
         proposed = "{}_Adaptive_Cumulative".format(legal)
-        full = os.path.join(workspace, proposed) if workspace else proposed
-
-        current = p_out.valueAsText or ""
-        cur_name = os.path.basename(current)
-        if cur_name.lower().endswith(".shp"):
-            cur_name = cur_name[:-4]
-        if (cur_name == "" or cur_name == self._auto_name
-                or re.search(r"_Adaptive_Cumulative$", cur_name, re.IGNORECASE)
-                or re.search(r"_LoCoHAdaptive\d*$", cur_name, re.IGNORECASE)):
-            p_out.value = full
-            self._auto_name = proposed
+        # The name follows the input; the place the user chose stays.
+        _keep_suggested_output(
+            parameters, p_in, p_out, workspace, proposed,
+            ours=(r"_Adaptive_Cumulative$",), pros=(r"_LoCoHAdaptive\d*$",))
         return
 
     def updateMessages(self, parameters):
@@ -1172,17 +1204,10 @@ class LoCoHFixedSphere(object):
         except Exception:
             legal = _legalize(base)
         proposed = "{}_FixedSphere_Cumulative".format(legal)
-        full = os.path.join(workspace, proposed) if workspace else proposed
-
-        current = p_out.valueAsText or ""
-        cur_name = os.path.basename(current)
-        if cur_name.lower().endswith(".shp"):
-            cur_name = cur_name[:-4]
-        if (cur_name == "" or cur_name == self._auto_name
-                or re.search(r"_FixedSphere_Cumulative$", cur_name, re.IGNORECASE)
-                or re.search(r"_LoCoHFixedSphere\d*$", cur_name, re.IGNORECASE)):
-            p_out.value = full
-            self._auto_name = proposed
+        # The name follows the input; the place the user chose stays.
+        _keep_suggested_output(
+            parameters, p_in, p_out, workspace, proposed,
+            ours=(r"_FixedSphere_Cumulative$",), pros=(r"_LoCoHFixedSphere\d*$",))
         return
 
     def updateMessages(self, parameters):
