@@ -104,6 +104,7 @@ _HELP_PAGES = {
     "BAERBurnSeverity": "data-tools/baer-burn-severity.html",
     "LoadBurnSeverityBundle": "data-tools/load-burn-severity-bundle.html",
     "PRISMClimateData": "data-tools/prism-climate-data.html",
+    "SummarizePRISMData": "ecological-analysis/summarize-prism-data-for-features.html",
     "MultiSunHillshade": "cartography/multi-sun-hillshade.html",
     "NormalizeExistingHSM": "corridor-designer-tools/normalize-existing-hsm.html",
     "PatchAnalysis": "corridor-designer-tools/patch-analysis.html",
@@ -219,6 +220,7 @@ import inaturalist_observations  # noqa: E402
 import burn_severity  # noqa: E402
 import burn_severity_bundle  # noqa: E402
 import prism_climate  # noqa: E402
+import prism_summary  # noqa: E402
 import tool_metadata  # noqa: E402
 import error_report   # noqa: E402
 
@@ -684,7 +686,8 @@ class Toolbox(object):
                       GBIFSpeciesOccurrences, MovebankAnimalTracks,
                       INaturalistObservations, MTBSBurnSeverity,
                       RAVGBurnSeverity, BAERBurnSeverity,
-                      LoadBurnSeverityBundle, PRISMClimateData]
+                      LoadBurnSeverityBundle, PRISMClimateData,
+                      SummarizePRISMData]
 
 
 class LoCoHStandard(object):
@@ -19395,9 +19398,9 @@ class PRISMClimateData(object):
             "variable and date; this tool fetches each grid once, keeps it, "
             "and cuts it to the study area. The tool is meant to download "
             "PRISM data and to assemble it into one file that is ready for "
-            "analysis. A second tool, still in the planning stages, will "
-            "calculate PRISM statistics for the points, lines and polygons "
-            "that intersect that file. No account is needed. "
+            "analysis. A second tool, Summarize PRISM Data for Features, "
+            "makes a table of PRISM statistics for the points, lines and "
+            "polygons that lie on that file. No account is needed. "
             "Conterminous United States only. Works at every license level.")
         self.category = "Data Tools"
         self.canRunInBackground = False
@@ -19785,3 +19788,513 @@ class PRISMClimateData(object):
         except Exception:
             importlib.reload(error_report)
             error_report.report(messages, self.label, parameters)
+
+
+class SummarizePRISMData(object):
+    """Summarize PRISM Data for Features -- a table of PRISM climate data
+    for the points, lines or polygons of a layer. See
+    ``prism_summary.run``."""
+
+    def __init__(self):
+        self.label = "Summarize PRISM Data for Features"
+        self.description = (
+            "Makes a table of PRISM climate data for the points, lines or "
+            "polygons of a layer: precipitation, temperature, dew point, "
+            "vapor pressure deficit and solar radiation, for every date in "
+            "a span or summarized by month, season, calendar year, water "
+            "year or a season of your own, and optionally averaged across "
+            "the years. It reads the netCDF file that the PRISM Climate "
+            "Data tool writes, and also PRISM grids that are already on the "
+            "computer as BIL or TIFF files (loose or in zip files) or as "
+            "rasters in file geodatabases. A point has the value of its "
+            "cell or a value interpolated from the four nearest cells; a "
+            "line is summarized by the cells it crosses, weighted by the "
+            "length of line in each; a polygon by the cells whose centers "
+            "lie inside it, weighted by their true areas. The table has a "
+            "row for each feature and period, or a row for each feature "
+            "with a column for each variable and period. Works at every "
+            "license level.")
+        self.category = "Ecological Analysis Tools"
+        self.canRunInBackground = False
+
+    def getParameterInfo(self):
+        S = prism_summary
+        feats = arcpy.Parameter(
+            displayName="Features (points, lines or polygons; selection "
+                        "honored)",
+            name="in_features", datatype="GPFeatureLayer",
+            parameterType="Required", direction="Input")
+        feats.filter.list = ["Point", "Multipoint", "Polyline", "Polygon"]
+        idf = arcpy.Parameter(
+            displayName="Field that names each feature (the table always "
+                        "has the object ID)",
+            name="id_field", datatype="Field", parameterType="Optional",
+            direction="Input")
+        idf.parameterDependencies = [feats.name]
+        # A raster layer is taken as well, so that a layer of the map that
+        # shows the netCDF file can be dragged into the box (Jeff, 1
+        # December 2026). Without "GPRasterLayer" ArcGIS refuses a layer's
+        # name with ERROR 000732; with it the tool is handed the layer
+        # itself, and _data asks the layer for its file.
+        data = arcpy.Parameter(
+            displayName="PRISM data: the netCDF file from PRISM Climate "
+                        "Data, or folders and geodatabases of PRISM grids",
+            name="prism_data",
+            datatype=["DEFile", "DEWorkspace", "DEFolder", "GPRasterLayer"],
+            parameterType="Required", direction="Input", multiValue=True)
+        step = arcpy.Parameter(
+            displayName="Time step of the grids to use (when the folders "
+                        "hold more than one)",
+            name="time_step", datatype="GPString", parameterType="Optional",
+            direction="Input")
+        step.filter.type = "ValueList"
+        step.filter.list = list(prism_climate.TIME_STEPS)
+        step.enabled = False
+        res = arcpy.Parameter(
+            displayName="Resolution of the grids to use (when the folders "
+                        "hold more than one)",
+            name="resolution", datatype="GPString", parameterType="Optional",
+            direction="Input")
+        res.filter.type = "ValueList"
+        res.filter.list = list(prism_climate.RESOLUTIONS)
+        res.enabled = False
+        variables = arcpy.Parameter(
+            displayName="Climate variables (empty for all the data hold)",
+            name="variables", datatype="GPString", parameterType="Optional",
+            direction="Input", multiValue=True)
+        variables.filter.type = "ValueList"
+        variables.filter.list = list(prism_climate.LABELS)
+        date_from = arcpy.Parameter(
+            displayName="First day (empty for the first in the data)",
+            name="date_from", datatype="GPDate", parameterType="Optional",
+            direction="Input")
+        date_to = arcpy.Parameter(
+            displayName="Last day (empty for the last in the data)",
+            name="date_to", datatype="GPDate", parameterType="Optional",
+            direction="Input")
+        summary = arcpy.Parameter(
+            displayName="Summarize by", name="summarize_by",
+            datatype="GPString", parameterType="Required", direction="Input")
+        summary.filter.type = "ValueList"
+        summary.filter.list = list(S.SUMMARIES)
+        summary.value = S.S_EACH
+        first_month = arcpy.Parameter(
+            displayName="First month of the year or of the season",
+            name="first_month", datatype="GPString",
+            parameterType="Optional", direction="Input")
+        first_month.filter.type = "ValueList"
+        first_month.filter.list = list(S.MONTHS)
+        first_month.enabled = False
+        last_month = arcpy.Parameter(
+            displayName="Last month of the season", name="last_month",
+            datatype="GPString", parameterType="Optional", direction="Input")
+        last_month.filter.type = "ValueList"
+        last_month.filter.list = list(S.MONTHS)
+        last_month.enabled = False
+        across = arcpy.Parameter(
+            displayName="Then average each period across the years (the "
+                        "mean January, the mean water year)",
+            name="across_years", datatype="GPBoolean",
+            parameterType="Optional", direction="Input")
+        across.value = False
+        keep = arcpy.Parameter(
+            displayName="Keep periods that lack some of their time steps",
+            name="keep_incomplete", datatype="GPBoolean",
+            parameterType="Optional", direction="Input")
+        keep.value = False
+        layout = arcpy.Parameter(
+            displayName="Layout of the table", name="layout",
+            datatype="GPString", parameterType="Required", direction="Input")
+        layout.filter.type = "ValueList"
+        layout.filter.list = list(S.LAYOUTS)
+        layout.value = S.L_LONG
+        point_method = arcpy.Parameter(
+            displayName="Value at a point", name="point_method",
+            datatype="GPString", parameterType="Optional", direction="Input")
+        point_method.filter.type = "ValueList"
+        point_method.filter.list = list(S.POINT_METHODS)
+        point_method.value = S.PT_CELL
+        stats = arcpy.Parameter(
+            displayName="Also, for the cells of each line or polygon",
+            name="statistics", datatype="GPString", parameterType="Optional",
+            direction="Input", multiValue=True)
+        stats.filter.type = "ValueList"
+        stats.filter.list = list(S.STATISTICS)
+        out_table = arcpy.Parameter(
+            displayName="Output table", name="out_table", datatype="DETable",
+            parameterType="Required", direction="Output")
+        # Charts of the table (Jeff, 1 December 2026). The parameter comes
+        # after the output so that the order of the others stays as it was.
+        open_chart = arcpy.Parameter(
+            displayName="Open the charts of the table (one for each "
+                        "variable)",
+            name="open_chart", datatype="GPBoolean",
+            parameterType="Optional", direction="Input")
+        open_chart.value = False
+        written = arcpy.Parameter(
+            displayName="Rows written", name="rows_written",
+            datatype="GPLong", parameterType="Derived", direction="Output")
+        return [feats, idf, data, step, res, variables, date_from, date_to,
+                summary, first_month, last_month, across, keep, layout,
+                point_method, stats, out_table, open_chart, written]
+
+    def isLicensed(self):
+        return True
+
+    @staticmethod
+    def _map_layer(text):
+        """The raster layer of an open map that a name stands for, or None.
+        The active map is looked in first. Outside ArcGIS Pro there is no
+        open map and the answer is None."""
+        try:
+            aprx = arcpy.mp.ArcGISProject("CURRENT")
+        except Exception:
+            return None
+        maps = []
+        try:
+            if aprx.activeMap is not None:
+                maps.append(aprx.activeMap)
+        except Exception:
+            pass
+        try:
+            maps.extend(aprx.listMaps())
+        except Exception:
+            pass
+        return prism_summary.find_layer(maps, text)
+
+    @staticmethod
+    def _data(P):
+        """(the PRISM data as paths, a sentence for each layer that stood
+        for its file). A raster layer that shows the netCDF file is
+        replaced by the file. The parameter's values are asked for one by
+        one, since a layer's name says nothing of where its file is, and
+        arcpy.Describe names a temporary file for such a layer."""
+        p = P["prism_data"]
+        try:
+            items = [v for v in (p.values or []) if v is not None]
+        except Exception:
+            items = []
+        if not items:
+            items = prism_summary.clean_paths(p.valueAsText)
+        return prism_summary.data_paths(items, SummarizePRISMData._map_layer)
+
+    @staticmethod
+    def _outline(P):
+        """(what the PRISM data hold, None) or (None, why they could not be
+        read); (None, None) when no data are given yet."""
+        S = prism_summary
+        if not P["prism_data"].valueAsText:
+            return None, None
+        try:
+            paths, _notes = SummarizePRISMData._data(P)
+            return S.outline(paths, P["time_step"].valueAsText or None,
+                             P["resolution"].valueAsText or None), None
+        except S.PrismError as e:
+            return None, str(e)
+        except Exception as e:
+            return None, "The PRISM data could not be read: {}".format(e)
+
+    @staticmethod
+    def _kind(P):
+        """"point", "line" or "polygon" for the features, or None."""
+        try:
+            f = P["in_features"]
+            if not f.valueAsText:
+                return None
+            shape = arcpy.Describe(f.value or f.valueAsText).shapeType
+            return {"Point": "point", "Multipoint": "point",
+                    "Polyline": "line", "Polygon": "polygon"}.get(shape)
+        except Exception:
+            return None
+
+    def updateParameters(self, parameters):
+        S = prism_summary
+        P = {p.name: p for p in parameters}
+        first = _first_validation_cycle(parameters)
+        ts, rs = P["time_step"], P["resolution"]
+        # the user has just chosen other PRISM data in the dialog: a time
+        # step or resolution chosen for the old data may not be in the new
+        data_new = not first and not P["prism_data"].hasBeenValidated
+        if data_new:
+            ts.value = None
+            rs.value = None
+        kind_new = not first and (
+            data_new or not ts.hasBeenValidated or not rs.hasBeenValidated)
+        if not first and not ts.hasBeenValidated:
+            rs.value = None
+        o, _err = self._outline(P)
+        if o is not None:
+            ts.filter.list = list(o.steps_found) or list(
+                prism_climate.TIME_STEPS)
+            ts.enabled = len(o.steps_found) > 1
+            if o.needs != "time_step":
+                rs.filter.list = list(o.resolutions_found) or list(
+                    prism_climate.RESOLUTIONS)
+                rs.enabled = len(o.resolutions_found) > 1
+            else:
+                rs.enabled = False
+        elif not P["prism_data"].valueAsText:
+            ts.enabled = rs.enabled = False
+        known = o is not None and not o.needs
+        if known:
+            labels = [prism_climate.BY_CODE[c].label for c in o.codes]
+            vp = P["variables"]
+            vp.filter.list = labels
+            current = [str(v) for v in (vp.values or [])]
+            if kind_new or (not first and any(v not in labels and v not in o.codes for v in current)):
+                vp.values = labels
+            span = o.span()
+            if kind_new and span:
+                import datetime as _dt
+                for p, day in ((P["date_from"], span[0]),
+                               (P["date_to"], span[1])):
+                    inside = False
+                    try:
+                        have = prism_climate._as_date(p.value)
+                        inside = have is not None and span[0] <= have <= span[1]
+                    except Exception:
+                        pass
+                    if not (p.altered and inside):
+                        p.value = _dt.datetime(day.year, day.month, day.day)
+            allowed = [s for s in S.SUMMARIES
+                       if S.summary_allowed(s, o.time_step) is None]
+            sp = P["summarize_by"]
+            sp.filter.list = allowed
+            if not first and sp.valueAsText not in allowed:
+                sp.value = S.S_EACH
+        elif o is not None and o.held:
+            # a time step or a resolution is still to be chosen: offer the
+            # variables of the grids it may be chosen from, and no others
+            labels = [prism_climate.BY_CODE[c].label for c in o.held]
+            vp = P["variables"]
+            vp.filter.list = labels
+            current = [str(v) for v in (vp.values or [])]
+            kept = [v for v in current if v in labels or v in o.held]
+            if not first and len(kept) != len(current):
+                vp.values = kept or None
+        elif not P["prism_data"].valueAsText:
+            # no PRISM data chosen (or the box emptied again): the list
+            # is PRISM's own once more, not that of the data chosen before
+            P["variables"].filter.list = list(prism_climate.LABELS)
+        summary = P["summarize_by"].valueAsText or S.S_EACH
+        P["first_month"].enabled = summary in (S.S_YEAR_FROM, S.S_OWN)
+        P["last_month"].enabled = summary == S.S_OWN
+        P["across_years"].enabled = summary != S.S_ALL
+        kind = self._kind(P)
+        layout = P["layout"].valueAsText or S.L_LONG
+        P["point_method"].enabled = kind in (None, "point")
+        P["statistics"].enabled = kind != "point" and layout == S.L_LONG
+        # a chart needs a row for each period, and more than one period
+        P["open_chart"].enabled = (layout == S.L_LONG
+                                   and summary != S.S_ALL)
+        outp = P["out_table"]
+        if (not outp.altered and not outp.valueAsText
+                and P["in_features"].valueAsText):
+            try:
+                ws = str(arcpy.env.workspace or arcpy.env.scratchGDB or "")
+                if ws and not mahalanobis.is_memory_workspace(ws):
+                    stem = os.path.splitext(os.path.basename(
+                        str(P["in_features"].valueAsText)))[0]
+                    name = arcpy.ValidateTableName(stem + "_PRISM", ws)
+                    outp.value = arcpy.CreateUniqueName(name, ws)
+            except Exception:
+                pass
+        return
+
+    def updateMessages(self, parameters):
+        S = prism_summary
+        C = prism_climate
+        P = {p.name: p for p in parameters}
+        o, err = self._outline(P)
+        if err:
+            P["prism_data"].setErrorMessage(err)
+            return
+        if o is not None and o.needs:
+            P[o.needs].setErrorMessage(o.why)
+            return
+        summary = P["summarize_by"].valueAsText or S.S_EACH
+        fm, lm = P["first_month"].valueAsText, P["last_month"].valueAsText
+        ok = True
+        if summary == S.S_YEAR_FROM and not fm:
+            P["first_month"].setErrorMessage(
+                "Choose the month the year starts in.")
+            ok = False
+        if summary == S.S_OWN:
+            if not fm:
+                P["first_month"].setErrorMessage(
+                    "Choose the first month of the season.")
+                ok = False
+            if not lm:
+                P["last_month"].setErrorMessage(
+                    "Choose the last month of the season. A season may run "
+                    "across the new year: November to March, for example.")
+                ok = False
+        d0 = d1 = None
+        try:
+            d0 = C._as_date(P["date_from"].value)
+            d1 = C._as_date(P["date_to"].value)
+        except Exception:
+            ok = False
+        if d0 is not None and d1 is not None and d0 > d1:
+            P["date_to"].setErrorMessage(
+                "The first day is later than the last day.")
+            ok = False
+        across = bool(P["across_years"].value) and summary != S.S_ALL
+        keep = bool(P["keep_incomplete"].value)
+        layout = P["layout"].valueAsText or S.L_LONG
+        if o is None or not ok:
+            return
+        why = S.summary_allowed(summary, o.time_step)
+        if why:
+            P["summarize_by"].setErrorMessage(why)
+            return
+        try:
+            span = o.span()
+            if span and ((d1 is not None and d1 < span[0])
+                         or (d0 is not None and d0 > span[1])):
+                P["date_from"].setErrorMessage(
+                    "The PRISM data run from {} to {}: no time step lies in "
+                    "the span of dates asked for.".format(
+                        span[0].isoformat(), span[1].isoformat()))
+                return
+            labels = [str(v) for v in (P["variables"].values or [])]
+            rows_each, grids, seconds, left = S.estimate(
+                o, 0, labels or None, d0, d1, summary, fm, lm, across, keep)
+            if rows_each == 0:
+                P["summarize_by"].setErrorMessage(
+                    "No period of these dates has all its time steps, so "
+                    "there is nothing to summarize. Check \"Keep periods "
+                    "that lack some of their time steps\", choose a longer "
+                    "span of dates, or summarize another way."
+                    if left else
+                    "The PRISM data hold no time step in the span of dates "
+                    "asked for.")
+                return
+            if left:
+                P["keep_incomplete"].setWarningMessage(
+                    "{} period(s) lack some of their time steps and will be "
+                    "left out (counted once for each variable). The run's "
+                    "messages name them.".format(S.n0(left)))
+            n_codes = len([c for c in o.codes
+                           if not labels or C.BY_CODE[c].label in labels
+                           or c in labels])
+            outp = P["out_table"].valueAsText or ""
+            dbf = bool(outp) and mahalanobis.is_shapefile_target(
+                mahalanobis.dbf_table_path(outp))
+            if layout == S.L_WIDE:
+                why = S.too_wide(S.columns_needed(
+                    rows_each, n_codes, layout,
+                    bool(P["id_field"].valueAsText), across), dbf, across)
+                if why:
+                    P["layout"].setErrorMessage(why)
+                    return
+            elif rows_each >= 500 and P["in_features"].valueAsText:
+                try:
+                    f = P["in_features"]
+                    n = int(arcpy.management.GetCount(
+                        f.value or f.valueAsText)[0])
+                    if n * rows_each >= 2000000:
+                        P["layout"].setWarningMessage(
+                            "This will write {} rows: {} for each of {} "
+                            "features.".format(S.n0(n * rows_each),
+                                               S.n0(rows_each), S.n0(n)))
+                except Exception:
+                    pass
+            if o.kind == "catalog" and seconds > 90:
+                P["prism_data"].setWarningMessage(
+                    "{} grids to read, one file or raster each: about {}. "
+                    "(The netCDF file that PRISM Climate Data writes is "
+                    "read in seconds.)".format(
+                        S.n0(grids), gbif_occurrences.span(seconds)))
+        except S.PrismError as e:
+            P["summarize_by"].setErrorMessage(str(e))
+        except Exception:
+            pass
+        return
+
+    def execute(self, parameters, messages):
+        P = {p.name: p for p in parameters}
+        try:
+            _scripting_hint(messages, type(self).__name__)
+            importlib.reload(gbif_occurrences)
+            importlib.reload(prism_climate)
+            importlib.reload(prism_summary)
+            S = prism_summary
+            feats = P["in_features"]
+            layer = feats.value or feats.valueAsText
+            summary = P["summarize_by"].valueAsText or S.S_EACH
+            paths, notes = self._data(P)
+            for line in notes:
+                messages.addMessage(line)
+            out = S.run(
+                layer, paths,
+                P["out_table"].valueAsText,
+                id_field=P["id_field"].valueAsText or None,
+                variables=[str(v) for v in (P["variables"].values or [])],
+                date_from=P["date_from"].value, date_to=P["date_to"].value,
+                summary=summary,
+                first_month=P["first_month"].valueAsText or None,
+                last_month=P["last_month"].valueAsText or None,
+                across_years=bool(P["across_years"].value)
+                and summary != S.S_ALL,
+                layout=P["layout"].valueAsText or S.L_LONG,
+                point_method=P["point_method"].valueAsText or S.PT_CELL,
+                statistics=[str(v) for v in (P["statistics"].values or [])],
+                keep_incomplete=bool(P["keep_incomplete"].value),
+                time_step=P["time_step"].valueAsText or None,
+                resolution=P["resolution"].valueAsText or None,
+                messages=messages,
+                layer_name=os.path.basename(str(feats.valueAsText)))
+            P["rows_written"].value = int(out.get("written") or 0)
+            # a table in a plain folder is a dBASE table and was given the
+            # .dbf extension: point the output at what was written
+            if out.get("table") and out["table"] != P["out_table"].valueAsText:
+                try:
+                    P["out_table"].value = out["table"]
+                except Exception:
+                    pass
+            if P["open_chart"].value:
+                specs = out.get("charts") or []
+                if specs:
+                    try:
+                        # the charts go with the table into the map;
+                        # postExecute, below, opens them
+                        P["out_table"].charts = S.build_charts(specs)
+                        messages.addMessage(
+                            "{} chart(s) of the table were made, one for "
+                            "each variable. In ArcGIS Pro they are opened, "
+                            "and listed under the table in the Contents "
+                            "pane: "
+                            "{}.".format(len(specs), "; ".join(
+                                s["title"] for s in specs)))
+                    except Exception as e:
+                        messages.addWarningMessage(
+                            "The charts could not be made: {}".format(e))
+                else:
+                    messages.addWarningMessage("No chart was made. {}".format(
+                        out.get("no_charts") or "").strip())
+        except prism_summary.Cancelled:
+            messages.addWarningMessage("Cancelled. No table was written.")
+        except prism_summary.PrismError as e:
+            # a failure the user can act on: an error message and a clean
+            # return fail the tool without a traceback
+            messages.addErrorMessage(str(e))
+        except arcpy.ExecuteError as e:
+            messages.addErrorMessage(str(e) or arcpy.GetMessages(2))
+        except Exception:
+            importlib.reload(error_report)
+            error_report.report(messages, self.label, parameters)
+
+    def postExecute(self, parameters):
+        """After ArcGIS Pro has put the table in the map: opens the
+        charts, one for each variable, when charts were asked for.
+        Esri's own script tools open theirs here, in the same way (see
+        prism_summary, open_charts). Whatever goes wrong, the table and
+        its charts are there already, so nothing is said."""
+        try:
+            P = {p.name: p for p in parameters}
+            if P["open_chart"].value and P["out_table"].valueAsText:
+                prism_summary.open_charts(P["out_table"].valueAsText)
+        except Exception:
+            pass
+        return

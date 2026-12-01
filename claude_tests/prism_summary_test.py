@@ -1,0 +1,1428 @@
+# Wildlife and Forestry Tools for ArcGIS Pro
+# Copyright (C) 2000-2026 Jeff Jenness, Jenness Enterprises, Flagstaff, Arizona
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version, together with the additional terms
+# in LICENSE-ADDITIONAL-TERMS.md (preservation of the Lois Engelman
+# Memorial Award notice, marking of modified versions, use of names,
+# and an additional permission to link with ArcGIS Pro).
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Summarize PRISM Data for Features (prism_summary.py). Nothing here touches PRISM or anyone's data: the
+grids are made up, with values that say which month, row and column they belong to, and are written the way
+PRISM Climate Data writes its netCDF file, as BIL files, loose TIFF files and zipped TIFF files under PRISM's
+own names, and as rasters of a scratch geodatabase. The answers are worked out a second way in this file (plain arithmetic on
+the whole arrays, a point-in-polygon test one center at a time, ArcGIS's own lengths and areas).
+
+Run with Pro's Python:
+  "C:\\Program Files\\ArcGIS\\Pro\\bin\\Python\\envs\\arcgispro-py3\\python.exe" -X utf8 -B prism_summary_test.py
+"""
+import datetime
+import os
+import shutil
+import sys
+import tempfile
+import zipfile
+
+import numpy as np
+from osgeo import gdal, osr
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOLBOXES = os.path.join(HERE, "..", "WildlifeTools", "Toolboxes")
+sys.path.insert(0, TOOLBOXES)
+import prism_climate as P  # noqa: E402
+import prism_summary as S  # noqa: E402
+
+gdal.UseExceptions()
+passed = failed = 0
+
+
+def check(name, ok, detail=""):
+    global passed, failed
+    if ok:
+        passed += 1
+    else:
+        failed += 1
+        print("FAIL  %s  %s" % (name, str(detail)[:300]))
+
+
+def raises(name, kind, fn, has=None):
+    try:
+        fn()
+        check(name, False, "nothing was raised")
+    except kind as e:
+        check(name, has is None or has in str(e), str(e)[:200])
+
+
+def near(a, b, tol=1e-9):
+    a, b = np.asarray(a, dtype="float64"), np.asarray(b, dtype="float64")
+    return a.shape == b.shape and bool(np.all(np.isclose(a, b, rtol=tol, atol=tol, equal_nan=True)))
+
+
+work = tempfile.mkdtemp(prefix="prism_summary_test_")
+
+# ==========================================================================================================
+#  A. a feature's cells
+# ==========================================================================================================
+L = S.Lattice(-112.0, 36.0, 0.25, 8, 10)
+
+
+def cx(c):
+    return L.west + (c + 0.5) * L.cell
+
+
+def cy(r):
+    return L.north - (r + 0.5) * L.cell
+
+
+r, c, w = S.point_cells([-111.9], [35.9], L)
+check("a point: the cell it lies in", list(r) == [0] and list(c) == [0] and list(w) == [1.0])
+r, c, w = S.point_cells([cx(3)], [cy(2)], L, bilinear=True)
+check("bilinear, a point on a cell's center: that cell alone", list(r) == [2] and list(c) == [3] and near(w, [1.0]))
+r, c, w = S.point_cells([L.west + 4 * L.cell], [L.north - 3 * L.cell], L, bilinear=True)
+check("bilinear, a point on the corner four cells share: a quarter each",
+      sorted(zip(r, c)) == [(2, 3), (2, 4), (3, 3), (3, 4)] and near(w, [0.25] * 4))
+r, c, w = S.point_cells([cx(3) + 0.25 * L.cell], [cy(2) - 0.25 * L.cell], L, bilinear=True)
+got = dict(zip(zip(r, c), w))
+check("bilinear, a quarter of the way to the next centers",
+      near([got[(2, 3)], got[(2, 4)], got[(3, 3)], got[(3, 4)]], [0.5625, 0.1875, 0.1875, 0.0625]))
+# a surface that is a plane: bilinear interpolation gives the plane's own value at any point
+plane = lambda lon, lat: 3.0 * lon - 2.0 * lat + 7.0            # noqa: E731
+rng = np.random.default_rng(11)
+worst = 0.0
+for _ in range(50):
+    lon = rng.uniform(L.west + L.cell, L.east - L.cell)
+    lat = rng.uniform(L.south + L.cell, L.north - L.cell)
+    sets = S.CellSets([S.Feature(1, None, "point", [(np.array([lon]), np.array([lat]))])], L, True)
+    vals = plane(cx(sets.ucol), cy(sets.urow))
+    worst = max(worst, abs(sets.statistics(vals)["mean"][0] - plane(lon, lat)))
+check("bilinear interpolation of a plane gives the plane, at 50 points", worst < 1e-9, worst)
+r, c, w = S.point_cells([cx(1), cx(5), cx(5)], [cy(1), cy(6), cy(6)], L)
+check("a multipoint: every point counts the same", dict(zip(zip(r, c), w)) == {(1, 1): 1.0, (6, 5): 2.0})
+r, c, w = S.point_cells([L.west - 1.0], [cy(1)], L)
+check("a point outside the grid has no cell of it", not L.inside(r, c).any())
+
+# lines: against 200,000 points along the line, each put in its cell
+line = [(np.array([-111.93, -110.71, -110.2, -111.5]), np.array([35.91, 34.62, 35.55, 34.2]))]
+r, c, w = S.line_cells(line, L)
+xs, ys = line[0]
+dense_x, dense_y = [], []
+for i in range(len(xs) - 1):
+    t = (np.arange(60000) + 0.5) / 60000
+    dense_x.append(xs[i] + t * (xs[i + 1] - xs[i]))
+    dense_y.append(ys[i] + t * (ys[i + 1] - ys[i]))
+    seg_len = S._meters(xs[i + 1] - xs[i], ys[i + 1] - ys[i], (ys[i] + ys[i + 1]) / 2)
+brute = {}
+for i in range(len(xs) - 1):
+    t = (np.arange(60000) + 0.5) / 60000
+    px, py = xs[i] + t * (xs[i + 1] - xs[i]), ys[i] + t * (ys[i + 1] - ys[i])
+    piece = S._meters((xs[i + 1] - xs[i]) / 60000, (ys[i + 1] - ys[i]) / 60000, py)
+    rr = np.floor((L.north - py) / L.cell).astype(int)
+    cc = np.floor((px - L.west) / L.cell).astype(int)
+    for a, b, m in zip(rr, cc, piece):
+        brute[(a, b)] = brute.get((a, b), 0.0) + m
+mine = dict(zip(zip(r.tolist(), c.tolist()), w.tolist()))
+check("a line's cells are the cells its points fall in", set(mine) == set(brute),
+      sorted(set(mine) ^ set(brute))[:6])
+check("and each cell's length of line is right to a part in 10,000",
+      all(abs(mine[k] - brute[k]) <= 1e-4 * sum(brute.values()) for k in brute))
+check("the lengths add up to the line's length", abs(sum(mine.values()) - sum(brute.values())) < 1e-6 * sum(mine.values()))
+r, c, w = S.line_cells([(np.array([cx(2) - 0.01, cx(2) + 0.01]), np.array([cy(2), cy(2) + 0.02]))], L)
+check("a line inside one cell: that cell", list(zip(r, c)) == [(2, 2)])
+r, c, w = S.line_cells([(np.array([cx(2), cx(2)]), np.array([cy(2), cy(2)]))], L)
+check("a line with no length has no cells of its own", len(r) == 0)
+f = S.Feature(1, None, "line", [(np.array([cx(2), cx(2)]), np.array([cy(2), cy(2)]))])
+r, c, w, how = S.feature_cells(f, L)
+check("and is given the cell of its first vertex", list(zip(r, c)) == [(2, 2)])
+
+
+def inside_slow(x, y, rings):
+    """Even-odd, one point at a time."""
+    odd = False
+    for xs_, ys_ in rings:
+        n = len(xs_)
+        for i in range(n):
+            x1, y1, x2, y2 = xs_[i], ys_[i], xs_[(i + 1) % n], ys_[(i + 1) % n]
+            if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+                odd = not odd
+    return odd
+
+
+outer = (np.array([-111.8, -110.3, -109.7, -110.6, -111.6]), np.array([35.8, 35.95, 34.9, 34.15, 34.4]))
+hole = (np.array([-110.9, -110.4, -110.5, -111.0]), np.array([35.3, 35.2, 34.8, 34.9]))
+r, c = S.polygon_cells([outer, hole], L)
+slow = set((i, j) for i in range(L.rows) for j in range(L.cols) if inside_slow(cx(j), cy(i), [outer, hole]))
+check("a polygon with a hole: the cells whose centers are inside, by a slow test of every center",
+      set(zip(r.tolist(), c.tolist())) == slow and len(r) == len(slow), (len(r), len(slow)))
+# two polygons that share an edge running exactly through cell centers
+left = (np.array([cx(1) - 0.1, cx(4), cx(4), cx(1) - 0.1]), np.array([cy(1) + 0.1, cy(1) + 0.1, cy(5) - 0.1, cy(5) - 0.1]))
+right = (np.array([cx(4), cx(7) + 0.1, cx(7) + 0.1, cx(4)]), np.array([cy(1) + 0.1, cy(1) + 0.1, cy(5) - 0.1, cy(5) - 0.1]))
+both = (np.array([cx(1) - 0.1, cx(7) + 0.1, cx(7) + 0.1, cx(1) - 0.1]), np.array([cy(1) + 0.1, cy(1) + 0.1, cy(5) - 0.1, cy(5) - 0.1]))
+a = set(zip(*[v.tolist() for v in S.polygon_cells([left], L)]))
+b = set(zip(*[v.tolist() for v in S.polygon_cells([right], L)]))
+whole = set(zip(*[v.tolist() for v in S.polygon_cells([both], L)]))
+check("two polygons that share an edge through cell centers: no cell in both, none lost",
+      not (a & b) and (a | b) == whole and len(whole) == 35, (len(a), len(b), len(whole)))
+tiny = S.Feature(7, None, "polygon", [(np.array([cx(3) + 0.02, cx(3) + 0.05, cx(3) + 0.05, cx(3) + 0.02]),
+                                       np.array([cy(4) + 0.02, cy(4) + 0.02, cy(4) + 0.05, cy(4) + 0.05]))])
+r, c, w, how = S.feature_cells(tiny, L)
+check("a polygon that holds no cell center: the cell its boundary crosses",
+      how == "touched" and list(zip(r, c)) == [(4, 3)] and near(w, S.row_areas_km2(L, [4])))
+astride = S.Feature(8, None, "polygon", [(np.array([cx(3) + 0.1, cx(3) + 0.14, cx(3) + 0.14, cx(3) + 0.1]),
+                                          np.array([cy(4) - 0.1, cy(4) - 0.1, cy(4) - 0.14, cy(4) - 0.14]))])
+r, c, w, how = S.feature_cells(astride, L)
+check("one that lies across four cells and holds no center: those four",
+      how == "touched" and sorted(zip(r, c)) == [(4, 3), (4, 4), (5, 3), (5, 4)])
+edges = [L.north - i * L.cell for i in range(L.rows + 1)]
+check("a cell's true area is the area PRISM Climate Data writes into its file",
+      near(S.row_areas_km2(L, np.arange(L.rows)), P.cell_areas_km2(edges, L.cell), 1e-12))
+far = S.Feature(9, None, "polygon", [(np.array([-100.0, -99.0, -99.0, -100.0]), np.array([30.0, 30.0, 31.0, 31.0]))])
+check("a polygon outside the grid has no cells", len(S.feature_cells(far, L)[0]) == 0)
+
+# the statistics of cells
+sets = S.CellSets([S.Feature(1, None, "polygon", [both]), far, tiny], L)
+vals = np.arange(len(sets.urow), dtype="float64")
+vals[3] = np.nan
+st = sets.statistics(vals, ("min", "max", "sd", "count"))
+mine_cells = sets.cell[sets.ptr[0]:sets.ptr[1]]
+wts = sets.weight[sets.ptr[0]:sets.ptr[1]]
+ok = np.isfinite(vals[mine_cells])
+mean = np.average(vals[mine_cells][ok], weights=wts[ok])
+sd = np.sqrt(np.average((vals[mine_cells][ok] - mean) ** 2, weights=wts[ok]))
+check("the weighted mean, lowest, highest, standard deviation and number of a feature's cells, a cell with "
+      "no data left out",
+      near([st["mean"][0], st["min"][0], st["max"][0], st["sd"][0], st["count"][0]],
+           [mean, np.nanmin(vals[mine_cells]), np.nanmax(vals[mine_cells]), sd, ok.sum()]),
+      (st["mean"][0], mean, st["sd"][0], sd))
+check("a feature with no cells has no numbers", all(np.isnan(st[k][1]) for k in ("mean", "min", "max", "sd")))
+
+# ==========================================================================================================
+#  B. periods
+# ==========================================================================================================
+months = [datetime.date(2019 + i // 12, i % 12 + 1, 1) for i in range(36)]
+M = P.STEP_MONTHLY
+ps = S.plan_periods(months, M, S.S_EACH)
+check("each time step: a period for each month", len(ps) == 36 and ps[0].label == "2019-01" and ps[0].expected == 1
+      and ps[35].token == "2021_12" and ps[35].short == "_202112")
+ps = S.plan_periods(months, M, S.S_SEASON)
+by = {p.label: p for p in ps}
+check("seasons: DJF is named for the year of its January",
+      by["2020 DJF"].start == datetime.date(2019, 12, 1) and by["2020 DJF"].end == datetime.date(2020, 3, 1)
+      and [months[i] for i in by["2020 DJF"].steps] == [datetime.date(2019, 12, 1), datetime.date(2020, 1, 1),
+                                                           datetime.date(2020, 2, 1)])
+check("the first DJF lacks its December and the last has only its December",
+      len(by["2019 DJF"].steps) == 2 and len(by["2022 DJF"].steps) == 1 and by["2019 DJF"].expected == 3)
+check("13 seasons in three years of months, in order", [p.label for p in ps][:5] == [
+    "2019 DJF", "2019 MAM", "2019 JJA", "2019 SON", "2020 DJF"] and len(ps) == 13)
+check("a season is named by the letters of its months, which hold in both hemispheres",
+      all(p.label.split()[1] in ("DJF", "MAM", "JJA", "SON") for p in ps)
+      and (by["2020 DJF"].token, by["2020 DJF"].short, by["2020 DJF"].group_token, by["2020 DJF"].group_short,
+           by["2020 DJF"].group_label) == ("2020_DJF", "_2020DJF", "DJF", "_DJF", "DJF (December to February)")
+      and not any(w in " ".join(p.label + p.group_label for p in ps)
+                  for w in ("Winter", "Spring", "Summer", "Fall", "Autumn")))
+ps = S.plan_periods(months, M, S.S_WATER)
+check("water years run from October to September and are named for the year they end in",
+      [(p.label, len(p.steps), p.expected) for p in ps] == [
+          ("Water year 2019", 9, 12), ("Water year 2020", 12, 12), ("Water year 2021", 12, 12),
+          ("Water year 2022", 3, 12)]
+      and ps[1].start == datetime.date(2019, 10, 1) and ps[1].end == datetime.date(2020, 10, 1)
+      and ps[1].token == "WY2020")
+ps = S.plan_periods(months, M, S.S_YEAR)
+check("calendar years", [(p.label, len(p.steps)) for p in ps] == [("2019", 12), ("2020", 12), ("2021", 12)])
+ps = S.plan_periods(months, M, S.S_YEAR_FROM, first_month="July")
+check("a year that starts in July", [p.label for p in ps] == [
+    "Jul 2018 to Jun 2019", "Jul 2019 to Jun 2020", "Jul 2020 to Jun 2021", "Jul 2021 to Jun 2022"]
+    and [len(p.steps) for p in ps] == [6, 12, 12, 6] and ps[1].year == 2020)
+check("a year that starts in January is the calendar year",
+      [p.label for p in S.plan_periods(months, M, S.S_YEAR_FROM, first_month=1)] == ["2019", "2020", "2021"])
+ps = S.plan_periods(months, M, S.S_OWN, first_month="April", last_month="September")
+check("a season of the user's own, April to September",
+      [(p.label, len(p.steps), p.expected) for p in ps] == [("Apr to Sep 2019", 6, 6), ("Apr to Sep 2020", 6, 6),
+                                                            ("Apr to Sep 2021", 6, 6)])
+ps = S.plan_periods(months, M, S.S_OWN, first_month="Nov", last_month="Mar")
+check("a season that crosses the new year is named for the year it ends in",
+      [(p.label, len(p.steps), p.expected, p.year) for p in ps] == [
+          ("Nov 2018 to Mar 2019", 3, 5, 2019), ("Nov 2019 to Mar 2020", 5, 5, 2020),
+          ("Nov 2020 to Mar 2021", 5, 5, 2021), ("Nov 2021 to Mar 2022", 2, 5, 2022)])
+ps = S.plan_periods(months, M, S.S_OWN, first_month=7, last_month=7)
+check("a season of one month", [p.label for p in ps] == ["Jul 2019", "Jul 2020", "Jul 2021"])
+ps = S.plan_periods(months, M, S.S_ALL, date_from="2019-06-01", date_to="2020-05-31")
+check("the whole span, between two days", len(ps) == 1 and ps[0].label == "2019-06 to 2020-05"
+      and len(ps[0].steps) == 12 and ps[0].expected == 12)
+ps = S.plan_periods(months, M, S.S_EACH, date_from=datetime.datetime(2020, 1, 1), date_to="2020-12-01")
+check("a month is used when its first day is in the span", len(ps) == 12)
+days = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(366)]
+ps = S.plan_periods(days, P.STEP_DAILY, S.S_MONTH)
+check("days into months: February 2020 has 29", len(ps) == 12 and ps[1].expected == 29 and len(ps[1].steps) == 29)
+ps = S.plan_periods(days, P.STEP_DAILY, S.S_EACH)
+check("each day", len(ps) == 366 and ps[59].label == "2020-02-29" and ps[59].short == "20200229"
+      and ps[59].group_label == "February 29")
+ps = S.plan_periods(days, P.STEP_DAILY, S.S_SEASON)
+check("days into seasons: MAM has 92 days", by and [p.expected for p in ps if p.label == "2020 MAM"] == [92])
+years = [datetime.date(y, 1, 1) for y in range(2000, 2010)]
+check("annual grids: each year", len(S.plan_periods(years, P.STEP_ANNUAL, S.S_EACH)) == 10)
+raises("annual grids cannot be summarized by season", S.PrismError,
+       lambda: S.plan_periods(years, P.STEP_ANNUAL, S.S_SEASON), "annual grids")
+raises("a year that starts in a month needs the month", S.PrismError,
+       lambda: S.plan_periods(months, M, S.S_YEAR_FROM), "month the year starts")
+raises("a season needs both months", S.PrismError,
+       lambda: S.plan_periods(months, M, S.S_OWN, first_month=4), "first month and the last")
+raises("a first day after the last day", S.PrismError,
+       lambda: S.plan_periods(months, M, S.S_EACH, date_from="2021-01-01", date_to="2020-01-01"), "later")
+check("months by name or number", S.month_number("october") == 10 and S.month_number("3") == 3
+      and S.month_number("") is None and S.month_number("Sep") == 9)
+raises("a month that is not one", S.PrismError, lambda: S.month_number("Smarch"), "not a month")
+
+# ==========================================================================================================
+#  C. the summary, from a netCDF file laid out as PRISM Climate Data lays it out
+# ==========================================================================================================
+WIN = P.Window(P.RES_4KM, 300, 350, 12, 9)
+ROWS, COLS = WIN.rows, WIN.cols
+RR, CC = np.indices((ROWS, COLS))
+T = len(months)
+PPT = np.stack([10.0 * (k + 1) + RR + 0.1 * CC + ((k * 7 + RR * 3 + CC) % 5) for k in range(T)]).astype("float32")
+TMEAN = np.stack([0.5 * k - RR + 0.25 * CC for k in range(T)]).astype("float32")
+HOLE = (4, 6)                                   # a cell with no data
+PPT[:, HOLE[0], HOLE[1]] = P.FILL
+TMEAN[:, HOLE[0], HOLE[1]] = P.FILL
+DATA = {"ppt": PPT, "tmean": TMEAN}
+
+
+def make_nc(path, dates, step, data, provisional=None):
+    ds = P._create(path, WIN, [P.BY_CODE[c] for c in data], step, P.SET_AN, None,
+                   {"made_with": P.MADE_WITH, "prism_time_step": step, "prism_resolution": P.RES_4KM,
+                    "prism_dataset": P.SET_AN, "citation": "PRISM Group, Oregon State University, test."})
+    for i, d in enumerate(dates):
+        ds.variables["time"][i] = P._days(d)
+        ds.variables["time_bnds"][i, :] = [P._days(d), P._days(S.step_end(d, step))]
+        for code, arr in data.items():
+            ds.variables[code][i, :, :] = arr[i]
+        ds.variables["provisional"][i] = 0 if provisional is None else provisional[i]
+    ds.close()
+
+
+nc = os.path.join(work, "made_up.nc")
+make_nc(nc, months, M, DATA, provisional=[0] * 34 + [1, 1])
+src = S.open_source([nc])
+LT = src.lattice
+check("the file is read as PRISM Climate Data wrote it: its cells, dates, variables and time step",
+      (LT.rows, LT.cols) == (ROWS, COLS) and abs(LT.west - WIN.west) < 1e-9 and abs(LT.north - WIN.north) < 1e-9
+      and abs(LT.cell - 1 / 24) < 1e-12 and src.dates("ppt") == months and src.codes == ["ppt", "tmean"]
+      and src.time_step == M)
+
+
+def lon(c):
+    return LT.west + (c + 0.5) * LT.cell
+
+
+def lat(r):
+    return LT.north - (r + 0.5) * LT.cell
+
+
+def rect(c0, c1, r0, r1, shrink=0.2):
+    """A rectangle that holds the centers of columns c0..c1 and rows r0..r1."""
+    w_, e_ = lon(c0) - shrink * LT.cell, lon(c1) + shrink * LT.cell
+    n_, s_ = lat(r0) + shrink * LT.cell, lat(r1) - shrink * LT.cell
+    return (np.array([w_, e_, e_, w_]), np.array([n_, n_, s_, s_]))
+
+
+def nan(a):
+    a = a.astype("float64")
+    a[a == P.FILL] = np.nan
+    return a
+
+
+pt = S.Feature(11, "pt", "point", [(np.array([lon(2) + 0.3 * LT.cell]), np.array([lat(3) - 0.2 * LT.cell]))])
+poly = S.Feature(12, "poly", "polygon", [rect(5, 7, 3, 4)])               # holds the cell with no data
+line = S.Feature(13, "line", "line", [(np.array([lon(1), lon(4)]), np.array([lat(7), lat(7)]))])
+gone = S.Feature(14, "gone", "polygon", [(np.array([-90.0, -89.0, -89.0, -90.0]), np.array([30.0, 30.0, 31.0, 31.0]))])
+FEATS = [pt, poly, line, gone]
+
+res = S.summarize(src, FEATS)
+check("each time step: a row for each month and both variables",
+      len(res["rows"]) == 36 and res["codes"] == ["ppt", "tmean"] and res["rows"][0].label == "2019-01"
+      and res["rows"][0].end == datetime.date(2019, 1, 31))
+check("a point has the values of its cell, month by month",
+      near(res["values"]["ppt"]["mean"][0], PPT[:, 3, 2]) and near(res["values"]["tmean"]["mean"][0], TMEAN[:, 3, 2]))
+cells = [(3, 5), (3, 6), (3, 7), (4, 5), (4, 7)]                           # (4, 6) has no data
+areas = S.row_areas_km2(LT, [a for a, _b in cells])
+want_ppt = [np.average([PPT[k][a, b] for a, b in cells], weights=areas) for k in range(T)]
+check("a polygon is the area-weighted mean of the cells whose centers it holds, the cell with no data left out",
+      near(res["values"]["ppt"]["mean"][1], want_ppt, 1e-6), (res["values"]["ppt"]["mean"][1][:3], want_ppt[:3]))
+check("a line along a row of cells is the length-weighted mean of the cells it crosses",
+      near(res["values"]["ppt"]["mean"][2],
+           [np.average(PPT[k][7, 1:5], weights=[0.5, 1, 1, 0.5]) for k in range(T)], 1e-6))
+check("a feature outside the data has no values and no cells",
+      np.all(np.isnan(res["values"]["ppt"]["mean"][3])) and res["cells"][3] == 0 and list(res["cells"][:3]) == [1, 6, 4])
+check("the months PRISM had marked provisional are counted",
+      [r_.provisional for r_ in res["rows"]][-3:] == [0, 1, 1])
+
+res_b = S.summarize(src, [pt], point_method=S.PT_BILINEAR)
+gx, gy = 0.3, 0.2
+wq = [(1 - gx) * (1 - gy), gx * (1 - gy), (1 - gx) * gy, gx * gy]
+want = [np.dot(wq, [TMEAN[k][3, 2], TMEAN[k][3, 3], TMEAN[k][4, 2], TMEAN[k][4, 3]]) for k in range(T)]
+check("bilinear: the four cells around the point, by closeness", near(res_b["values"]["tmean"]["mean"][0], want, 1e-5))
+
+# seasons: totals for precipitation, day-weighted means for temperature
+res = S.summarize(src, FEATS, summary=S.S_SEASON)
+labels = [r_.label for r_ in res["rows"]]
+check("seasons: only the eleven that have all three months", len(labels) == 11 and labels[0] == "2019 MAM"
+      and labels[-1] == "2021 SON" and res["left_out"]["ppt"] == ["2019 DJF", "2022 DJF"])
+k0 = months.index(datetime.date(2019, 12, 1))
+want = float(PPT[k0, 3, 2] + PPT[k0 + 1, 3, 2] + PPT[k0 + 2, 3, 2])
+col = labels.index("2020 DJF")
+check("a season's precipitation is the total of its months", abs(res["values"]["ppt"]["mean"][0, col] - want) < 1e-4)
+dd = [31, 31, 29]
+want = sum(d * float(TMEAN[k0 + i, 3, 2]) for i, d in enumerate(dd)) / sum(dd)
+check("a season's temperature is the average of its months, each counting for its days (February 2020 had 29)",
+      abs(res["values"]["tmean"]["mean"][0, col] - want) < 1e-5, (res["values"]["tmean"]["mean"][0, col], want))
+check("the row says how many time steps it holds and should hold",
+      (res["rows"][col].steps, res["rows"][col].expected, res["rows"][col].year) == (3, 3, 2020)
+      and res["rows"][col].start == datetime.date(2019, 12, 1) and res["rows"][col].end == datetime.date(2020, 2, 29))
+res_k = S.summarize(src, FEATS, summary=S.S_SEASON, keep_incomplete=True)
+check("with the periods that lack time steps kept: thirteen seasons, the first with two of its three months",
+      len(res_k["rows"]) == 13 and (res_k["rows"][0].steps, res_k["rows"][0].expected) == (2, 3)
+      and abs(res_k["values"]["ppt"]["mean"][0, 0] - float(PPT[0, 3, 2] + PPT[1, 3, 2])) < 1e-4)
+
+# time before space
+res = S.summarize(src, [poly], summary=S.S_YEAR, statistics=[S.ST_MIN, S.ST_MAX, S.ST_SD, S.ST_COUNT])
+year_tot = nan(PPT[12:24]).sum(axis=0)
+vals = np.array([year_tot[a, b] for a, b in cells])
+check("the lowest cell of a year is the lowest of the cells' yearly totals",
+      abs(res["values"]["ppt"]["min"][0, 1] - vals.min()) < 1e-3 and abs(res["values"]["ppt"]["max"][0, 1] - vals.max()) < 1e-3)
+per_month_min = sum(min(float(PPT[k][a, b]) for a, b in cells) for k in range(12, 24))
+check("which is not the total of each month's lowest cell (the test's numbers tell the two apart)",
+      abs(per_month_min - vals.min()) > 0.5)
+m_ = np.average(vals, weights=areas)
+check("the standard deviation and the number of cells",
+      abs(res["values"]["ppt"]["sd"][0, 1] - np.sqrt(np.average((vals - m_) ** 2, weights=areas))) < 1e-3
+      and res["counts"][0, 1] == 5)
+res_p = S.summarize(src, [pt], summary=S.S_YEAR, statistics=[S.ST_MIN])
+check("the statistics of cells are not made for points", res_p["want"] == [])
+
+# water year, a year from July, a season of one's own, the whole span
+res = S.summarize(src, [pt], summary=S.S_WATER)
+check("water years: the two whole ones", [r_.label for r_ in res["rows"]] == ["Water year 2020", "Water year 2021"]
+      and abs(res["values"]["ppt"]["mean"][0, 0] - float(PPT[9:21, 3, 2].sum())) < 1e-3)
+res = S.summarize(src, [pt], summary=S.S_OWN, first_month="November", last_month="March")
+check("a season from November to March", [r_.label for r_ in res["rows"]] == [
+    "Nov 2019 to Mar 2020", "Nov 2020 to Mar 2021"]
+    and abs(res["values"]["ppt"]["mean"][0, 1] - float(PPT[22:27, 3, 2].sum())) < 1e-3)
+res = S.summarize(src, [pt], summary=S.S_ALL, date_from="2020-01-01", date_to="2020-12-31", variables=["tmean"])
+dm = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+check("the whole span of 2020, one variable", res["codes"] == ["tmean"] and len(res["rows"]) == 1
+      and abs(res["values"]["tmean"]["mean"][0, 0] - np.average(TMEAN[12:24, 3, 2], weights=dm)) < 1e-5)
+
+# across the years
+res = S.summarize(src, [pt, poly], across_years=True)
+check("each month across the years: twelve rows, January to December",
+      [r_.label for r_ in res["rows"]] == S.MONTHS and res["rows"][0].years == 3
+      and (res["rows"][0].first_year, res["rows"][0].last_year) == (2019, 2021))
+check("the mean January", abs(res["values"]["ppt"]["mean"][0, 0] - float(np.mean(PPT[[0, 12, 24], 3, 2]))) < 1e-4)
+want = np.average([np.mean([PPT[k][a, b] for k in (6, 18, 30)]) for a, b in cells], weights=areas)
+check("the mean July of a polygon", abs(res["values"]["ppt"]["mean"][1, 6] - want) < 1e-4)
+# the lowest year, the highest year and the standard deviation of the years (Jeff, 1 December 2026)
+jan = [float(PPT[k, 3, 2]) for k in (0, 12, 24)]
+vp_ = res["values"]["ppt"]
+check("a point's three Januaries: the lowest, the highest and their standard deviation (n - 1)",
+      abs(vp_["ylo"][0, 0] - min(jan)) < 1e-4 and abs(vp_["yhi"][0, 0] - max(jan)) < 1e-4
+      and abs(vp_["ysd"][0, 0] - float(np.std(jan, ddof=1))) < 1e-4, (vp_["ylo"][0, 0], vp_["yhi"][0, 0], vp_["ysd"][0, 0]))
+july = [float(np.average([PPT[k][a, b] for a, b in cells], weights=areas)) for k in (6, 18, 30)]
+check("a polygon's three Julys: each year's value is the polygon's own that year",
+      abs(vp_["ylo"][1, 6] - min(july)) < 1e-4 and abs(vp_["yhi"][1, 6] - max(july)) < 1e-4
+      and abs(vp_["ysd"][1, 6] - float(np.std(july, ddof=1))) < 1e-4)
+tj = [float(TMEAN[k, 3, 2]) for k in (0, 12, 24)]
+vt_ = res["values"]["tmean"]
+check("the same for a variable that is averaged", abs(vt_["ylo"][0, 0] - min(tj)) < 1e-4
+      and abs(vt_["yhi"][0, 0] - max(tj)) < 1e-4 and abs(vt_["ysd"][0, 0] - float(np.std(tj, ddof=1))) < 1e-4)
+one = S.summarize(src, [pt], across_years=True, date_from="2020-01-01", date_to="2020-12-31")
+check("one year: the lowest and the highest are the value itself, and there is no standard deviation",
+      one["rows"][0].years == 1 and near(one["values"]["ppt"]["ylo"], one["values"]["ppt"]["mean"], 1e-9)
+      and near(one["values"]["ppt"]["yhi"], one["values"]["ppt"]["mean"], 1e-9)
+      and bool(np.all(np.isnan(one["values"]["ppt"]["ysd"]))))
+check("without the average across the years there are no such numbers",
+      "ylo" not in S.summarize(src, [pt], summary=S.S_YEAR)["values"]["ppt"])
+res = S.summarize(src, [pt], summary=S.S_SEASON, across_years=True)
+check("each season across the years, DJF from the two whole ones",
+      [(r_.label, r_.years) for r_ in res["rows"]] == [
+          ("DJF (December to February)", 2), ("MAM (March to May)", 3), ("JJA (June to August)", 3),
+          ("SON (September to November)", 3)])
+w1 = float(PPT[11:14, 3, 2].sum())
+w2 = float(PPT[23:26, 3, 2].sum())
+check("the mean DJF's precipitation", abs(res["values"]["ppt"]["mean"][0, 0] - (w1 + w2) / 2) < 1e-3)
+check("and of its two years the lower, the higher and their standard deviation",
+      abs(res["values"]["ppt"]["ylo"][0, 0] - min(w1, w2)) < 1e-3 and abs(res["values"]["ppt"]["yhi"][0, 0] - max(w1, w2)) < 1e-3
+      and abs(res["values"]["ppt"]["ysd"][0, 0] - abs(w1 - w2) / 2 ** 0.5) < 1e-3)
+res = S.summarize(src, [pt], summary=S.S_WATER, across_years=True)
+check("the mean water year", len(res["rows"]) == 1 and res["rows"][0].label == "Water year (October to September)"
+      and abs(res["values"]["ppt"]["mean"][0, 0] - (float(PPT[9:21, 3, 2].sum()) + float(PPT[21:33, 3, 2].sum())) / 2) < 1e-3)
+raises("the whole span cannot be averaged across the years", S.PrismError,
+       lambda: S.summarize(src, [pt], summary=S.S_ALL, across_years=True), "nothing to average")
+raises("a variable the data do not hold", S.PrismError, lambda: S.summarize(src, [pt], variables=["tmax"]), "do not hold")
+raises("no period with all its time steps", S.PrismError,
+       lambda: S.summarize(src, [pt], summary=S.S_WATER, date_from="2019-01-01", date_to="2019-06-30"),
+       "Keep periods")
+raises("no time step in the span", S.PrismError,
+       lambda: S.summarize(src, [pt], date_from="1990-01-01", date_to="1990-12-31"), "no time step")
+old = S.RESULT_BYTES
+S.RESULT_BYTES = 1000
+raises("more numbers than the tool holds at once", S.PrismError, lambda: S.summarize(src, FEATS), "holds at once")
+S.RESULT_BYTES = old
+calls = []
+S.summarize(src, [pt], step=lambda pct, text: calls.append((pct, text)))
+check("the progress bar is told how far along the reading is",
+      len(calls) > 5 and calls[-2][0] == 100.0 and "72 of 72" in calls[-2][1] and calls[-1][1] == "Writing the table")
+raises("a run that is cancelled stops", S.Cancelled, lambda: S.summarize(src, [pt], cancelled=lambda: True))
+rows_each, grids, seconds, left = S.estimate(src, 4, summary=S.S_SEASON)
+check("the estimate for the dialog: rows, grids and periods left out", (rows_each, grids, left) == (11, 66, 4))
+
+# the table's columns and rows
+res = S.summarize(src, FEATS, summary=S.S_YEAR, statistics=[S.ST_MIN, S.ST_COUNT])
+fields, make, lead = S.table_plan(res, S.L_LONG, ["Name", "TEXT", 20, "Name"])
+check("a row for each feature and period: the columns",
+      [f[0] for f in fields] == ["Feat_OID", "Name", "Period", "Start_Date", "End_Date", "Year", "N_Steps",
+                                 "N_Expected", "N_Provis", "N_Cells", "ppt", "ppt_min", "tmean", "tmean_min"]
+      and lead == 2 and all(len(f[0]) <= 10 for f in fields))
+rows = make(1)
+check("its rows: one for each year, with the dates, the steps and the numbers",
+      len(rows) == 3 and rows[2][:6] == ["2021", datetime.datetime(2021, 1, 1), datetime.datetime(2021, 12, 31),
+                                         2021, 12, 12] and rows[2][6] == 2 and rows[2][7] == 5
+      and abs(rows[1][8] - np.average(vals, weights=areas)) < 1e-3)
+check("a feature outside the data has None where its numbers would be", make(3)[0][8:] == [None] * 4)
+res = S.summarize(src, [pt], summary=S.S_SEASON, across_years=True)
+fields, make, lead = S.table_plan(res, S.L_LONG, None)
+check("across the years: the columns", [f[0] for f in fields] == [
+    "Feat_OID", "Period", "Period_No", "First_Year", "Last_Year", "N_Years", "ppt", "ppt_ylo", "ppt_yhi",
+    "ppt_ysd", "tmean", "tmean_ylo", "tmean_yhi", "tmean_ysd"]
+    and make(0)[1][:5] == ["MAM (March to May)", 2, 2019, 2021, 3]
+    and make(0)[1][6] <= make(0)[1][5] <= make(0)[1][7] and make(0)[1][8] > 0, [f[0] for f in fields])
+check("their aliases say which is which", [f[2].split(": ")[-1] for f in fields[7:10]] == [
+    "lowest year", "highest year", "standard deviation of the years"], [f[2] for f in fields[6:10]])
+res = S.summarize(src, [pt], summary=S.S_WATER)
+fields, make, lead = S.table_plan(res, S.L_WIDE, None, dbf=False)
+check("a row for each feature: a column for each variable and period",
+      [f[0] for f in fields] == ["Feat_OID", "ppt_WY2020", "ppt_WY2021", "tmean_WY2020", "tmean_WY2021"]
+      and len(make(0)) == 1 and len(make(0)[0]) == 4)
+fields, make, lead = S.table_plan(res, S.L_WIDE, None, dbf=True)
+check("the same in a dBASE table, whose names have ten letters at most",
+      [f[0] for f in fields] == ["Feat_OID", "PP_WY2020", "PP_WY2021", "TM_WY2020", "TM_WY2021"])
+res = S.summarize(src, [pt], summary=S.S_SEASON)
+long_names = [f[0] for f in S.table_plan(res, S.L_WIDE, None, dbf=False)[0]]
+short_names = [f[0] for f in S.table_plan(res, S.L_WIDE, None, dbf=True)[0]]
+check("a season's columns carry the letters of its months: ppt_2020_DJF, and PP_2020DJF in a dBASE table",
+      "ppt_2020_DJF" in long_names and "tmean_2021_SON" in long_names and "PP_2020DJF" in short_names
+      and "TM_2021SON" in short_names and max(len(n) for n in short_names) == 10, (long_names[:4], short_names[:4]))
+res = S.summarize(src, [pt], summary=S.S_SEASON, across_years=True)
+check("and across the years: ppt_DJF, and PP_DJF in a dBASE table",
+      [f[0] for f in S.table_plan(res, S.L_WIDE, None, dbf=False)[0]][1:6] == [
+          "ppt_DJF", "ppt_DJF_ylo", "ppt_DJF_yhi", "ppt_DJF_ysd", "ppt_MAM"]
+      and [f[0] for f in S.table_plan(res, S.L_WIDE, None, dbf=True)[0]][1:6] == [
+          "PP_DJF", "PP_DJF_ylo", "PP_DJF_yhi", "PP_DJF_ysd", "PP_MAM"])
+fields, make, lead = S.table_plan(res, S.L_WIDE, None, dbf=False)
+check("the wide layout's row holds the average and the three numbers of the years, in the columns' order",
+      len(make(0)[0]) == len(fields) - 1 == 32
+      and abs(make(0)[0][0] - round(float(res["values"]["ppt"]["mean"][0, 0]), 4)) < 1e-9
+      and abs(make(0)[0][3] - round(float(res["values"]["ppt"]["ysd"][0, 0]), 4)) < 1e-9
+      and abs(make(0)[0][4] - round(float(res["values"]["ppt"]["mean"][0, 1]), 4)) < 1e-9, len(fields))
+
+
+class RowOf(object):
+    def __init__(self, token, short):
+        self.token, self.short = token, short
+
+
+check("the names of those columns: a year's are the other layout's, a day's are cut to ten letters in a dBASE table",
+      S.year_field("ppt", RowOf("mean", "_mean"), "ylo", False) == "ppt_ylo"
+      and S.year_field("soltotal", RowOf("mean", "_mean"), "ysd", False) == "solh_ysd"
+      and S.year_field("soltotal", RowOf("mean", "_mean"), "ysd", True) == "SH_ysd"
+      and S.year_field("vpdmax", RowOf("Jan_15", "_d0115"), "yhi", False) == "vpdmax_Jan_15_yhi"
+      and S.year_field("vpdmax", RowOf("Jan_15", "_d0115"), "yhi", True) == "VX_d0115hi"
+      and S.year_field("tdmean", RowOf("Jan", "_Jan"), "ysd", True) == "TD_Jan_ysd")
+for summary, kw in ((S.S_EACH, {}), (S.S_SEASON, {}), (S.S_YEAR, {}), (S.S_OWN, {"first_month": 4, "last_month": 9}),
+                    (S.S_YEAR_FROM, {"first_month": 7}), (S.S_ALL, {})):
+    for across in (False, True):
+        if across and summary == S.S_ALL:
+            continue
+        res = S.summarize(src, [pt], summary=summary, across_years=across, keep_incomplete=True, **kw)
+        for dbf in (False, True):
+            names = [f[0] for f in S.table_plan(res, S.L_WIDE, None, dbf)[0]]
+            okn = len(set(n.lower() for n in names)) == len(names) and all(n[0].isalpha() for n in names) \
+                and (not dbf or all(len(n) <= 10 for n in names))
+            if not okn:
+                check("column names for %s, across %s, dbf %s" % (summary[:20], across, dbf), False, names[:8])
+check("the columns of the wide layout are different, begin with a letter, and fit a dBASE table, for every "
+      "way to summarize", True)
+check("how many columns the wide layout needs", S.columns_needed(36, 2, S.L_WIDE, True) == 74
+      and S.columns_needed(36, 2, S.L_LONG) == 0)
+check("and four for each variable and period with the average across the years",
+      S.columns_needed(12, 2, S.L_WIDE, True, True) == 98 and S.columns_needed(12, 2, S.L_LONG, True, True) == 0
+      and "four (the average" in S.too_wide(300, True, True) and "one for each" in S.too_wide(300, True))
+check("too many columns for a dBASE table, and for a geodatabase",
+      S.too_wide(254, True) is None and "geodatabase" in S.too_wide(255, True)
+      and S.too_wide(60000, False) is None and "row for each feature and period" in S.too_wide(70000, False))
+# charts of the table (Jeff, 1 December 2026: "an option to open the table in the graph view")
+res = S.summarize(src, FEATS)
+specs, why = S.chart_specs(res, S.L_LONG, "Name", FEATS)
+check("months of four features: a line chart for each variable, along the first day of each month, a line for each feature",
+      why is None and [(s_["kind"], s_["code"], s_["x"], s_["y"], s_["split"], s_["interval"]) for s_ in specs] == [
+          ("line", "ppt", "Start_Date", ["ppt"], "Name", ("MONTHS", 1)),
+          ("line", "tmean", "Start_Date", ["tmean"], "Name", ("MONTHS", 1))]
+      and specs[0]["title"] == "Precipitation by month" and specs[0]["aggregation"] == "MEAN"
+      and specs[0]["y_title"] == "Precipitation, total (mm)", specs[:1])
+check("with no field to name the features, the lines are named by their object IDs",
+      S.chart_specs(res, S.L_LONG, None, FEATS)[0][0]["split"] == "Feat_OID")
+many = [S.Feature(100 + k_, "site %d" % k_, "point", pt.parts) for k_ in range(11)]
+few_kinds = [S.Feature(200 + k_, "wet" if k_ % 2 else "dry", "point", pt.parts) for k_ in range(11)]
+check("more features than a chart can tell apart: one line, their mean, and the title says so",
+      S.chart_specs(res, S.L_LONG, "Name", many)[0][0]["split"] is None
+      and S.chart_specs(res, S.L_LONG, "Name", many)[0][0]["title"] == "Precipitation by month (mean of 11 features)")
+check("many features whose field has few different values: a line for each value, the mean of its features",
+      S.chart_specs(res, S.L_LONG, "Habitat", few_kinds)[0][0]["split"] == "Habitat"
+      and S.chart_specs(res, S.L_LONG, "Habitat", few_kinds)[0][0]["title"] == "Precipitation by month (mean of the features of each Habitat)")
+check("one feature: its own line, and nothing said of a mean",
+      S.chart_specs(res, S.L_LONG, "Name", [pt])[0][1]["split"] is None
+      and S.chart_specs(res, S.L_LONG, "Name", [pt])[0][1]["title"] == "Mean temperature by month")
+check("a column that was given another name in the table is charted under that name",
+      S.chart_specs(res, S.L_LONG, "Name", FEATS, {"ppt": "ppt_1", "Start_Date": "Start_Da_1"})[0][0]["y"] == ["ppt_1"]
+      and S.chart_specs(res, S.L_LONG, "Name", FEATS, {"ppt": "ppt_1", "Start_Date": "Start_Da_1"})[0][0]["x"] == "Start_Da_1")
+got_ = {}
+for summary, kw in ((S.S_SEASON, {}), (S.S_YEAR, {}), (S.S_WATER, {}), (S.S_OWN, {"first_month": 4, "last_month": 9}),
+                    (S.S_YEAR_FROM, {"first_month": 7})):
+    r_ = S.summarize(src, [pt], summary=summary, keep_incomplete=True, **kw)
+    s_ = S.chart_specs(r_, S.L_LONG, None, [pt])[0][0]
+    got_[summary] = (s_["interval"], s_["title"])
+check("the time step of a line chart is the period: three months for seasons, a year for years",
+      got_ == {S.S_SEASON: (("MONTHS", 3), "Precipitation by season"), S.S_YEAR: (("YEARS", 1), "Precipitation by calendar year"),
+               S.S_WATER: (("YEARS", 1), "Precipitation by water year"), S.S_OWN: (("YEARS", 1), "Precipitation by season"),
+               S.S_YEAR_FROM: (("YEARS", 1), "Precipitation by year")}, got_)
+res = S.summarize(src, FEATS, across_years=True)
+specs, why = S.chart_specs(res, S.L_LONG, "Name", FEATS)
+check("averages across the years: bar charts, the months from January to December, bars for each feature",
+      [(s_["kind"], s_["x"], s_["y"], s_["split"]) for s_ in specs] == [("bar", "Period", ["ppt"], "Name"),
+                                                                       ("bar", "Period", ["tmean"], "Name")]
+      and specs[0]["sort"] == S.MONTHS and specs[0]["title"] == "Precipitation: average month, 2019 to 2021", specs[:1])
+specs, why = S.chart_specs(res, S.L_LONG, "Name", many)
+check("and for many features their mean, with the lowest year, the average and the highest year side by side",
+      specs[1]["y"] == ["tmean_ylo", "tmean", "tmean_yhi"] and specs[1]["split"] is None
+      and specs[1]["title"] == "Mean temperature: average month, 2019 to 2021 (mean of 11 features)", specs[1])
+check("no chart of the layout with a row for each feature, nor of a table with one period: a sentence says why",
+      S.chart_specs(res, S.L_WIDE, "Name", FEATS) == ([], S.NO_CHART_WIDE)
+      and S.NO_CHART_WIDE.startswith("Charts are made of the table format with a row for each feature and period. ")
+      and "layout" not in S.NO_CHART_WIDE
+      and "a column of its own" in S.NO_CHART_WIDE
+      and S.chart_specs(S.summarize(src, [pt], summary=S.S_ALL), S.L_LONG, None, [pt])[0] == []
+      and "nothing to chart over time" in S.chart_specs(S.summarize(src, [pt], summary=S.S_ALL), S.L_LONG, None, [pt])[1])
+
+
+class FakeTable(object):
+    def __init__(self, source):
+        self.dataSource = source
+
+
+ta, tb = FakeTable(r"D:\Work\Climate.gdb\Sites_PRISM"), FakeTable(r"D:\Work\tables\sites.dbf")
+check("the table of a run is found in the map by its data, whatever the case or the slashes, a dBASE table with or without .dbf",
+      S.find_table([ta, tb], "d:/work/climate.gdb/sites_prism") is ta and S.find_table([ta, tb], r"D:\Work\tables\sites") is tb
+      and S.find_table([ta, tb], r"D:\Work\tables\SITES.DBF") is tb and S.find_table([ta, tb], r"D:\Work\tables\other.dbf") is None
+      and S.find_table([ta, tb], "") is None)
+src.close()
+
+# days
+days_2 = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(150)]
+DP = np.stack([1.0 + 0.01 * k + 0 * RR for k in range(150)]).astype("float32")
+ncd = os.path.join(work, "days.nc")
+make_nc(ncd, days_2, P.STEP_DAILY, {"ppt": DP, "tmax": DP * 2})
+srcd = S.open_source([ncd])
+res = S.summarize(srcd, [pt], summary=S.S_MONTH, date_to="2020-02-28")
+check("days into months: January has all its 31 days, February lacks its last and is left out",
+      [r_.label for r_ in res["rows"]] == ["2020-01"] and res["left_out"]["ppt"] == ["2020-02"]
+      and abs(res["values"]["ppt"]["mean"][0, 0] - float(DP[:31, 3, 2].sum())) < 1e-4
+      and abs(res["values"]["tmax"]["mean"][0, 0] - 2 * float(DP[:31, 3, 2].mean())) < 1e-5)
+srcd.close()
+
+# ==========================================================================================================
+#  D. PRISM grids in folders, under PRISM's own names
+# ==========================================================================================================
+check("PRISM's names: the old and the new",
+      S.parse_name("PRISM_ppt_stable_4kmD2_20110101_bil") == ("ppt", datetime.date(2011, 1, 1), P.STEP_DAILY, P.RES_4KM, "stable")
+      and S.parse_name("PRISM_tmean_provisional_4kmM3_202407_bil") == ("tmean", datetime.date(2024, 7, 1), M, P.RES_4KM, "provisional")
+      and S.parse_name("prism_ppt_us_30s_201901") == ("ppt", datetime.date(2019, 1, 1), M, P.RES_800M, None)
+      and S.parse_name("PRISM_tmax_stable_800mM3_1999_bil") == ("tmax", datetime.date(1999, 1, 1), P.STEP_ANNUAL, P.RES_800M, "stable")
+      and S.parse_name("prism_vpdmax_us_25m_20240229") == ("vpdmax", datetime.date(2024, 2, 29), P.STEP_DAILY, P.RES_4KM, None))
+check("names that are not grids this tool summarizes",
+      S.parse_name("PRISM_ppt_30yr_normal_4kmM4_01_bil") is None and S.parse_name("PRISM_rain_stable_4kmD2_20110101_bil") is None
+      and S.parse_name("prism_ppt_us_30s_20190231") is None and S.parse_name("elevation") is None)
+
+
+def write_grid(path, arr, driver, west=None, north=None, nodata=P.FILL, cell=None):
+    cell = cell or WIN.cell
+    d = gdal.GetDriverByName(driver).Create(path, arr.shape[1], arr.shape[0], 1, gdal.GDT_Float32)
+    d.SetGeoTransform((WIN.west if west is None else west, cell, 0, WIN.north if north is None else north, 0, -cell))
+    sr = osr.SpatialReference()
+    sr.ImportFromEPSG(4269)
+    d.SetProjection(sr.ExportToWkt())
+    b = d.GetRasterBand(1)
+    b.SetNoDataValue(nodata)
+    b.WriteArray(arr)
+    d.FlushCache()
+    d = None
+
+
+bil = os.path.join(work, "bil")
+os.makedirs(os.path.join(bil, "deeper"))
+for k, d in enumerate(months):
+    token = "%04d%02d" % (d.year, d.month)
+    write_grid(os.path.join(bil, "PRISM_ppt_stable_4kmM3_%s_bil.bil" % token), PPT[k], "EHdr")
+    write_grid(os.path.join(bil, "deeper", "PRISM_tmean_stable_4kmM3_%s_bil.bil" % token), TMEAN[k], "EHdr")
+srcb = S.open_source([bil])
+check("a folder of BIL files, and a folder inside it: every grid found, by its name",
+      srcb.codes == ["ppt", "tmean"] and srcb.dates("ppt") == months and srcb.time_step == M
+      and srcb.resolution == P.RES_4KM and srcb.catalog.found == 72)
+src = S.open_source([nc])
+for label, kw in (("each month", {}), ("seasons with statistics", {"summary": S.S_SEASON, "statistics": [S.ST_MIN, S.ST_SD]}),
+                  ("months across the years", {"across_years": True})):
+    a = S.summarize(src, FEATS, **kw)
+    b = S.summarize(srcb, FEATS, **kw)
+    same = all(near(a["values"][c_][k_], b["values"][c_][k_], 1e-6) for c_ in a["values"] for k_ in a["values"][c_])
+    check("the BIL files give the numbers the netCDF file gives: " + label, same and len(a["rows"]) == len(b["rows"]))
+
+zips = os.path.join(work, "zips")
+os.makedirs(zips)
+for k, d in enumerate(months[:6]):
+    stem = "prism_ppt_us_25m_%04d%02d" % (d.year, d.month)
+    tif = os.path.join(work, stem + ".tif")
+    write_grid(tif, PPT[k], "GTiff")
+    with zipfile.ZipFile(os.path.join(zips, stem + ".zip"), "w") as z:
+        z.write(tif, stem + ".tif")
+        z.writestr(stem + ".info.txt", "made up")
+    os.remove(tif)
+srcz = S.open_source([zips])
+a = S.summarize(src, FEATS, variables=["ppt"], date_from="2019-01-01", date_to="2019-06-30")
+b = S.summarize(srcz, FEATS)
+check("TIFF files inside zip files, as PRISM Climate Data keeps them: the same numbers",
+      near(a["values"]["ppt"]["mean"], b["values"]["ppt"]["mean"], 1e-6) and len(b["rows"]) == 6)
+check("a grid's name does not say whether it is provisional in PRISM's newer names",
+      all(r_.provisional is None for r_ in b["rows"]))
+check("a grid inside a zip file is counted as slow to read", srcz.cost() >= 0.2)
+srcz.close()
+
+# the same TIFF files loose (unzipped), three of them in a folder inside the folder
+loose = os.path.join(work, "loose")
+os.makedirs(os.path.join(loose, "by_year"))
+for k, d in enumerate(months[:6]):
+    stem = "prism_ppt_us_25m_%04d%02d" % (d.year, d.month)
+    write_grid(os.path.join(loose, "by_year" if k >= 3 else "", stem + ".tif"), PPT[k], "GTiff")
+srcl = S.open_source([loose])
+b = S.summarize(srcl, FEATS)
+check("TIFF files that are not in zip files: every grid found and the same numbers",
+      srcl.catalog.found == 6 and srcl.dates("ppt") == months[:6] and len(b["rows"]) == 6
+      and near(a["values"]["ppt"]["mean"], b["values"]["ppt"]["mean"], 1e-6))
+check("a loose TIFF file is counted as quick to read, like a BIL file", srcl.cost() < 0.1
+      and S.outline([loose], max_age=0).cost() < 0.1)
+srcl.close()
+shutil.copy(os.path.join(zips, "prism_ppt_us_25m_201901.zip"), loose)
+cat = S.scan([loose], max_age=0)
+kept = cat.kinds[(M, P.RES_4KM)]["ppt"][months[0]]
+check("a TIFF file beside the zip file it came out of: the loose file is the one read",
+      cat.found == 7 and cat.repeats == 1 and not kept.zipped and kept.path.lower().endswith(".tif")
+      and not kept.path.startswith("/vsizip/"))
+
+# the same grid twice, grids of another kind, grids that do not fit
+mixed = os.path.join(work, "mixed")
+os.makedirs(mixed)
+write_grid(os.path.join(mixed, "PRISM_ppt_provisional_4kmM3_201901_bil.bil"), PPT[0] + 500, "EHdr")
+write_grid(os.path.join(mixed, "PRISM_ppt_stable_4kmM3_201901_bil.bil"), PPT[0], "EHdr")
+write_grid(os.path.join(mixed, "PRISM_ppt_stable_4kmD2_20190101_bil.bil"), PPT[0], "EHdr")
+write_grid(os.path.join(mixed, "prism_notes_about_things.tif"), PPT[0], "GTiff")
+cat = S.scan([mixed], max_age=0)
+check("the same month twice: the stable grid is kept; a file that is not a grid is counted and left alone",
+      cat.repeats == 1 and cat.strange == 1 and cat.kinds[(M, P.RES_4KM)]["ppt"][months[0]].how == "stable")
+raises("months and days in one folder: one must be chosen", S.PrismError, lambda: S.open_source([mixed], max_age=0),
+       "more than one time step")
+srcm = S.open_source([mixed], time_step=P.STEP_DAILY, max_age=0)
+check("with the time step chosen, the days are read", srcm.time_step == P.STEP_DAILY and len(srcm.dates("ppt")) == 1)
+raises("a time step that is not there", S.PrismError, lambda: S.open_source([mixed], time_step=P.STEP_ANNUAL, max_age=0),
+       "No annual grids")
+check("a scan is used again for a few minutes", S.scan([mixed]) is S.scan([mixed]) and S.scan([mixed], max_age=0) is not cat)
+empty = os.path.join(work, "empty")
+os.makedirs(empty)
+raises("a folder with no PRISM grid", S.PrismError, lambda: S.open_source([empty]), "No PRISM grid was found")
+raises("a netCDF file together with a folder", S.PrismError, lambda: S.open_source([nc, bil]), "not both")
+raises("nothing given", S.PrismError, lambda: S.open_source([]), "Give the PRISM data")
+raises("a file that is not there", S.PrismError, lambda: S.open_source([os.path.join(work, "no.nc")]), "no file")
+
+
+# what a raster layer says of its netCDF file, in the forms ArcGIS Pro 3.8.1 writes (seen 1 December 2026)
+def same(a, b):
+    return a is not None and os.path.samefile(a, b)
+
+
+amp = os.path.join(work, "R&D grids")
+os.makedirs(amp)
+nc2 = os.path.join(amp, "made_up.nc")
+shutil.copy(nc, nc2)
+one_tif = os.path.join(loose, "prism_ppt_us_25m_201901.tif")
+whole = ("<XmlRasterDataset><Values><AnyType xsi:type='xs:string'>%s</AnyType><AnyType>ppt</AnyType></Values>"
+         "</XmlRasterDataset>" % nc)
+apart = ("<DataConnections><CIMDataConnection><WorkspaceConnectionString>DATABASE=%s</WorkspaceConnectionString>"
+         "<WorkspaceFactory>Raster</WorkspaceFactory><Dataset>made_up.nc</Dataset></CIMDataConnection></DataConnections>")
+keyed = ("<WorkspaceName><ConnectionProperties><PropertySetProperty><Key>DATABASE</Key><Value xsi:type='xs:string'>%s"
+         "</Value></PropertySetProperty></ConnectionProperties></WorkspaceName><Name>made_up.nc</Name>"
+         "<NameString>RASTER: Workspace = %s; RasterDataset = made_up.nc;</NameString>")
+check("a layer's netCDF file, named whole inside the description of its dataset", same(S.netcdf_in_texts(["", None, whole]), nc))
+check("named with the folder in one place and the file's name in another", same(S.netcdf_in_texts([apart % work]), nc))
+check("named with the folder as a property that has a key", same(S.netcdf_in_texts([keyed % (work, work)]), nc))
+check("a folder written with &amp; for its ampersand", same(S.netcdf_in_texts([apart % amp.replace("&", "&amp;")]), nc2))
+check("the file with a layer's own name after it, and the file given as a database",
+      same(S.netcdf_in_texts([os.path.join(nc, "ppt_layer")]), nc) and same(S.netcdf_in_texts(["DATABASE=" + nc]), nc))
+check("two different files are not a layer of one file; a file that is gone is none; a TIFF file is none",
+      S.netcdf_in_texts([whole, apart % amp.replace("&", "&amp;")]) is None
+      and S.netcdf_in_texts([os.path.join(work, "gone.nc"), apart % os.path.join(work, "no_such_folder")]) is None
+      and S.netcdf_in_texts([one_tif, "DATABASE=" + loose]) is None)
+paths, notes = S.data_paths("'%s';%s;%s" % (loose, zips, loose))
+check("PRISM data given as paths stay as they are, a path given twice counts once",
+      paths == [loose, zips] and notes == [] and S.data_paths([loose])[0] == [loose] and S.data_paths(None) == ([], []))
+raises("one TIFF file given as the PRISM data: told to give its folder", S.PrismError,
+       lambda: S.open_source([one_tif], max_age=0), "is one file")
+
+cut = os.path.join(work, "cut")
+os.makedirs(cut)
+write_grid(os.path.join(cut, "PRISM_ppt_stable_4kmM3_201901_bil.bil"), PPT[0], "EHdr")
+write_grid(os.path.join(cut, "PRISM_ppt_stable_4kmM3_201902_bil.bil"), PPT[1][1:7, 4:9], "EHdr",
+           west=WIN.west + 4 * WIN.cell, north=WIN.north - 1 * WIN.cell)
+srcc = S.open_source([cut], max_age=0)
+b = S.summarize(srcc, [pt, poly], variables=["ppt"])
+check("a grid cut smaller than the others: its cells where it has them, no data where it has none",
+      np.isnan(b["values"]["ppt"]["mean"][0, 1]) and abs(b["values"]["ppt"]["mean"][1, 1] - want_ppt[1]) < 1e-4
+      and abs(b["values"]["ppt"]["mean"][0, 0] - float(PPT[0, 3, 2])) < 1e-4)
+srcc.close()
+for name, kw, has in (("shifted", {"west": WIN.west + 0.4 * WIN.cell}, "do not line up"),
+                      ("coarse", {"cell": WIN.cell * 2}, "another size")):
+    bad = os.path.join(work, name)
+    os.makedirs(bad)
+    write_grid(os.path.join(bad, "PRISM_ppt_stable_4kmM3_201901_bil.bil"), PPT[0], "EHdr")
+    write_grid(os.path.join(bad, "PRISM_ppt_stable_4kmM3_201902_bil.bil"), PPT[1], "EHdr", **kw)
+    sb = S.open_source([bad], max_age=0)
+    raises("a grid whose cells are %s" % name, S.PrismError, lambda: S.summarize(sb, [pt]), has)
+
+# ==========================================================================================================
+#  E. with ArcGIS: a geodatabase of rasters, feature classes, the table
+# ==========================================================================================================
+import arcpy  # noqa: E402
+
+arcpy.env.overwriteOutput = True
+gdb = os.path.join(work, "scratch.gdb")
+arcpy.management.CreateFileGDB(work, "scratch.gdb")
+nad83 = arcpy.SpatialReference(4269)
+utm = arcpy.SpatialReference(26912)
+rasters = os.path.join(work, "rasters.gdb")
+arcpy.management.CreateFileGDB(work, "rasters.gdb")
+for k in range(4):
+    for code, arr in (("ppt", PPT), ("tmean", TMEAN)):
+        a = arr[k].astype("float32")
+        ras = arcpy.NumPyArrayToRaster(a, arcpy.Point(WIN.west, WIN.south), WIN.cell, WIN.cell, P.FILL)
+        name = os.path.join(rasters, "PRISM_%s_stable_4kmM3_%04d%02d_bil" % (code, months[k].year, months[k].month))
+        ras.save(name)
+        arcpy.management.DefineProjection(name, nad83)
+arcpy.management.CopyRaster(os.path.join(rasters, "PRISM_ppt_stable_4kmM3_201901_bil"), os.path.join(rasters, "my_own_name"))
+check("a geodatabase's rasters are listed from its own catalog",
+      sorted(S.geodatabase_rasters(rasters))[0] == "PRISM_ppt_stable_4kmM3_201901_bil" and len(S.geodatabase_rasters(rasters)) == 9)
+srcg = S.open_source([rasters], max_age=0)
+check("a geodatabase of PRISM rasters: found by their names, one of another name left alone",
+      srcg.codes == ["ppt", "tmean"] and srcg.dates("tmean") == months[:4] and srcg.catalog.strange == 1
+      and abs(srcg.lattice.west - WIN.west) < 1e-9 and (srcg.lattice.rows, srcg.lattice.cols) == (ROWS, COLS))
+a = S.summarize(src, FEATS, date_from="2019-01-01", date_to="2019-04-30", statistics=[S.ST_MAX])
+b = S.summarize(srcg, FEATS, statistics=[S.ST_MAX])
+check("the geodatabase's rasters give the numbers the netCDF file gives",
+      all(near(a["values"][c_][k_], b["values"][c_][k_], 1e-6) for c_ in a["values"] for k_ in a["values"][c_]))
+both_src = S.open_source([rasters, zips], max_age=0)
+check("a geodatabase and a folder together make one set of grids",
+      len(both_src.dates("ppt")) == 6 and len(both_src.dates("tmean")) == 4 and both_src.catalog.repeats == 4)
+b = S.summarize(both_src, [pt])
+check("a variable with fewer months than another has no value in the months it lacks",
+      len(b["rows"]) == 6 and np.isnan(b["values"]["tmean"]["mean"][0, 5])
+      and abs(b["values"]["ppt"]["mean"][0, 5] - float(PPT[5, 3, 2])) < 1e-4)
+
+# feature classes: points in UTM, a polygon with a true curve and a hole, a line in UTM
+pts = os.path.join(gdb, "pts_utm")
+arcpy.management.CreateFeatureclass(gdb, "pts_utm", "POINT", spatial_reference=utm)
+arcpy.management.AddFields(pts, [["Name", "TEXT", "", 20, "", ""], ["Site_No", "LONG", "", "", "", ""]])
+want_cells = [(3, 2), (0, 0), (8, 11), (5, 9)]
+with arcpy.da.InsertCursor(pts, ["SHAPE@", "Name", "Site_No"]) as cur:
+    for i, (rw, cl) in enumerate(want_cells):
+        g = arcpy.PointGeometry(arcpy.Point(lon(cl) + 0.1 * LT.cell, lat(rw) + 0.1 * LT.cell), nad83).projectAs(utm)
+        cur.insertRow([g, "site %d" % i, 100 + i])
+feats, kind, words = S.read_features(pts, "Name", LT)
+got = [tuple(int(v[0]) for v in S.feature_cells(f, LT)[:2]) for f in feats]
+check("points in UTM coordinates fall in the right cells", kind == "point" and got == want_cells and feats[2].ident == "site 2"
+      and words == "4 points", (got, words))
+lyr = arcpy.management.MakeFeatureLayer(pts, "pts_sel", "Site_No >= 101").getOutput(0)
+arcpy.management.SelectLayerByAttribute(lyr, "NEW_SELECTION", "Site_No <= 102")
+feats, kind, words = S.read_features(lyr, "Site_No", LT)
+check("a layer's definition query and its selection are both honored", [f.ident for f in feats] == [101, 102])
+
+polys = os.path.join(gdb, "polys")
+arcpy.management.CreateFeatureclass(gdb, "polys", "POLYGON", spatial_reference=nad83)
+arcpy.management.AddField(polys, "Name", "TEXT", field_length=20)
+center = arcpy.PointGeometry(arcpy.Point(lon(5) + 0.03, lat(4) - 0.02), nad83)
+circle = center.buffer(0.118)                                 # a true curve in a geodatabase
+ring_out = arcpy.Array([arcpy.Point(lon(1) - 0.01, lat(1) + 0.01), arcpy.Point(lon(9) + 0.01, lat(1) + 0.012),
+                        arcpy.Point(lon(9) + 0.012, lat(7) - 0.01), arcpy.Point(lon(1) - 0.012, lat(7) - 0.011)])
+ring_in = arcpy.Array([arcpy.Point(lon(3) - 0.01, lat(3) + 0.01), arcpy.Point(lon(3) - 0.012, lat(5) - 0.01),
+                       arcpy.Point(lon(6) + 0.01, lat(5) - 0.011), arcpy.Point(lon(6) + 0.011, lat(3) + 0.012)])
+holed = arcpy.Polygon(arcpy.Array([arcpy.Array(list(ring_out) + [ring_out[0], None] + list(ring_in) + [ring_in[0]])]), nad83)
+small = arcpy.Polygon(arcpy.Array([arcpy.Point(lon(2) + 0.004, lat(2) + 0.004), arcpy.Point(lon(2) + 0.012, lat(2) + 0.004),
+                                   arcpy.Point(lon(2) + 0.012, lat(2) + 0.012)]), nad83)
+with arcpy.da.InsertCursor(polys, ["SHAPE@", "Name"]) as cur:
+    for g, nm in ((circle, "circle"), (holed, "holed"), (small, "small")):
+        cur.insertRow([g, nm])
+with arcpy.da.SearchCursor(polys, ["SHAPE@", "Name"]) as cur:
+    stored = {nm: g for g, nm in cur}
+feats, kind, words = S.read_features(polys, "Name", LT)
+for f in feats:
+    rws, cls, wts, how = S.feature_cells(f, LT)
+    g = stored[f.ident]
+    by_arcgis = set((i, j) for i in range(ROWS) for j in range(COLS)
+                    if g.contains(arcpy.PointGeometry(arcpy.Point(lon(j), lat(i)), nad83)))
+    if f.ident == "small":
+        check("a polygon smaller than a cell is given the cell it lies in", how == "touched" and list(zip(rws, cls)) == [(2, 2)])
+    else:
+        check("the cells of the %s polygon are the cells whose centers ArcGIS finds inside it%s" % (
+            f.ident, " (a true curve)" if f.ident == "circle" else " (a hole)"),
+            set(zip(rws.tolist(), cls.tolist())) == by_arcgis and len(by_arcgis) > 10, (len(rws), len(by_arcgis)))
+check("the circle was a true curve in the geodatabase", bool(stored["circle"].hasCurves))
+
+lines = os.path.join(gdb, "lines_utm")
+arcpy.management.CreateFeatureclass(gdb, "lines_utm", "POLYLINE", spatial_reference=utm)
+geo_line = arcpy.Polyline(arcpy.Array([arcpy.Point(lon(0) + 0.01, lat(8) + 0.01), arcpy.Point(lon(6), lat(2) - 0.013),
+                                       arcpy.Point(lon(11) - 0.01, lat(5))]), nad83)
+with arcpy.da.InsertCursor(lines, ["SHAPE@"]) as cur:
+    cur.insertRow([geo_line.projectAs(utm)])
+feats, kind, words = S.read_features(lines, None, LT)
+rws, cls, wts, how = S.feature_cells(feats[0], LT)
+with arcpy.da.SearchCursor(lines, ["SHAPE@"]) as cur:
+    true_len = [g.getLength("GEODESIC", "METERS") for (g,) in cur][0]
+check("a line in UTM coordinates: the lengths in its cells add up to ArcGIS's geodesic length, to a part in 100,000",
+      kind == "line" and abs(wts.sum() - true_len) < 1e-5 * true_len, (wts.sum(), true_len))
+
+
+class Msgs(object):
+    def __init__(self):
+        self.info, self.warn = [], []
+
+    def addMessage(self, t):
+        self.info.append(t)
+
+    def addWarningMessage(self, t):
+        self.warn.append(t)
+
+    def addErrorMessage(self, t):
+        self.warn.append("ERROR " + t)
+
+
+def table_rows(path):
+    names = [f.name for f in arcpy.ListFields(path) if f.type not in ("OID",)]
+    with arcpy.da.SearchCursor(path, names) as cur:
+        return names, [list(r_) for r_ in cur]
+
+
+m = Msgs()
+out = os.path.join(gdb, "summary_long")
+res = S.run(pts, [nc], out, id_field="Name", summary=S.S_YEAR, messages=m, layer_name="pts_utm")
+names, rows = table_rows(out)
+check("the tool's run on points: a table with a row for each point and year",
+      names == ["Feat_OID", "Name", "Period", "Start_Date", "End_Date", "Year", "N_Steps", "N_Expected", "N_Provis",
+                "ppt", "tmean"] and len(rows) == 12 and res["written"] == 12, names)
+row = [r_ for r_ in rows if r_[1] == "site 0" and r_[2] == "2020"][0]
+check("with the numbers of the point's cell", abs(row[9] - float(PPT[12:24, 3, 2].sum())) < 1e-3
+      and row[3] == datetime.datetime(2020, 1, 1) and row[4] == datetime.datetime(2020, 12, 31) and row[6:9] == [12, 12, 0])
+check("the messages say what was read, how the numbers were made and what was written",
+      any("PRISM data:" in t for t in m.info) and any("Features: 4 points of pts_utm" in t for t in m.info)
+      and any("the cell it lies in" in t for t in m.info) and any("12 row(s)" in t for t in m.info)
+      and any("cited" in t for t in m.info) and not m.warn, m.warn)
+md = arcpy.metadata.Metadata(out)
+check("the table's metadata says how it was made and how the numbers were made",
+      S.TOOL in (md.summary or "") and "the cell it lies in" in (md.description or "")
+      and "very long-term trends" in (md.description or ""))
+
+folder_out = os.path.join(work, "tables")
+os.makedirs(folder_out)
+m = Msgs()
+res = S.run(polys, [nc], os.path.join(folder_out, "by_polygon"), id_field="Name", summary=S.S_SEASON,
+            statistics=[S.ST_MIN, S.ST_MAX, S.ST_SD, S.ST_COUNT], messages=m)
+check("a table in a folder is a dBASE table", res["table"].lower().endswith("by_polygon.dbf") and os.path.isfile(res["table"]))
+md = arcpy.metadata.Metadata(res["table"])
+check("the metadata of a table of seasons says the names are the initials of the months, and which year DJF is",
+      "initials of its months" in (md.description or "") and "December, January and February" in (md.description or "")
+      and "2020 DJF runs from December 2019" in (md.description or ""), (md.description or "")[-700:])
+names, rows = table_rows(res["table"])
+check("its columns have ten letters at most", all(len(n) <= 10 for n in names) and "tmean_sd" in names and "N_Cells" in names, names)
+check("the messages say the small polygon was summarized by the cell it lies in, and that -999 stands for no value",
+      any("hold no cell center" in t for t in m.info) and any("-999" in t for t in m.info))
+
+m = Msgs()
+out = os.path.join(gdb, "summary_wide")
+res = S.run(pts, [nc], out, id_field="Site_No", summary=S.S_WATER, layout=S.L_WIDE, point_method=S.PT_BILINEAR, messages=m)
+names, rows = table_rows(out)
+check("a row for each point, a column for each variable and water year",
+      names == ["Feat_OID", "Site_No", "ppt_WY2020", "ppt_WY2021", "tmean_WY2020", "tmean_WY2021"] and len(rows) == 4
+      and [r_[1] for r_ in rows] == [100, 101, 102, 103], names)
+m = Msgs()
+res = S.run(pts, [nc], os.path.join(folder_out, "wide.dbf"), layout=S.L_WIDE, summary=S.S_YEAR, messages=m)
+names, rows = table_rows(res["table"])
+check("the wide layout in a dBASE table", names == ["Feat_OID", "PP_2019", "PP_2020", "PP_2021", "TM_2019", "TM_2020", "TM_2021"], names)
+raises("the wide layout with more columns than a dBASE table holds", S.PrismError,
+       lambda: S.run(pts, [ncd], os.path.join(folder_out, "too_wide.dbf"), layout=S.L_WIDE,
+                     messages=Msgs()), "dBASE table holds 255")
+check("and nothing is left behind", not os.path.isfile(os.path.join(folder_out, "too_wide.dbf")))
+
+far_fc = os.path.join(gdb, "far_pts")
+arcpy.management.CreateFeatureclass(gdb, "far_pts", "POINT", spatial_reference=nad83)
+with arcpy.da.InsertCursor(far_fc, ["SHAPE@XY"]) as cur:
+    cur.insertRow([(-90.0, 30.0)])
+    cur.insertRow([(lon(4), lat(6))])              # the cell with no data is (4, 6): this is another cell
+    cur.insertRow([(lon(HOLE[1]), lat(HOLE[0]))])
+m = Msgs()
+res = S.run(far_fc, [nc], os.path.join(gdb, "far_out"), summary=S.S_ALL, messages=m)
+names, rows = table_rows(os.path.join(gdb, "far_out"))
+check("a point outside the data, and a point on a cell with no data: rows with NULL, and a warning",
+      len(rows) == 3 and rows[0][-1] is None and rows[2][-1] is None and rows[1][-1] is not None
+      and any("outside the PRISM data" in t for t in m.warn), (rows, m.warn))
+res = S.run(far_fc, [nc], os.path.join(folder_out, "far_out.dbf"), summary=S.S_ALL, messages=Msgs())
+names, rows = table_rows(res["table"])
+check("in a dBASE table the same two have -999", rows[0][-1] == -999 and rows[2][-1] == -999 and rows[1][-1] > 0)
+m = Msgs()
+res = S.run(pts, [rasters], os.path.join(gdb, "from_gdb"), id_field="OBJECTID", across_years=True, messages=m)
+names, rows = table_rows(os.path.join(gdb, "from_gdb"))
+check("from a geodatabase of rasters, across the years, with the object ID as the field: its own column name",
+      names[:3] == ["Feat_OID", "Feat_ID", "Period"] and len(rows) == 16 and rows[0][2] == "January", names)
+check("and the messages say one raster had another name", any("do not carry a name PRISM gives" in t for t in m.info))
+src.close()
+srcb.close()
+
+# ==========================================================================================================
+#  F. the tool in the toolbox: its dialog pass by pass, and runs through arcpy (from a COPY of the toolbox)
+# ==========================================================================================================
+import importlib.machinery  # noqa: E402
+import importlib.util  # noqa: E402
+
+copy_dir = os.path.join(work, "Toolboxes_copy")
+shutil.copytree(TOOLBOXES, copy_dir, ignore=shutil.ignore_patterns("__pycache__"))
+pyt_copy = os.path.join(copy_dir, "JennessEnterprisesTools.pyt")
+loader = importlib.machinery.SourceFileLoader("jenness_pyt_copy", pyt_copy)
+spec = importlib.util.spec_from_loader("jenness_pyt_copy", loader)
+pyt = importlib.util.module_from_spec(spec)
+loader.exec_module(pyt)
+tool = pyt.SummarizePRISMData()
+real = tool.getParameterInfo()
+check("the tool's parameters, in the order a script gives them",
+      [p.name for p in real] == ["in_features", "id_field", "prism_data", "time_step", "resolution", "variables",
+                                 "date_from", "date_to", "summarize_by", "first_month", "last_month", "across_years",
+                                 "keep_incomplete", "layout", "point_method", "statistics", "out_table", "open_chart",
+                                 "rows_written"],
+      [p.name for p in real])
+check("the tool is in the toolbox's list, in the Ecological Analysis toolset",
+      pyt.SummarizePRISMData in pyt.Toolbox().tools and tool.category == "Ecological Analysis Tools"
+      and tool.label == S.TOOL)
+check("its help page is named", pyt._HELP_PAGES.get("SummarizePRISMData") == "ecological-analysis/summarize-prism-data-for-features.html")
+
+
+class Filter(object):
+    def __init__(self):
+        self.list, self.type = [], ""
+
+
+class Box(object):
+    """A parameter of the dialog: what the tool's validation reads and writes, and the flags ArcGIS Pro keeps."""
+
+    def __init__(self, name, value=None):
+        self.name, self.value = name, value
+        self.hasBeenValidated, self.altered, self.enabled = True, False, True
+        self.filter = Filter()
+        self.error = self.warning = None
+
+    @property
+    def values(self):
+        return self.value if isinstance(self.value, list) else None if self.value in (None, "") else [self.value]
+
+    @values.setter
+    def values(self, v):
+        self.value = list(v) if v else None
+
+    @property
+    def valueAsText(self):
+        if self.value in (None, "", []):
+            return None
+        return ";".join(str(v) for v in self.value) if isinstance(self.value, list) else str(self.value)
+
+    def setErrorMessage(self, text):
+        self.error = text
+
+    def setWarningMessage(self, text):
+        self.warning = text
+
+
+class Dialog(object):
+    def __init__(self):
+        self.tool = pyt.SummarizePRISMData()
+        self.boxes = [Box(p.name, p.value) for p in self.tool.getParameterInfo()]
+        self.b = {b.name: b for b in self.boxes}
+
+    def opened(self, **given):
+        for name, value in given.items():
+            self.b[name].value, self.b[name].altered = value, True
+        for b in self.boxes:
+            b.hasBeenValidated = False
+        self.tool.updateParameters(self.boxes)
+        for b in self.boxes:
+            b.hasBeenValidated = True
+        return self
+
+    def sets(self, name, value):
+        box = self.b[name]
+        box.value, box.altered, box.hasBeenValidated = value, value not in (None, "", []), False
+        self.tool.updateParameters(self.boxes)
+        box.hasBeenValidated = True
+        return self
+
+    def messages(self):
+        for b in self.boxes:
+            b.error = b.warning = None
+        self.tool.updateMessages(self.boxes)
+        return {b.name: b.error for b in self.boxes if b.error}, {b.name: b.warning for b in self.boxes if b.warning}
+
+
+arcpy.env.workspace = gdb
+ppt_label, tmean_label = P.BY_CODE["ppt"].label, P.BY_CODE["tmean"].label
+d = Dialog().opened()
+check("the dialog opens with nothing chosen and nothing to say but what is missing",
+      not d.b["time_step"].enabled and not d.b["first_month"].enabled and d.b["summarize_by"].value == S.S_EACH)
+d.sets("in_features", pts)
+check("choosing point features suggests a table named after them, and offers the value at a point",
+      os.path.basename(d.b["out_table"].valueAsText or "") == "pts_utm_PRISM" and d.b["point_method"].enabled
+      and not d.b["statistics"].enabled, d.b["out_table"].valueAsText)
+d.sets("prism_data", [nc])
+check("before any PRISM data are chosen the list of variables is PRISM's nine",
+      Dialog().opened().b["variables"].filter.list == list(P.LABELS) and len(P.LABELS) == 9)
+check("choosing the PRISM data cuts the list of variables to those the data hold (Jeff, 1 December 2026)",
+      d.b["variables"].filter.list == [ppt_label, tmean_label], d.b["variables"].filter.list)
+check("choosing the PRISM data fills in its variables and its first and last days",
+      d.b["variables"].value == [ppt_label, tmean_label] and d.b["date_from"].value == datetime.datetime(2019, 1, 1)
+      and d.b["date_to"].value == datetime.datetime(2021, 12, 31) and not d.b["time_step"].enabled,
+      (d.b["variables"].value, d.b["date_from"].value, d.b["date_to"].value))
+errs, warns = d.messages()
+check("and the dialog has no complaint", errs == {} and warns == {}, (errs, warns))
+d.sets("summarize_by", S.S_OWN)
+errs, warns = d.messages()
+check("a season of one's own asks for its two months", d.b["first_month"].enabled and d.b["last_month"].enabled
+      and set(errs) == {"first_month", "last_month"}, errs)
+d.sets("first_month", "November").sets("last_month", "March")
+errs, warns = d.messages()
+check("with the months chosen it is content, and warns of the seasons at the ends that lack months",
+      errs == {} and "lack some of their time steps" in (warns.get("keep_incomplete") or ""), (errs, warns))
+d.sets("summarize_by", S.S_WATER).sets("date_to", datetime.datetime(2019, 6, 30))
+errs, warns = d.messages()
+check("a span that holds no whole water year: an error that says what to do",
+      "Keep periods" in (errs.get("summarize_by") or "") and not d.b["last_month"].enabled, errs)
+d.sets("keep_incomplete", True)
+check("and none when the periods that lack time steps are kept", d.messages()[0] == {})
+d.sets("summarize_by", S.S_ALL)
+check("the whole span cannot be averaged across the years", not d.b["across_years"].enabled)
+d.sets("prism_data", [ncd]).sets("layout", S.L_WIDE).sets("out_table", os.path.join(folder_out, "wide_days.dbf"))
+d.sets("summarize_by", S.S_EACH)
+errs, warns = d.messages()
+check("300 columns for a dBASE table: an error on the layout", "dBASE table holds 255" in (errs.get("layout") or ""), errs)
+d.sets("out_table", os.path.join(gdb, "wide_days"))
+check("and none for a geodatabase table", d.messages()[0] == {})
+d.sets("prism_data", [mixed])
+errs, warns = d.messages()
+check("a folder of months and days: the time step must be chosen, and the box for it is open",
+      d.b["time_step"].enabled and d.b["time_step"].filter.list == [P.STEP_MONTHLY, P.STEP_DAILY]
+      and "more than one time step" in (errs.get("time_step") or ""), (errs, d.b["time_step"].filter.list))
+check("and while it is still to be chosen, only the variables those grids hold are offered and checked",
+      d.b["variables"].filter.list == [ppt_label] and d.b["variables"].value == [ppt_label],
+      (d.b["variables"].filter.list, d.b["variables"].value))
+d.sets("time_step", P.STEP_DAILY)
+check("with the days chosen: their variable and their one day",
+      d.b["variables"].value == [ppt_label] and d.b["date_from"].value == datetime.datetime(2019, 1, 1)
+      and d.b["date_to"].value == datetime.datetime(2019, 1, 1) and d.messages()[0] == {},
+      (d.b["variables"].value, d.b["date_from"].value, d.messages()[0]))
+d.sets("prism_data", [nc])
+check("back to the netCDF file: the time step chosen for the folder is let go, so nothing is stuck",
+      d.b["time_step"].value is None and not d.b["time_step"].enabled and d.messages()[0] == {}
+      and d.b["variables"].value == [ppt_label, tmean_label], (d.b["time_step"].value, d.messages()[0]))
+d.sets("prism_data", None)
+check("with the PRISM data taken away again, the list of variables is PRISM's nine once more",
+      d.b["variables"].filter.list == list(P.LABELS))
+d.sets("prism_data", [nc])
+d.sets("in_features", polys).sets("layout", S.L_LONG)
+check("polygons: the statistics of cells are offered, the value at a point is not",
+      d.b["statistics"].enabled and not d.b["point_method"].enabled)
+d.sets("layout", S.L_WIDE)
+check("and not in the layout with a row for each feature", not d.b["statistics"].enabled)
+ann = os.path.join(work, "annual.nc")
+years_ = [datetime.date(y, 1, 1) for y in range(2015, 2021)]
+make_nc(ann, years_, P.STEP_ANNUAL, {"ppt": PPT[:6]})
+d = Dialog().opened()
+d.sets("summarize_by", S.S_SEASON).sets("prism_data", [ann])
+check("annual grids: only the ways to summarize that years allow, and a season chosen before is let go",
+      d.b["summarize_by"].filter.list == [S.S_EACH, S.S_YEAR, S.S_ALL] and d.b["summarize_by"].value == S.S_EACH
+      and d.b["date_to"].value == datetime.datetime(2020, 12, 31))
+d = Dialog().opened(in_features=pts, prism_data=[nc], date_from=datetime.datetime(2020, 3, 1), variables=["tmean"],
+                    out_table=os.path.join(gdb, "given"))
+check("a script's values are kept as given: its dates, its variables, its table",
+      d.b["date_from"].value == datetime.datetime(2020, 3, 1) and d.b["date_to"].value is None
+      and d.b["variables"].value == ["tmean"] and d.b["out_table"].value == os.path.join(gdb, "given"))
+
+arcpy.ImportToolbox(pyt_copy)
+out = os.path.join(gdb, "by_arcpy")
+got = arcpy.jenness.SummarizePRISMData(in_features=pts, id_field="Name", prism_data=nc, summarize_by=S.S_YEAR,
+                                       out_table=out)
+names, rows = table_rows(out)
+check("the tool run through arcpy: the table, and the count of its rows as a second output",
+      got.getOutput(0) == out and int(got.getOutput(1)) == 12 and len(rows) == 12 and names[:3] == ["Feat_OID", "Name", "Period"],
+      (got.getOutput(0), got.getOutput(1)))
+check("its messages give the help page and the lines a script needs",
+      "summarize-prism-data-for-features.html" in got.getMessages() and "arcpy.jenness.SummarizePRISMData" in got.getMessages())
+try:
+    arcpy.jenness.SummarizePRISMData(pts, None, nc, variables="ppt", out_table=os.path.join(gdb, "never0"))
+    check("a variable is named as the dialog lists it, as in PRISM Climate Data", False, "a bare code was taken")
+except arcpy.ExecuteError:
+    check("a variable is named as the dialog lists it, as in PRISM Climate Data", ppt_label in arcpy.GetMessages(2))
+got = arcpy.jenness.SummarizePRISMData(polys, "Name", [rasters, zips], None, None, ppt_label, None, None, S.S_ALL,
+                                       None, None, False, False, S.L_LONG, None, [S.ST_MIN, S.ST_COUNT],
+                                       os.path.join(folder_out, "positional"))
+names, rows = table_rows(got.getOutput(0))
+check("every parameter in order, a geodatabase and a folder as the PRISM data, a table in a folder",
+      got.getOutput(0).lower().endswith("positional.dbf") and len(rows) == 3 and "ppt_min" in names and "N_Cells" in names,
+      (got.getOutput(0), names))
+try:
+    arcpy.jenness.SummarizePRISMData(pts, None, ann, summarize_by=S.S_SEASON, out_table=os.path.join(gdb, "never"))
+    check("annual grids by season through arcpy: refused", False, "it ran")
+except arcpy.ExecuteError:
+    check("annual grids by season through arcpy: refused", not arcpy.Exists(os.path.join(gdb, "never")))
+try:
+    arcpy.jenness.SummarizePRISMData(pts, None, mixed, out_table=os.path.join(gdb, "never2"))
+    check("months and days through arcpy with none chosen: refused, with the reason", False, "it ran")
+except arcpy.ExecuteError:
+    check("months and days through arcpy with none chosen: refused, with the reason",
+          "more than one time step" in arcpy.GetMessages(2), arcpy.GetMessages(2)[:200])
+got = arcpy.jenness.SummarizePRISMData(pts, None, mixed, P.STEP_DAILY, out_table=os.path.join(gdb, "one_day"))
+check("and with the days chosen it runs", int(got.getOutput(1)) == 4)
+# the forms the help file's script examples use: dates as text, months by name, a list of statistics as text
+out = os.path.join(gdb, "as_the_examples")
+got = arcpy.jenness.SummarizePRISMData(
+    in_features=polys, id_field="Name", prism_data=nc,
+    variables="'%s';'%s'" % (ppt_label, tmean_label), date_from="2019-06-01", date_to="2021-05-31",
+    summarize_by=S.S_OWN, first_month="November", last_month="March", across_years=True,
+    statistics="'Lowest cell';'Highest cell'", out_table=out)
+names, rows = table_rows(out)
+check("dates as text, months by name and statistics as text, as the help file's examples give them",
+      len(rows) == 3 and rows[0][2] == "November to March" and rows[0][4:7] == [2020, 2021, 2]
+      and names[-12:] == ["ppt", "ppt_min", "ppt_max", "ppt_ylo", "ppt_yhi", "ppt_ysd", "tmean", "tmean_min",
+                          "tmean_max", "tmean_ylo", "tmean_yhi", "tmean_ysd"], (names, rows[0][:8]))
+at = {n_: k_ for k_, n_ in enumerate(names)}
+check("and in the table each feature's average lies from its lowest year to its highest, with a standard deviation",
+      all(r_[at["ppt_ylo"]] <= r_[at["ppt"]] <= r_[at["ppt_yhi"]] and r_[at["ppt_ysd"]] > 0
+          and r_[at["tmean_ylo"]] <= r_[at["tmean"]] <= r_[at["tmean_yhi"]] for r_ in rows),
+      [r_[at["ppt_ylo"]:at["ppt_ysd"] + 1] for r_ in rows])
+check("the run's messages say what the columns of the years are",
+      "lowest value among those years" in got.getMessages() and "one less than the number of years" in got.getMessages())
+
+# ==========================================================================================================
+#  G. the PRISM data given as a raster layer of a map. Jeff, 1 December 2026: a layer that shows the netCDF
+#     file, dragged into the box, was "not a folder or a file geodatabase".
+# ==========================================================================================================
+check("the tool's PRISM data may be a file, a geodatabase, a folder or a raster layer",
+      real[2].datatype == ["File", "Workspace", "Folder", "Raster Layer"], real[2].datatype)
+md_layer = arcpy.md.MakeMultidimensionalRasterLayer(nc, "made_up_ppt", ["ppt"]).getOutput(0)
+check("a multidimensional layer of one variable, made as PRISM Climate Data makes its layers: its file is found",
+      S.is_layer(md_layer) and same(S.layer_netcdf(md_layer), nc), (md_layer.dataSource, S.layer_netcdf(md_layer)))
+nc_layer = arcpy.md.MakeNetCDFRasterLayer(nc, "tmean", "lon", "lat", "made_up_tmean_plain").getOutput(0)
+check("a layer made by Make NetCDF Raster Layer: its file is found", same(S.layer_netcdf(nc_layer), nc),
+      (nc_layer.dataSource, S.layer_netcdf(nc_layer)))
+tif_layer = arcpy.management.MakeRasterLayer(one_tif, "one_grid").getOutput(0)
+check("a layer of one TIFF grid shows no netCDF file", S.layer_netcdf(tif_layer) is None, S.layer_netcdf(tif_layer))
+raises("and is refused in words that name the layer", S.PrismError, lambda: S.data_paths([tif_layer]), "The layer one_grid")
+paths, notes = S.data_paths([md_layer, nc_layer])
+check("two layers of one file are the file once, with a sentence for each layer",
+      len(paths) == 1 and same(paths[0], nc) and len(notes) == 2 and "made_up_ppt" in notes[0]
+      and "whatever the layer shows" in notes[1], (paths, notes))
+raises("one raster of a geodatabase given as the PRISM data: told to give the geodatabase", S.PrismError,
+       lambda: S.open_source([os.path.join(rasters, "PRISM_ppt_stable_4kmM3_201901_bil")], max_age=0), "Give the geodatabase")
+
+
+class FakeMap(object):
+    def __init__(self, layers):
+        self.layers = layers
+
+    def listLayers(self):
+        return self.layers
+
+
+class FakeLayer(object):
+    def __init__(self, name, raster=True, group=None, uri=None):
+        self.name, self.isRasterLayer, self.URI = name, raster, uri
+        self.longName = group + "\\" + name if group else name
+
+
+fa, fb, fc_ = FakeLayer("climate", raster=False), FakeLayer("climate", group="PRISM", uri="CIMPATH=map/climate.json"), FakeLayer("other")
+check("a layer is found by its name, by its name in its group, or by its address in the project; a feature "
+      "layer of the same name is passed over; the first map that has one wins",
+      S.find_layer([FakeMap([fa, fb, fc_])], "climate") is fb and S.find_layer([FakeMap([fa, fb])], "PRISM\\climate") is fb
+      and S.find_layer([FakeMap([fc_]), FakeMap([fb])], "cimpath=Map/climate.json") is fb
+      and S.find_layer([FakeMap([fa, fc_])], "climate") is None and S.find_layer([FakeMap([fb])], "") is None)
+check("a text that is not a path is looked up as a layer's name; a name of nothing is left for the engine to refuse",
+      same(S.data_paths(["made_up_ppt"], lambda t: md_layer if t == "made_up_ppt" else None)[0][0], nc)
+      and S.data_paths(["no_such_layer"], lambda t: None)[0] == ["no_such_layer"]
+      and S.data_paths([loose], lambda t: md_layer)[0] == [loose])
+d = Dialog().opened()
+d.sets("in_features", pts).sets("prism_data", [md_layer])
+errs, warns = d.messages()
+check("the dialog, given the layer of one variable: the file's variables (both) and its dates, and no complaint",
+      d.b["variables"].value == [ppt_label, tmean_label] and d.b["variables"].filter.list == [ppt_label, tmean_label]
+      and d.b["date_from"].value == datetime.datetime(2019, 1, 1)
+      and d.b["date_to"].value == datetime.datetime(2021, 12, 31) and errs == {}, (errs, d.b["variables"].value))
+d.sets("prism_data", [tif_layer])
+errs, warns = d.messages()
+check("given a layer of one grid: an error on the PRISM data that names the layer",
+      "The layer one_grid" in (errs.get("prism_data") or ""), errs)
+out_file, out_layer, out_name = [os.path.join(gdb, n_) for n_ in ("from_file", "from_layer", "from_layer_name")]
+arcpy.jenness.SummarizePRISMData(pts, "Name", nc, summarize_by=S.S_YEAR, out_table=out_file)
+got = arcpy.jenness.SummarizePRISMData(pts, "Name", md_layer, summarize_by=S.S_YEAR, out_table=out_layer)
+check("the tool run with the layer in place of the file: the same table, and a message that names the file read",
+      table_rows(out_layer) == table_rows(out_file) and len(table_rows(out_layer)[1]) == 12
+      and "The layer made_up_ppt shows" in got.getMessages() and "made_up.nc" in got.getMessages(), got.getMessages()[:400])
+got = arcpy.jenness.SummarizePRISMData(pts, "Name", "made_up_tmean_plain", summarize_by=S.S_YEAR, out_table=out_name)
+check("and with a layer's name as text", table_rows(out_name) == table_rows(out_file))
+try:
+    arcpy.jenness.SummarizePRISMData(pts, None, tif_layer, out_table=os.path.join(gdb, "never3"))
+    check("a layer of one grid through arcpy: refused, the layer named", False, "it ran")
+except arcpy.ExecuteError:
+    check("a layer of one grid through arcpy: refused, the layer named",
+          "The layer one_grid" in arcpy.GetMessages(2) and not arcpy.Exists(os.path.join(gdb, "never3")), arcpy.GetMessages(2)[:300])
+try:
+    arcpy.jenness.SummarizePRISMData(pts, None, "no_such_layer_or_path", out_table=os.path.join(gdb, "never4"))
+    check("a name of nothing through arcpy: refused", False, "it ran")
+except arcpy.ExecuteError:
+    check("a name of nothing through arcpy: refused", not arcpy.Exists(os.path.join(gdb, "never4")))
+
+# ==========================================================================================================
+#  H. charts of the table: made by ArcGIS, drawn to a picture here, handed to the tool's output
+# ==========================================================================================================
+check("ArcGIS Pro still has the function its own script tools open a chart with (LOOK AGAIN AFTER A PRO UPGRADE)",
+      callable(getattr(arcpy.charts, "_openChartView", None)) and hasattr(real[16], "charts"))
+
+
+class FakeChart(object):
+    def __init__(self, name):
+        self.name = name
+
+
+class FakeChartTable(object):
+    def __init__(self, names):
+        self.charts = [FakeChart(n) for n in names]
+
+    def getDefinition(self, version):
+        return self
+
+
+asked = []
+
+
+def fake_opener(table, name):
+    asked.append(name)
+    if name == "stuck":
+        raise RuntimeError("this one will not open")
+
+
+check("every chart of the table is opened, in the order they are listed, not the first only",
+      S.open_charts_of(FakeChartTable(["Precipitation", "Mean temperature", "Dew point"]), fake_opener)
+      == ["Precipitation", "Mean temperature", "Dew point"] and asked == ["Precipitation", "Mean temperature", "Dew point"])
+del asked[:]
+check("a chart that will not open does not stop the others, and a chart without a name is passed over",
+      S.open_charts_of(FakeChartTable(["a", "stuck", None, "b"]), fake_opener) == ["a", "b"] and asked == ["a", "stuck", "b"])
+check("a table without charts: nothing is opened",
+      S.open_charts_of(FakeChartTable([]), fake_opener) == [] and not hasattr(S, "open_first_chart"))
+m = Msgs()
+res = S.run(pts, [nc], os.path.join(gdb, "chart_long"), id_field="Name", messages=m)
+check("a run says what charts its table can have: a line chart for each variable, a line for each point",
+      [(s_["kind"], s_["y"], s_["split"]) for s_ in res["charts"]] == [("line", ["ppt"], "Name"), ("line", ["tmean"], "Name")]
+      and res["no_charts"] is None and res["id_column"] == "Name", res["charts"])
+pictures = os.path.join(work, "pictures")
+os.makedirs(pictures)
+charts = S.build_charts(res["charts"], res["table"])
+charts[0].exportToPNG(os.path.join(pictures, "line.png"), 900, 500)
+check("ArcGIS draws the line chart from the table (a picture of more than a few thousand bytes)",
+      type(charts[0]).__name__ == "Line" and charts[0].title == "Precipitation by month"
+      and os.path.getsize(os.path.join(pictures, "line.png")) > 8000, os.path.getsize(os.path.join(pictures, "line.png")))
+res = S.run(pts, [nc], os.path.join(folder_out, "chart_bars"), id_field="OBJECTID", across_years=True, messages=Msgs())
+charts = S.build_charts(res["charts"], res["table"])
+charts[1].exportToPNG(os.path.join(pictures, "bars.png"), 900, 500)
+check("and the bar chart of the averages across the years, from a dBASE table, the bars named by the copy of the object ID",
+      type(charts[1]).__name__ == "Bar" and res["id_column"] == "Feat_ID" and res["charts"][1]["split"] == "Feat_ID"
+      and os.path.getsize(os.path.join(pictures, "bars.png")) > 8000, (res["id_column"], os.path.getsize(os.path.join(pictures, "bars.png"))))
+check("a chart for a tool's output has no data of its own, as Esri's tools leave theirs",
+      S.build_charts(res["charts"])[0].dataSource in ("", None))
+d = Dialog().opened()
+d.sets("in_features", pts).sets("prism_data", [nc])
+check("the chart is offered with a row for each feature and period, and is off until asked for",
+      d.b["open_chart"].enabled and d.b["open_chart"].value is False)
+d.sets("layout", S.L_WIDE)
+off_wide = not d.b["open_chart"].enabled
+d.sets("layout", S.L_LONG).sets("summarize_by", S.S_ALL)
+check("and not with a row for each feature, nor for the whole span of dates", off_wide and not d.b["open_chart"].enabled)
+got = arcpy.jenness.SummarizePRISMData(pts, "Name", nc, summarize_by=S.S_YEAR, out_table=os.path.join(gdb, "charted"),
+                                       open_chart=True)
+check("the tool run with the chart asked for: the table as before, and a message that names the two charts",
+      int(got.getOutput(1)) == 12 and "2 chart(s) of the table were made" in got.getMessages()
+      and "Precipitation by calendar year; Mean temperature by calendar year" in got.getMessages()
+      and "could not be made" not in got.getMessages(), got.getMessages()[-700:])
+kept = arcpy.charts.ListCharts(os.path.join(gdb, "charted"))
+kept[0].exportToPNG(os.path.join(pictures, "kept.png"), 700, 400)
+check("run outside ArcGIS Pro, nothing is opened and the charts are stored with the table, where a script finds and draws them",
+      [c_.title for c_ in kept] == ["Precipitation by calendar year", "Mean temperature by calendar year"]
+      and os.path.getsize(os.path.join(pictures, "kept.png")) > 5000,
+      ([getattr(c_, "title", c_) for c_ in kept], os.path.getsize(os.path.join(pictures, "kept.png"))))
+md_ = arcpy.metadata.Metadata(os.path.join(gdb, "charted"))
+check("and the table's metadata is still the tool's own (how it was made, what its numbers are, PRISM's credit)",
+      "PRISM climate data for" in (md_.summary or "") and len(md_.description or "") > 1000 and "PRISM" in (md_.credits or ""),
+      ((md_.summary or "")[:80], len(md_.description or "")))
+got = arcpy.jenness.SummarizePRISMData(pts, "Name", nc, layout=S.L_WIDE, out_table=os.path.join(gdb, "charted_wide"),
+                                       open_chart=True)
+check("with a row for each feature there is no chart, and a warning says why",
+      "No chart was made. Charts are made of the table format with a row for each feature and period." in got.getMessages(1),
+      got.getMessages(1))
+got = arcpy.jenness.SummarizePRISMData(pts, "Name", nc, out_table=os.path.join(gdb, "not_charted"))
+check("and without the option no chart is made and none is missed",
+      "chart(s) of the table" not in got.getMessages() and "No chart was made" not in got.getMessages())
+help_file = os.path.join(TOOLBOXES, "JennessEnterprisesTools.SummarizePRISMData.pyt.xml")
+import xml.etree.ElementTree as ET  # noqa: E402
+tree = ET.parse(help_file)
+documented = [p_.get("name") for p_ in tree.iter("param")]
+check("the help file describes every parameter, in the tool's order, under the tool's own labels",
+      documented == [p_.name for p_ in real]
+      and [p_.get("displayname") for p_ in tree.iter("param")] == [p_.displayName for p_ in real],
+      [(a, b.displayName) for a, b in zip([p_.get("displayname") for p_ in tree.iter("param")], real) if a != b.displayName][:3])
+text = open(help_file, encoding="utf-8").read()
+check("and names every way to summarize, layout, point value and statistic as the dialog words them",
+      all(("<b>%s</b>" % w) in text for w in S.SUMMARIES + S.LAYOUTS + S.POINT_METHODS + S.STATISTICS),
+      [w for w in S.SUMMARIES + S.LAYOUTS + S.POINT_METHODS + S.STATISTICS if ("<b>%s</b>" % w) not in text])
+check("the tool's summary in the help file is its description in the toolbox",
+      " ".join(tool.description.split()) in " ".join(text.split()))
+
+del lyr, md, got, d, md_layer, nc_layer, tif_layer
+print("\n%d passed, %d failed" % (passed, failed))
+try:
+    shutil.rmtree(work)
+except OSError:
+    pass
+sys.exit(1 if failed else 0)

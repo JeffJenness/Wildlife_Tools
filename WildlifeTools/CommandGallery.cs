@@ -167,9 +167,10 @@ namespace WildlifeTools
     }
 
     /// <summary>
-    /// The Ecological Analysis group's gallery. One row so far — the
-    /// Kappa accuracy-assessment suite — with more ecological analysis
-    /// tools planned for future rows.
+    /// The Ecological Analysis group's gallery: the Kappa
+    /// accuracy-assessment suite, and a Climate row for the tools that
+    /// analyze the climate data the Online Data tools fetch (the first is
+    /// Summarize PRISM Data for Features, 30 November 2026).
     /// </summary>
     internal class EcologicalGallery : CommandGallery
     {
@@ -180,6 +181,10 @@ namespace WildlifeTools
                 "WildlifeTools_ClassAccuracy",
                 "WildlifeTools_CompareAccuracy",
                 "WildlifeTools_AccSampleSize",
+            }),
+            ("Climate", new[]
+            {
+                "WildlifeTools_SummarizePRISMData",
             }),
         })
         {

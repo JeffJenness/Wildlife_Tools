@@ -202,6 +202,15 @@ inside ArcGIS Pro.
 - **Estimate Sample Size** – the reference sample size for a defensible
   accuracy assessment, by four methods.
 
+**Climate**
+
+- **Summarize PRISM Data for Features** – a table of PRISM climate data for
+  the points, lines or polygons of a layer: for every date, or by month,
+  season, calendar year, water year or a season of your own, and averaged
+  across the years. Reads the netCDF file that PRISM Climate Data writes, and
+  PRISM grids already on the computer as BIL or TIFF files or geodatabase
+  rasters.
+
 ### Geometric Tools
 
 **Tessellations**

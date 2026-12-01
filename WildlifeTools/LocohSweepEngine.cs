@@ -779,7 +779,7 @@ namespace WildlifeTools
                 //
                 // The hulls that are left are merged a lot at a time
                 // (MergeLot), not all in one call. Both were measured on barn
-                // owl Amc18 (596 fixes, 304 of them at one roost, offset by
+                // owl Amc18 (596 fixes, 304 of them at one place, offset by
                 // up to 1 m; Adaptive, 13 values of a), outside ArcGIS Pro's
                 // window with this code: merging took 123 seconds all at
                 // once, 62 with the hulls inside others left out, and 2 with
@@ -1004,8 +1004,9 @@ namespace WildlifeTools
 
         /// <summary>How many hulls are handed to ArcGIS in one call to be
         /// merged into the union so far. All at once is the slowest way when
-        /// hundreds of hulls cross one another in one small place (a roost):
-        /// every edge is then weighed against every other. A lot at a time,
+        /// hundreds of hulls cross one another in one small place (a location
+        /// recorded many times, its points offset): every edge is then
+        /// weighed against every other. A lot at a time,
         /// most of the crossing edges of a lot fall inside what the lots
         /// before it already made. Measured on barn owl Amc18; see the note
         /// where it is used. (Amc18's merging: 4.8 seconds one hull at a

@@ -5,7 +5,7 @@
         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
         xsi:schemaLocation="http://schemas.esri.com/DADF/Registry file:///C:/Program%20Files/ArcGIS/Pro/bin/ArcGIS.Desktop.Framework.xsd">
 
-  <AddInInfo id="{9b04581c-dbfe-4025-8713-1cd30b3b1e47}" version="1.121.86.0" desktopVersion="3.8.0" product="ArcGISPro">
+  <AddInInfo id="{9b04581c-dbfe-4025-8713-1cd30b3b1e47}" version="1.122.87.0" desktopVersion="3.8.0" product="ArcGISPro">
     <Name>Wildlife and Forestry Tools</Name>
     <Description>Analytical, cartographic and data-management tools for wildlife research, landscape analysis and general GIS work, by Jenness Enterprises: home ranges, topographic analysis, corridor design, geometry, random samples, hillshades and more, at every ArcGIS Pro license level. Free software under the GNU GPL; it supports the Lois Engelman Memorial Award. Help: www.jennessent.com</Description>
     <Image>Images\JennessLogo32.png</Image>
@@ -1221,6 +1221,17 @@ Orders a set of points into a short travel route -- a survey route you can load 
             Gets PRISM climate grids for a study area and writes them to one netCDF file with a time dimension: precipitation, temperature, dew point, vapor pressure deficit and solar radiation, by day, month or year, for any span of dates. PRISM, of the PRISM Group at Oregon State University, maps the climate of the conterminous United States on grids of about 4 km and about 800 m, by month and year since 1895 and by day since 1981. PRISM sends one whole-country grid for each variable and date; the tool fetches each grid once, keeps it, and cuts it to the study area. The file holds every cell's edges and true area, ready for summaries by point, line and polygon. No account is needed. Conterminous United States only.<disabledText />
           </tooltip>
         </button>
+        <button id="WildlifeTools_SummarizePRISMData"
+                caption="Summarize PRISM Data"
+                className="OnlineData.Prism.SummarizePrismButton"
+                loadOnClick="true"
+                smallImage="Images\SummarizePRISMData_16.png"
+                largeImage="Images\SummarizePRISMData_32.png"
+                keytip="PT">
+          <tooltip heading="Summarize PRISM Data for Features">
+            Makes a table of PRISM climate data for the points, lines or polygons of a layer: precipitation, temperature, dew point, vapor pressure deficit and solar radiation, for every date in a span or summarized by month, season, calendar year, water year or a season of your own, and optionally averaged across the years. Reads the netCDF file that PRISM Climate Data writes, and PRISM grids already on the computer as BIL or TIFF files or as rasters in file geodatabases. A point has the value of its cell or a value interpolated from the four nearest cells; a line is summarized by the cells it crosses, weighted by length; a polygon by the cells whose centers lie inside it, weighted by their true areas.<disabledText />
+          </tooltip>
+        </button>
         <button id="WildlifeTools_UnitConverter"
                 caption="Unit Converter"
                 className="UnitConverter.UnitConverterButton"
@@ -1536,7 +1547,7 @@ Orders a set of points into a short travel route -- a survey route you can load 
                  smallImage="Images\ClassificationAccuracy_32.png"
                  keytip="EA">
           <tooltip heading="Ecological Analysis">
-            Statistical tools for ecological analysis, beginning with the Kappa accuracy-assessment suite: assess a classification against reference data, compare accuracy analyses, and estimate the reference sample size a defensible assessment needs.<disabledText />
+            Statistical tools for ecological analysis, beginning with the Kappa accuracy-assessment suite: assess a classification against reference data, compare accuracy analyses, and estimate the reference sample size a defensible assessment needs. The Climate row summarizes PRISM climate data for the points, lines or polygons of a layer.<disabledText />
           </tooltip>
         </gallery>
         <gallery id="WildlifeTools_CartographyGallery"
