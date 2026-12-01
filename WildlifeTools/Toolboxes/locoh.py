@@ -93,10 +93,49 @@ def read_points(in_features):
 # ---------------------------------------------------------------------------
 # Points at the same location
 # ---------------------------------------------------------------------------
-_OFFSET_SEED = 20261130      # the same on every run: a run can be repeated exactly
+# The offset of a point is worked out from the point itself, by arithmetic on
+# whole numbers that is the same in every language: the LoCoH Parameter
+# Explorer (LocohOffsets.cs) does the same sums, so the tools and the Explorer
+# move a point to the same spot. (Until 1.121.85 the offsets came from numpy's
+# random generator in the order the points were read, which the Explorer
+# could not have repeated.) claude_tests/LocohExplorerTest compares the two.
+_MASK64 = 0xFFFFFFFFFFFFFFFF
+OFFSET_EARTH_RADIUS = 6371000.79000915          # wildlife_geom.HAVERSINE_RADIUS
 
 
-def offset_repeated_points(xy, is_geographic, dist_mpu, max_m, seed=_OFFSET_SEED):
+def _mix64(z):
+    """The finishing step of SplitMix64: 64 bits in, 64 well-stirred bits out."""
+    z = (z + 0x9E3779B97F4A7C15) & _MASK64
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK64
+    return z ^ (z >> 31)
+
+
+def offset_of(x, y, number, attempt, is_geographic, dist_mpu, max_m):
+    """Where the point (x, y) goes: (new x, new y), no farther than max_m meters
+    from where it was, in a direction and at a distance that depend only on
+    its coordinates, on `number` (1 for the second point at a place, 2 for the
+    third ...; 0 for a point moved because its hull was a line) and on
+    `attempt` (0, or 1 to 3 for the tries at a hull that is a line).
+    The distances are spread evenly over a circle of radius max_m."""
+    import math
+    import struct
+    xb = struct.unpack("<Q", struct.pack("<d", float(x) + 0.0))[0]
+    yb = struct.unpack("<Q", struct.pack("<d", float(y) + 0.0))[0]
+    h = _mix64(_mix64(_mix64(xb) ^ yb) ^ ((int(number) << 8) | (int(attempt) & 0xFF)))
+    u_angle = (_mix64(h ^ 1) >> 11) * (1.0 / 9007199254740992.0)       # [0, 1)
+    u_dist = (_mix64(h ^ 2) >> 11) * (1.0 / 9007199254740992.0)
+    angle = u_angle * 2.0 * math.pi
+    dist = float(max_m) * math.sqrt(1.0 - u_dist)                      # (0, max_m]
+    east, north = dist * math.cos(angle), dist * math.sin(angle)       # meters
+    if is_geographic:
+        per_degree = OFFSET_EARTH_RADIUS * math.pi / 180.0
+        cos_lat = max(math.cos(float(y) * math.pi / 180.0), 1e-6)
+        return float(x) + east / (per_degree * cos_lat), float(y) + north / per_degree
+    return float(x) + east / dist_mpu, float(y) + north / dist_mpu
+
+
+def offset_repeated_points(xy, is_geographic, dist_mpu, max_m):
     """(a copy of xy, the number of points moved): every point at a location
     that an EARLIER point already had is moved up to max_m meters in a random
     direction; the first point of each location stays where it is.
@@ -109,44 +148,28 @@ def offset_repeated_points(xy, is_geographic, dist_mpu, max_m, seed=_OFFSET_SEED
     nest box) cannot form a hull: its points are then at one location, the
     hull has no area, and the place can end up outside every isopleth.
 
-    The offsets are spread evenly over a circle of radius max_m. They come
-    from a generator started from the same seed for every set of points, so
-    the same points in the same order always move the same way: a run can be
-    repeated, and an individual analysed with others is offset exactly as it
-    is when analysed alone. The input features are never changed.
+    The offset of the second, third ... point at a place comes from the
+    place's coordinates and that number (offset_of), not from the order of
+    the points: the same points always end up at the same spots, in whatever
+    order they are read, whether an individual is analysed alone or with
+    others, and in the Parameter Explorer as in the tools. The input features
+    are never changed.
     """
     out = np.array(xy, dtype=float, copy=True)
-    seen, repeats = set(), []
+    if not max_m or not max_m > 0:
+        return out, 0
+    seen, moved = {}, 0
     for i in range(out.shape[0]):
         key = (float(out[i, 0]), float(out[i, 1]))
-        if key in seen:
-            repeats.append(i)
-        else:
-            seen.add(key)
-    if not repeats or not max_m or not max_m > 0:
-        return out, 0
-    _shift(out, repeats, is_geographic, dist_mpu, max_m, np.random.default_rng(seed))
-    return out, len(repeats)
+        number = seen.get(key, 0)
+        seen[key] = number + 1
+        if number:
+            out[i, 0], out[i, 1] = offset_of(key[0], key[1], number, 0, is_geographic, dist_mpu, max_m)
+            moved += 1
+    return out, moved
 
 
-def _shift(out, indices, is_geographic, dist_mpu, max_m, rng):
-    """Move the points of `out` at `indices`, in place, each in a random
-    direction by a distance spread evenly over a circle of radius max_m meters."""
-    angle = rng.random(len(indices)) * 2.0 * np.pi
-    dist = float(max_m) * np.sqrt(1.0 - rng.random(len(indices)))      # in (0, max_m]
-    east, north = dist * np.cos(angle), dist * np.sin(angle)           # meters
-    idx = np.asarray(indices)
-    if is_geographic:
-        per_degree = wg.HAVERSINE_RADIUS * np.pi / 180.0
-        cos_lat = np.maximum(np.cos(np.radians(out[idx, 1])), 1e-6)
-        out[idx, 0] += east / (per_degree * cos_lat)
-        out[idx, 1] += north / per_degree
-    else:
-        out[idx, 0] += east / dist_mpu
-        out[idx, 1] += north / dist_mpu
-
-
-def offset_points_in_a_line(original, current, index_sets, is_geographic, dist_mpu, max_m, seed):
+def offset_points_in_a_line(original, current, index_sets, is_geographic, dist_mpu, max_m, attempt):
     """(a copy of current, the number of points moved): the points named in
     index_sets, the points of hulls that came out as a line, are each moved up
     to max_m meters in a random direction, like the repeated points.
@@ -157,21 +180,25 @@ def offset_points_in_a_line(original, current, index_sets, is_geographic, dist_m
     (three barn owls of 29 each had such a group). offset_repeated_points does
     not move them, since no two are at one location. adehabitat, whose
     treatment of duplicated points that is, does NOT do this; it is done here
-    because it serves the same purpose, a hull for every point (Jeff,
-    2026-11-30: only the points of such hulls, not every point).
+    because it serves the same purpose (Jeff, 2026-11-30: only the points of
+    such hulls, not every point).
 
     A point that was already moved (current differs from original) is left
     where it is, so that no point ends farther than max_m from where it was
-    recorded. The input features are never changed.
+    recorded. `attempt` (1, 2, 3) gives each try its own offsets. The input
+    features are never changed.
     """
     out = np.array(current, dtype=float, copy=True)
-    wanted = sorted({int(j) for one in index_sets for j in one})
-    idx = [j for j in wanted
-           if out[j, 0] == original[j, 0] and out[j, 1] == original[j, 1]]
-    if not idx or not max_m or not max_m > 0:
+    if not max_m or not max_m > 0:
         return out, 0
-    _shift(out, idx, is_geographic, dist_mpu, max_m, np.random.default_rng(seed))
-    return out, len(idx)
+    wanted = sorted({int(j) for one in index_sets for j in one})
+    moved = 0
+    for j in wanted:
+        if out[j, 0] == original[j, 0] and out[j, 1] == original[j, 1]:
+            out[j, 0], out[j, 1] = offset_of(original[j, 0], original[j, 1], 0, attempt,
+                                             is_geographic, dist_mpu, max_m)
+            moved += 1
+    return out, moved
 
 
 def _fine_sr(sr, factor=100.0):
@@ -1215,7 +1242,7 @@ def _run(variant, in_features, individual_field, out_isopleths, out_hulls, messa
             if result is not None:
                 break
             xy_i, more = offset_points_in_a_line(ind.xy, xy_i, lines, is_geographic, dist_mpu,
-                                                 offset_m, _OFFSET_SEED + attempt)
+                                                 offset_m, attempt)
             if not more:
                 break
             lined += more

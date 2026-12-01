@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The LoCoH Parameter Explorer's sweep ITSELF (hulls, isopleths, the
+       merging for the areas), run from the BUILT add-in DLL outside ArcGIS
+       Pro's window, on made-up points. ArcGIS Pro's geometry is reached
+       through ArcGIS.CoreHost, which needs ArcGIS Pro installed and licensed
+       on this computer (it may be open or closed). Build the add-in first
+       (Release); see the top of Program.cs. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>disable</Nullable>
+    <PlatformTarget>x64</PlatformTarget>
+    <RootNamespace>LocohSweepHostTest</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="ArcGIS.Core"><HintPath>C:\Program Files\ArcGIS\Pro\bin\ArcGIS.Core.dll</HintPath><Private>False</Private></Reference>
+    <Reference Include="ArcGIS.CoreHost"><HintPath>C:\Program Files\ArcGIS\Pro\bin\ArcGIS.CoreHost.dll</HintPath><Private>False</Private></Reference>
+  </ItemGroup>
+</Project>

@@ -24,8 +24,8 @@
 // the window's own lists and buttons.
 //
 // The sweeps here are MADE UP (smooth curves with a plateau). The sweep
-// itself needs ArcGIS Pro's geometry engine and a layer, and is looked at
-// in ArcGIS Pro.
+// itself (hulls, isopleths, the merging for the areas) needs ArcGIS Pro's
+// geometry engine and is run by claude_tests/LocohSweepHostTest.
 //
 //   dotnet build WildlifeTools -c Release        (ArcGIS Pro closed)
 //   dotnet run --project claude_tests/LocohExplorerTest [-- <folder for pictures of the charts and the window>]
@@ -470,6 +470,168 @@ internal static class Program
         winType.GetMethod("NoIndividuals", Any).Invoke(win, null);
         Check("a run of the whole layer hides the individual list again",
             panel.Visibility == Visibility.Collapsed && picker.Items.Count == 0);
+
+        // ---- points at the same location: the arithmetic of the LoCoH tools ----
+        // (Jeff Jenness, 30 November 2026: the shift is the same shift the
+        // points get in the tools.) THE SAME TABLE is in
+        // claude_tests/locoh_multiples_test.py, where locoh.offset_of must give
+        // these values exactly. Here they may differ in the last digits of a
+        // cosine: far less than a millionth of a millimeter.
+        Type offType = T("LocohOffsets");
+        MethodInfo mix64 = offType.GetMethod("Mix64", Any);
+        Check("the stirring of 64 bits is the tools' own",
+            (ulong)mix64.Invoke(null, new object[] { 0UL }) == 0xe220a8397b1dcdafUL
+            && (ulong)mix64.Invoke(null, new object[] { 1UL }) == 0x910a2dec89025cc1UL
+            && (ulong)mix64.Invoke(null, new object[] { ulong.MaxValue }) == 0xe4d971771b652c20UL);
+        MethodInfo offsetOf = offType.GetMethod("OffsetOf", Any);
+        var offsetTable = new (double x, double y, long number, int attempt, bool geo, double mpu, double max, double tx, double ty)[]
+        {
+            (-122.224383, 38.219367, 1, 0, true, 1.0, 1.0, -122.22438111138652, 38.2193703449568),
+            (-122.224383, 38.219367, 2, 0, true, 1.0, 1.0, -122.22438301633788, 38.21937463630967),
+            (-122.224383, 38.219367, 0, 1, true, 1.0, 2.5, -122.22438772933437, 38.21934652422939),
+            (405000.0, 4005000.0, 1, 0, false, 1.0, 1.0, 404999.97269059875, 4005000.8944090423),
+            (405000.0, 4005000.0, 37, 0, false, 0.3048, 3.0, 405005.4993049077, 4005004.1380627677),
+            (0.0, -0.0, 0, 3, false, 1.0, 1.0, 0.2038132431874577, -0.26427902220462823),
+        };
+        bool NearSpot(double a, double b) => Math.Abs(a - b) <= 5e-15 * Math.Max(1.0, Math.Abs(b));
+        int sameSpots = 0;
+        string worstSpot = "";
+        foreach (var c in offsetTable)
+        {
+            var gotSpot = ((double X, double Y))offsetOf.Invoke(null,
+                new object[] { c.x, c.y, c.number, c.attempt, c.geo, c.mpu, c.max });
+            if (NearSpot(gotSpot.X, c.tx) && NearSpot(gotSpot.Y, c.ty)) sameSpots++;
+            else worstSpot = gotSpot.X.ToString("R") + ", " + gotSpot.Y.ToString("R") + " against " + c.tx.ToString("R") + ", " + c.ty.ToString("R");
+        }
+        Check("a point is offset to the spot the LoCoH tools offset it to (six cases, degrees and meters and feet)",
+            sameSpots == offsetTable.Length, worstSpot);
+
+        // a place recorded five times among four other points
+        double[] PlaceX() => new[] { 10.0, 500.0, 500.0, 20.0, 500.0, 30.0, 500.0, 40.0, 500.0 };
+        double[] PlaceY() => new[] { 10.0, 700.0, 700.0, 20.0, 700.0, 30.0, 700.0, 40.0, 700.0 };
+        double[] ofx = PlaceX(), ofy = PlaceY();
+        int nMoved = (int)offType.GetMethod("OffsetRepeated", Any).Invoke(null, new object[] { ofx, ofy, false, 1.0, 2.0 });
+        var went = Enumerable.Range(0, ofx.Length).Select(i => Math.Sqrt(Math.Pow(ofx[i] - PlaceX()[i], 2) + Math.Pow(ofy[i] - PlaceY()[i], 2))).ToArray();
+        Check("of five points at one place four are offset, the first stays, and no other point moves",
+            nMoved == 4 && went[1] == 0 && new[] { 0, 3, 5, 7 }.All(i => went[i] == 0)
+            && new[] { 2, 4, 6, 8 }.All(i => went[i] > 0 && went[i] <= 2.0),
+            string.Join(", ", went.Select(f => f.ToString("0.###"))));
+        // the same points read in another order end up at the same spots
+        int[] shuffled = { 8, 3, 6, 0, 1, 7, 4, 2, 5 };
+        double[] ofx2 = shuffled.Select(i => PlaceX()[i]).ToArray(), ofy2 = shuffled.Select(i => PlaceY()[i]).ToArray();
+        offType.GetMethod("OffsetRepeated", Any).Invoke(null, new object[] { ofx2, ofy2, false, 1.0, 2.0 });
+        var theSpots = new HashSet<(double, double)>(ofx.Zip(ofy, (a, b) => (a, b)));
+        Check("read in another order, the same points end up at the same spots",
+            theSpots.SetEquals(ofx2.Zip(ofy2, (a, b) => (a, b))));
+        // the points of a hull that is a line
+        double[] lnx = PlaceX(), lny = PlaceY();
+        var movedIdx = (List<int>)offType.GetMethod("OffsetInALine", Any).Invoke(null,
+            new object[] { PlaceX(), PlaceY(), lnx, lny, new List<int[]> { new[] { 0, 3, 5 }, new[] { 3, 5, 7 } }, false, 1.0, 2.0, 1 });
+        Check("the points of hulls that are lines are offset once each, no farther than the distance",
+            movedIdx.SequenceEqual(new[] { 0, 3, 5, 7 })
+            && movedIdx.All(i => { double d = Math.Sqrt(Math.Pow(lnx[i] - PlaceX()[i], 2) + Math.Pow(lny[i] - PlaceY()[i], 2)); return d > 0 && d <= 2.0; })
+            && lnx[1] == 500.0, string.Join(",", movedIdx));
+        var againIdx = (List<int>)offType.GetMethod("OffsetInALine", Any).Invoke(null,
+            new object[] { PlaceX(), PlaceY(), lnx, lny, new List<int[]> { new[] { 0, 3, 5 } }, false, 1.0, 2.0, 2 });
+        Check("a point that was already offset is not moved a second time", againIdx.Count == 0);
+
+        // what a sweep with the offset says of itself
+        object offSwept = Sweep(null, 1067, 7.0, "Tyto_furcata_points (selection)");
+        Set(offSwept, "OffsetMeters", 1.0);
+        Set(offSwept, "OffsetRepeated", 540);
+        Check("the chart of a sweep with the offset says so under its title",
+            Texts(One(offSwept)).Any(t => t == "Tyto_furcata_points (selection)   (n = 1,067 points; repeated points offset up to 1 m)"),
+            string.Join(" | ", Texts(One(offSwept)).Where(t => t.Contains("n ="))));
+        string offsetCsv = (string)T("LocohSweepCsv").GetMethod("ForOne", Any).Invoke(null, new[] { offSwept });
+        Check("its table says how many points were offset and by how much",
+            offsetCsv.Contains("# Points at the same location: Repeated points were offset by up to 1 m (540 in all)."), offsetCsv.Split('\n')[2]);
+        Check("its status sentence counts them", (string)Get(offSwept, "OffsetSentence") == "540 repeated points were offset by up to 1 m.",
+            (string)Get(offSwept, "OffsetSentence"));
+        Set(offSwept, "OffsetInLine", 3);
+        Check("and the points whose hull was a line", ((string)Get(offSwept, "OffsetSentence")).EndsWith("1 m, and 3 more whose hull was a line."),
+            (string)Get(offSwept, "OffsetSentence"));
+        // ---- the plain-number helpers that keep the calls to ArcGIS few ----
+        // (Jeff, 30 November 2026: the Explorer ran very slowly on four owls
+        // with the offset.) A hull is built from the points that can be its
+        // corners, and a point's place in a hull is worked out from the hull's
+        // corners; both must agree with the geometry they stand in for.
+        Type engine = T("LocohSweepEngine");
+        MethodInfo cornersOf = engine.GetMethod("HullCandidates", Any);
+        MethodInfo inConvex = engine.GetMethod("InConvex", Any);
+        var dice = new Random(20261130);
+        int wrongSets = 0, handedOn = 0, inAll = 0;
+        for (int trial = 0; trial < 200; trial++)
+        {
+            int count = 4 + dice.Next(400);
+            var hx = new double[count];
+            var hy = new double[count];
+            for (int i = 0; i < count; i++)
+            {
+                hx[i] = (dice.NextDouble() - 0.5) * (trial % 2 == 0 ? 2000 : 6);
+                hy[i] = (dice.NextDouble() - 0.5) * (trial % 2 == 0 ? 2000 : 6);
+                if (trial % 3 == 0) { hx[i] = Math.Round(hx[i] * 2) / 2; hy[i] = Math.Round(hy[i] * 2) / 2; }   // in steps, as GPS fixes are
+                if (i > 3 && dice.Next(5) == 0) { hx[i] = hx[i - 2]; hy[i] = hy[i - 2]; }                         // repeated places
+            }
+            var c = (int[])cornersOf.Invoke(null, new object[] { Enumerable.Range(0, count).ToArray(), hx, hy });
+            inAll += count;
+            handedOn += c.Length;
+            bool good = c.Length >= 1 && c.Distinct().Count() == c.Length;
+            if (good && c.Length >= 3)
+            {
+                double[] ringX = c.Select(i => hx[i]).ToArray(), ringY = c.Select(i => hy[i]).ToArray();
+                for (int i = 0; good && i < count; i++)
+                    good = (bool)inConvex.Invoke(null, new object[] { ringX, ringY, hx[i], hy[i], 1e-7 });
+            }
+            if (!good) wrongSets++;
+        }
+        Check("the corners found for 200 sets of points hold every point of the set", wrongSets == 0,
+            wrongSets + " sets wrong; " + inAll.ToString("N0") + " points, " + handedOn.ToString("N0") + " handed on as corners");
+        double[] rowX = { 0, 1, 2, 3, 4, 5 }, rowY = { 0, 2, 4, 6, 8, 10 };
+        var ends = (int[])cornersOf.Invoke(null, new object[] { new[] { 3, 0, 5, 1, 4, 2 }, rowX, rowY });
+        Check("points in one line are handed on as the two ends, so that ArcGIS still finds no hull there",
+            ends.Length == 2 && ends.Contains(0) && ends.Contains(5), string.Join(",", ends));
+        double[] sqX = { 0, 10, 10, 0 }, sqY = { 0, 0, 10, 10 };
+        bool told = true;
+        foreach (var (qx, qy, want) in new[] { (5.0, 5.0, true), (10.0, 4.0, true), (10.0005, 4.0, true), (10.002, 4.0, false), (-0.5, 5.0, false) })
+            told &= (bool)inConvex.Invoke(null, new object[] { sqX, sqY, qx, qy, 0.001 }) == want
+                 && (bool)inConvex.Invoke(null, new object[] { sqX.Reverse().ToArray(), sqY.Reverse().ToArray(), qx, qy, 0.001 }) == want;
+        Check("a point inside a hull, on its edge, within the tolerance of it and outside it are told apart", told);
+        // A hull that lies inside ONE hull already in the union is left out of
+        // the merge (Jeff, 30 November 2026: merging the hulls was nearly all
+        // the time of a sweep). The test must never say "inside" of a hull
+        // that reaches outside.
+        MethodInfo insideOne = engine.GetMethod("InsideOne", Any);
+        var holders = (IList)Activator.CreateInstance(insideOne.GetParameters()[0].ParameterType);
+        void Hold(double[] hxs, double[] hys) =>
+            holders.Add(Activator.CreateInstance(holders.GetType().GetGenericArguments()[0],
+                hxs, hys, hxs.Min(), hxs.Max(), hys.Min(), hys.Max()));
+        bool Inside(double[] rxs, double[] rys) => (bool)insideOne.Invoke(null,
+            new object[] { holders, rxs, rys, rxs.Min(), rxs.Max(), rys.Min(), rys.Max() });
+        Hold(new double[] { 0, 10, 10, 0 }, new double[] { 0, 0, 10, 10 });          // a square
+        Hold(new double[] { 10, 20, 20, 10 }, new double[] { 0, 0, 10, 10 });        // the square beside it
+        Check("a hull inside a hull of the union, one that shares its corners and edges, and the same hull again are inside",
+            Inside(new double[] { 2, 8, 5 }, new double[] { 2, 2, 8 })
+            && Inside(new double[] { 0, 10, 10 }, new double[] { 0, 0, 10 })
+            && Inside(new double[] { 0, 10, 10, 0 }, new double[] { 0, 0, 10, 10 })
+            && Inside(new double[] { 0, 0, 10, 10 }, new double[] { 0, 10, 10, 0 }));
+        Check("a hull that reaches outside by a hair, and one covered by two hulls together but by neither alone, are not",
+            !Inside(new double[] { 2, 8, 5 }, new double[] { 2, 2, 10.0000001 })
+            && !Inside(new double[] { 2, 8, 5 }, new double[] { -0.0000001, 2, 8 })
+            && !Inside(new double[] { 5, 15, 15, 5 }, new double[] { 2, 2, 8, 8 }));
+        Check("the hulls are merged a lot at a time, and those inside another are left out",
+            (int)engine.GetField("MergeLot", Any).GetValue(null) == 16
+            && (bool)engine.GetField("LeaveOutHullsInside", Any).GetValue(null));
+
+        object timed = Sweep(null, 800, 5.0, "Owl_6_Points");
+        Set(timed, "SecondsHulls", 41.23);
+        Set(timed, "SecondsAreas", 12.4);
+        Check("the table of a sweep says how long its parts took",
+            ((string)T("LocohSweepCsv").GetMethod("ForOne", Any).Invoke(null, new[] { timed }))
+                .Contains("# Seconds: building the hulls 41.2, finding the isopleths 0.0, merging them for the areas 12.4"));
+
+        Check("a sweep of the points as they are says nothing of offsets",
+            (string)Get(Sweep(null, 800, 5.0, "Owl_6_Points"), "OffsetSentence") == ""
+            && !((string)T("LocohSweepCsv").GetMethod("ForOne", Any).Invoke(null, new[] { Sweep(null, 800, 5.0, "Owl_6_Points") })).Contains("same location"));
     }
 
     private static void SaveElementQuiet(FrameworkElement host)

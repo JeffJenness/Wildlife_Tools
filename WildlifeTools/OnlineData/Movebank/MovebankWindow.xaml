@@ -5,7 +5,7 @@
         xmlns:local="clr-namespace:WildlifeTools.OnlineData.Movebank"
         Title="Movebank Animal Tracks"
         WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
-        Width="1040" Height="780" MinWidth="860" MinHeight="620"
+        Width="1040" Height="780" MinWidth="860" MinHeight="640"
         ResizeMode="CanResizeWithGrip">
   <local:MovebankPanel x:Name="panel" />
 </controls:ProWindow>

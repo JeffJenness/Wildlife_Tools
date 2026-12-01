@@ -3,7 +3,8 @@
        individuals are named and ordered, the table it exports, the chart of
        one individual and the overview of all, and the window's lists, from
        the BUILT add-in DLL, without ArcGIS Pro. The sweeps here are made up:
-       the sweep itself needs ArcGIS Pro's geometry and is looked at there.
+       the sweep itself needs ArcGIS Pro's geometry and is run by
+       claude_tests/LocohSweepHostTest.
        Build the add-in first (Release); see the top of Program.cs. -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>

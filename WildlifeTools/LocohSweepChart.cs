@@ -197,7 +197,8 @@ namespace WildlifeTools
                 (r.Individual != null ? " — " + r.Individual : "") +
                 "   (n = " +
                 r.N.ToString("N0", CultureInfo.InvariantCulture) +
-                " points)", legendFont, Axis, TextAnchor.Middle));
+                " points" + (r.OffsetMeters > 0 ? "; " + r.OffsetPhrase : "") +
+                ")", legendFont, Axis, TextAnchor.Middle));
             m.Elements.Add(Text(P(plotX + plotW / 2, plotY + plotH + 0.42),
                 r.ParamAxisLabel, labelFont, Axis, TextAnchor.Middle));
             var yl = Text(P(0.16, plotY + plotH / 2),
@@ -316,7 +317,8 @@ namespace WildlifeTools
                 (lit != null && lines.Any(l => l.r == lit)
                     ? "; highlighted: " + lit.Individual + ", n = " +
                       lit.N.ToString("N0", CultureInfo.InvariantCulture) +
-                      " points" : "") + ")",
+                      " points" : "") +
+                (first != null && first.OffsetMeters > 0 ? "; " + first.OffsetPhrase : "") + ")",
                 legendFont, Axis, TextAnchor.Middle));
             if (lines.Count == 0)
             {

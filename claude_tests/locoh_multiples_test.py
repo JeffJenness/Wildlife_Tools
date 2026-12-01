@@ -460,6 +460,30 @@ except arcpy.ExecuteError as e:
 # ---------------------------------------------------------------------------
 # points at the same location: the offset
 # ---------------------------------------------------------------------------
+# The offset of a point comes from the point itself. THE SAME TABLE is in
+# claude_tests/LocohExplorerTest, where the Parameter Explorer's own
+# arithmetic (LocohOffsets.cs) must give these values: the tools and the
+# Explorer move a point to the same spot (Jeff, 2026-11-30).
+check("the stirring of 64 bits",
+      (locoh._mix64(0), locoh._mix64(1), locoh._mix64(0xFFFFFFFFFFFFFFFF))
+      == (0xe220a8397b1dcdaf, 0x910a2dec89025cc1, 0xe4d971771b652c20))
+OFFSET_TABLE = [
+    ((-122.224383, 38.219367, 1, 0, True, None, 1.0), (-122.22438111138652, 38.2193703449568)),
+    ((-122.224383, 38.219367, 2, 0, True, None, 1.0), (-122.22438301633788, 38.21937463630967)),
+    ((-122.224383, 38.219367, 0, 1, True, None, 2.5), (-122.22438772933437, 38.21934652422939)),
+    ((405000.0, 4005000.0, 1, 0, False, 1.0, 1.0), (404999.97269059875, 4005000.8944090423)),
+    ((405000.0, 4005000.0, 37, 0, False, 0.3048, 3.0), (405005.4993049077, 4005004.1380627677)),
+    ((0.0, -0.0, 0, 3, False, 1.0, 1.0), (0.2038132431874577, -0.26427902220462823)),
+]
+check("a point is offset to the spot written down for it (the table the Explorer is held to)",
+      all(locoh.offset_of(*args) == want for args, want in OFFSET_TABLE),
+      str([locoh.offset_of(*args) for args, want in OFFSET_TABLE if locoh.offset_of(*args) != want]))
+mixed = np.array([[10.0, 10.0], [500.0, 700.0], [500.0, 700.0], [20.0, 20.0], [500.0, 700.0], [30.0, 30.0],
+                  [500.0, 700.0], [40.0, 40.0], [500.0, 700.0]])
+one_order = locoh.offset_repeated_points(mixed, False, 1.0, 2.0)[0]
+other_order = locoh.offset_repeated_points(mixed[[8, 3, 6, 0, 1, 7, 4, 2, 5]], False, 1.0, 2.0)[0]
+check("read in another order, the same points end up at the same spots",
+      {tuple(p) for p in one_order} == {tuple(p) for p in other_order} and len({tuple(p) for p in one_order}) == 9)
 roost_xy = locoh.read_points(alone["Roost"])[0]
 moved_xy, n_moved = locoh.offset_repeated_points(roost_xy, False, 1.0, 2.0)
 at_place = np.all(roost_xy == ROOST_PLACE[0], axis=1)

@@ -93,6 +93,32 @@
                   Unchecked="OnSelectedOnlyChanged"
                   ToolTipService.ShowOnDisabled="True"
                   ToolTip="Checked, the sweep uses only the points that are selected in the layer: select one animal's locations to sweep just that animal. Unchecked, it uses every point of the layer, selected or not. The box can be changed only while the layer has selected points; with none selected, all the points are used. A definition query on the layer is honored either way."/>
+        <!-- points at the same location: the choice the three LoCoH tools
+             have, with the same arithmetic (LocohOffsets), so that the sweep
+             is of the points the tools would analyse -->
+        <StackPanel Orientation="Horizontal" Margin="0,7,0,0">
+            <CheckBox x:Name="chkOffset" IsChecked="False" VerticalAlignment="Center"
+                      Content="Offset repeated points by up to"
+                      ToolTip="What the LoCoH tools do when 'Points at the same location' is set to 'Offset each repeated point by a small random distance'. Each point at a location that an earlier point already had is moved in a random direction, by no more than the distance given, to the same spot the tools move it to; the points of any hull that still comes out as a line are moved in the same way. A place recorded many times (a roost, a nest box) otherwise forms no hull, and the curves show gaps and jumps that come from that and not from the animal's use of space. The layer itself is never changed. Unchecked, the points are swept as they are recorded."/>
+            <TextBox x:Name="txtOffset" Width="44" Margin="6,0,6,0" Text="1"
+                     VerticalContentAlignment="Center"
+                     ToolTip="The greatest distance a repeated point may be moved, in meters. Use the distance you give the LoCoH tool as its 'Greatest offset distance' (1 meter unless you change it)."/>
+            <!-- greyed out with the check box while a sweep runs: the
+                 sentence it finishes is one sentence -->
+            <TextBlock VerticalAlignment="Center"
+                       Text="meters, as the LoCoH tools do with that choice">
+                <TextBlock.Style>
+                    <Style TargetType="TextBlock">
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding IsEnabled, ElementName=chkOffset}" Value="False">
+                                <Setter Property="Foreground"
+                                        Value="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"/>
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </TextBlock.Style>
+            </TextBlock>
+        </StackPanel>
         <!-- one sweep for each individual: the field that names them, and,
              once a run has individuals to show, which one and which chart -->
         <StackPanel Orientation="Horizontal" Margin="0,7,0,0">

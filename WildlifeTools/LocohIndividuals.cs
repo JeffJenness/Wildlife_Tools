@@ -188,7 +188,26 @@ namespace WildlifeTools
                 sb.Append("  ").Append(WithoutId.ToString("N0"))
                   .Append(WithoutId == 1 ? " point has" : " points have")
                   .Append(" no value in the field and ").Append(WithoutId == 1 ? "was" : "were").Append(" left out.");
+            LocohSweepResult offset = swept.FirstOrDefault(r => r.OffsetMeters > 0);
+            if (offset != null)
+                sb.Append("  ").Append(OffsetLine(swept));
             return sb.ToString();
+        }
+
+        /// <summary>"Repeated points were offset by up to 1 m (10,960 in
+        /// all, and 9 more whose hull was a line)." for the individuals
+        /// swept; "" when the points were swept as they are.</summary>
+        internal static string OffsetLine(IReadOnlyList<LocohSweepResult> swept)
+        {
+            LocohSweepResult offset = swept.FirstOrDefault(r => r.OffsetMeters > 0);
+            if (offset == null) return "";
+            long repeated = swept.Sum(r => (long)r.OffsetRepeated);
+            long inLine = swept.Sum(r => (long)r.OffsetInLine);
+            return "Repeated points were offset by up to "
+                + offset.OffsetMeters.ToString("0.###", CultureInfo.InvariantCulture) + " m ("
+                + repeated.ToString("N0", CultureInfo.InvariantCulture) + " in all"
+                + (inLine > 0 ? ", and " + inLine.ToString("N0", CultureInfo.InvariantCulture)
+                                + " more whose hull was a line" : "") + ").";
         }
     }
 
@@ -197,12 +216,29 @@ namespace WildlifeTools
     {
         private static string Num(double v) => v.ToString("0.######", CultureInfo.InvariantCulture);
 
+        /// <summary>"# Seconds: building the hulls 41.2, finding the
+        /// isopleths 3.1, merging them for the areas 12.4", or "" for
+        /// sweeps that were not timed.</summary>
+        internal static string Seconds(IReadOnlyList<LocohSweepResult> swept)
+        {
+            double hulls = swept.Sum(r => r.SecondsHulls), iso = swept.Sum(r => r.SecondsIsopleths),
+                   areas = swept.Sum(r => r.SecondsAreas);
+            if (!(hulls + iso + areas > 0)) return "";
+            string One(double v) => v.ToString("0.0", CultureInfo.InvariantCulture);
+            return "# Seconds: building the hulls " + One(hulls) + ", finding the isopleths " + One(iso)
+                + ", merging them for the areas " + One(areas);
+        }
+
         /// <summary>One sweep of a whole layer (or of its selection).</summary>
         internal static string ForOne(LocohSweepResult r)
         {
             var sb = new StringBuilder();
             sb.AppendLine("# LoCoH leveling-off sweep -- " + r.MethodTitle);
             sb.AppendLine("# Layer: " + r.LayerName + "; n = " + r.N + "; heuristic: " + r.HeuristicLabel);
+            if (r.OffsetMeters > 0)
+                sb.AppendLine("# Points at the same location: " + LocohSweepSet.OffsetLine(new[] { r }));
+            if (Seconds(new[] { r }).Length > 0)
+                sb.AppendLine(Seconds(new[] { r }));
             sb.AppendLine("Parameter,Area50_km2,Area75_km2,Area95_km2");
             foreach (var s in r.Steps.OrderBy(s2 => s2.Param))
                 sb.AppendLine(Num(s.Param) + "," + Num(s.AreaKm50) + "," + Num(s.AreaKm75) + "," + Num(s.AreaKm95));
@@ -227,6 +263,10 @@ namespace WildlifeTools
                 + (set.Method == "k" ? "k1, the square root of its number of points"
                    : set.Method == "a" ? "a1, the maximum distance between its points, in meters"
                    : "r1, half its maximum nearest-neighbor distance, in meters") + ")");
+            if (swept.Any(r => r.OffsetMeters > 0))
+                sb.AppendLine("# Points at the same location: " + LocohSweepSet.OffsetLine(swept));
+            if (Seconds(swept).Length > 0)
+                sb.AppendLine(Seconds(swept));
             sb.AppendLine("Individual,N,Heuristic,Parameter,Area50_km2,Area75_km2,Area95_km2");
             foreach (LocohSweepResult r in swept)
                 foreach (var s in r.Steps.OrderBy(s2 => s2.Param))

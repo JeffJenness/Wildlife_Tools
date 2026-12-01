@@ -416,6 +416,20 @@ namespace WildlifeTools
                                 !chkSelected.IsEnabled && _wantSelected;
             // with an Individual ID field: one sweep for each individual
             string idField = (cboIdField.SelectedItem as FieldItem)?.Name;
+            // points at the same location: offset as the LoCoH tools offset
+            // them, or (0) swept as they are recorded
+            double offsetMeters = 0;
+            if (chkOffset.IsChecked == true)
+            {
+                string typed = txtOffset.Text.Trim();
+                if (!(double.TryParse(typed, NumberStyles.Float, CultureInfo.CurrentCulture, out offsetMeters)
+                      || double.TryParse(typed, NumberStyles.Float, CultureInfo.InvariantCulture, out offsetMeters))
+                    || !(offsetMeters > 0) || double.IsInfinity(offsetMeters))
+                {
+                    MessageBox.Show("Enter the greatest offset distance in meters: a number above zero.", Title);
+                    return;
+                }
+            }
 
             _cts = new CancellationTokenSource();
             var ct = _cts.Token;
@@ -438,7 +452,7 @@ namespace WildlifeTools
                 {
                     var result = await QueuedTask.Run(() =>
                         LocohSweepEngine.Run(lyr, method, steps, progress,
-                                             ct, selectedOnly));
+                                             ct, selectedOnly, offsetMeters));
                     if (_closedDown) return;
                     NoIndividuals();
                     _result = result;
@@ -446,6 +460,7 @@ namespace WildlifeTools
                     txtStatus.Text = "Swept " + result.Steps.Count +
                         " values of " + result.Method + " over " +
                         result.PointsPhrase + "." +
+                        (result.OffsetSentence.Length > 0 ? "  " + result.OffsetSentence : "") +
                         (result.Note.Length > 0 ? "  " + result.Note : "");
                 }
                 else
@@ -462,7 +477,8 @@ namespace WildlifeTools
                             {
                                 if (ReferenceEquals(_set, mine))
                                     AddIndividual(r);
-                            }))));
+                            })),
+                            offsetMeters));
                     if (_closedDown) return;
                     // the last individuals may still be on their way here
                     await Dispatcher.InvokeAsync(() => { },
@@ -518,6 +534,7 @@ namespace WildlifeTools
             // the field cannot change under a run; the list of individuals
             // and the kind of chart stay live, to look at those finished
             cboIdField.IsEnabled = !running;
+            chkOffset.IsEnabled = txtOffset.IsEnabled = !running;
             if (running) chkSelected.IsEnabled = false;
             else RefreshSelectionNote();   // enabled again if points are selected
         }
