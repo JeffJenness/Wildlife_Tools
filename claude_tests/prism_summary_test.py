@@ -838,7 +838,8 @@ check("a geodatabase's rasters are listed from its own catalog",
 srcg = S.open_source([rasters], max_age=0)
 check("a geodatabase of PRISM rasters: found by their names, one of another name left alone",
       srcg.codes == ["ppt", "tmean"] and srcg.dates("tmean") == months[:4] and srcg.catalog.strange == 1
-      and abs(srcg.lattice.west - WIN.west) < 1e-9 and (srcg.lattice.rows, srcg.lattice.cols) == (ROWS, COLS))
+      # the grids are parts of PRISM's whole-country grid, which is the lattice of the run
+      and abs(srcg.lattice.west - P.WEST) < 1e-9 and (srcg.lattice.rows, srcg.lattice.cols) == (621, 1405))
 a = S.summarize(src, FEATS, date_from="2019-01-01", date_to="2019-04-30", statistics=[S.ST_MAX])
 b = S.summarize(srcg, FEATS, statistics=[S.ST_MAX])
 check("the geodatabase's rasters give the numbers the netCDF file gives",
@@ -1046,6 +1047,7 @@ class Box(object):
     def __init__(self, name, value=None):
         self.name, self.value = name, value
         self.hasBeenValidated, self.altered, self.enabled = True, False, True
+        self.derived = False         # True: a model hands the value over from another tool's output
         self.filter = Filter()
         self.error = self.warning = None
 
@@ -1062,6 +1064,10 @@ class Box(object):
         if self.value in (None, "", []):
             return None
         return ";".join(str(v) for v in self.value) if isinstance(self.value, list) else str(self.value)
+
+    def isInputValueDerived(self):
+        """A METHOD, as on arcpy.Parameter (taken for a property it is always true)."""
+        return self.derived
 
     def setErrorMessage(self, text):
         self.error = text
@@ -1418,6 +1424,618 @@ check("and names every way to summarize, layout, point value and statistic as th
       [w for w in S.SUMMARIES + S.LAYOUTS + S.POINT_METHODS + S.STATISTICS if ("<b>%s</b>" % w) not in text])
 check("the tool's summary in the help file is its description in the toolbox",
       " ".join(tool.description.split()) in " ".join(text.split()))
+
+# ==========================================================================================================
+#  I. the review of 1 December 2026: what two independent readers found, each kept from coming back
+# ==========================================================================================================
+mix = os.path.join(work, "mixed_names")
+os.makedirs(mix)
+for k, d_ in enumerate(months[:3]):
+    write_grid(os.path.join(mix, "prism_ppt_us_25m_%04d%02d.tif" % (d_.year, d_.month)), PPT[k], "GTiff")
+    write_grid(os.path.join(mix, "PRISM_tmean_stable_4kmM3_%04d%02d_bil.bil" % (d_.year, d_.month)), TMEAN[k], "EHdr")
+got = S.summarize(S.open_source([mix], max_age=0), [pt])
+check("PRISM's newer names for one variable and its older names for the next: no fault, and the older names "
+      "still say how settled the grids are",
+      got["rows"][0].provisional == 0 and near(got["values"]["ppt"]["mean"][0, :3], PPT[:3, 3, 2], 1e-6)
+      and near(got["values"]["tmean"]["mean"][0, :3], TMEAN[:3, 3, 2], 1e-6))
+
+both = os.path.join(work, "both_names")
+os.makedirs(both)
+write_grid(os.path.join(both, "PRISM_ppt_stable_4kmM3_201901_bil.bil"), PPT[0], "EHdr")
+write_grid(os.path.join(both, "prism_ppt_us_25m_201901.tif"), PPT[5], "GTiff")
+sb2 = S.open_source([both], max_age=0)
+check("the same month under an older name and a newer name: the newer file is the one read",
+      sb2.catalog.repeats == 1 and near(S.summarize(sb2, [pt])["values"]["ppt"]["mean"][0, 0], PPT[5, 3, 2], 1e-6))
+
+two = os.path.join(work, "downloads")
+for sub, k in (("an_4km", 0), ("lt_4km", 1)):
+    os.makedirs(os.path.join(two, sub, "ppt"))
+    write_grid(os.path.join(two, sub, "ppt", "prism_ppt_us_25m_2019%02d.tif" % (k + 1)), PPT[k], "GTiff")
+check("a folder says which of PRISM's datasets its grids are",
+      S.dataset_of(r"D:\x\an_800m\ppt") == "an" and S.dataset_of(r"D:/x/LT_800m") == "lt"
+      and S.dataset_of(r"D:\plan_4km\ppt") is None and S.dataset_of(os.path.join(two, "lt_4km", "ppt")) == "lt")
+raises("one variable's grids from both of PRISM's datasets, even for different months: refused, both folders named",
+       S.PrismError, lambda: S.open_source([two], max_age=0), "two of PRISM's datasets")
+raises("and the dialog is told the same", S.PrismError, lambda: S.outline([two], max_age=0), os.path.join(two, "lt_4km", "ppt"))
+check("each dataset's own folder is read",
+      S.open_source([os.path.join(two, "an_4km")], max_age=0).dates("ppt") == [months[0]]
+      and S.open_source([os.path.join(two, "lt_4km")], max_age=0).dates("ppt") == [months[1]])
+
+check("a grid on PRISM's own cells is a part of PRISM's whole-country grid; another grid is not",
+      (S.whole_grid(S.Lattice(WIN.west, WIN.north, WIN.cell, 5, 5)).rows,
+       S.whole_grid(S.Lattice(WIN.west, WIN.north, WIN.cell, 5, 5)).cols) == (621, 1405)
+      and S.whole_grid(S.Lattice(-112.0, 36.0, 0.25, 8, 10)) is None
+      and S.whole_grid(S.Lattice(WIN.west + 0.5 * WIN.cell, WIN.north, WIN.cell, 5, 5)) is None)
+cutf = os.path.join(work, "cut_first")
+os.makedirs(cutf)
+write_grid(os.path.join(cutf, "PRISM_ppt_stable_4kmM3_201901_bil.bil"), PPT[0][:4, :4], "EHdr")
+write_grid(os.path.join(cutf, "PRISM_ppt_stable_4kmM3_201902_bil.bil"), PPT[1], "EHdr")
+far = S.Feature(21, "far", "point", [(np.array([lon(6)]), np.array([lat(8)]))])
+sc = S.open_source([cutf], max_age=0)
+got = S.summarize(sc, [far, pt])["values"]["ppt"]["mean"]
+check("the earliest grid cut smaller than the rest: a point beyond it still has the later months",
+      (sc.lattice.rows, sc.lattice.cols) == (621, 1405) and np.isnan(got[0, 0]) and near(got[0, 1], PPT[1, 8, 6], 1e-6)
+      and near(got[1], [PPT[0, 3, 2], PPT[1, 3, 2]], 1e-6), got)
+
+gap = os.path.join(work, "eleven_months")
+os.makedirs(gap)
+for k in range(12):
+    if k != 5:
+        write_grid(os.path.join(gap, "PRISM_ppt_stable_4kmM3_2019%02d_bil.bil" % (k + 1)), PPT[k], "EHdr")
+got = S.summarize(S.open_source([gap], max_age=0), [pt], summary=S.S_ALL)
+check("the whole span of dates knows the month it lacks, and is summarized all the same",
+      (got["rows"][0].steps, got["rows"][0].expected) == (11, 12) and got["partial"]["ppt"][0][1:] == (11, 12)
+      and got["left_out"]["ppt"] == []
+      and near(got["values"]["ppt"]["mean"][0, 0], float(PPT[:12, 3, 2].sum() - PPT[5, 3, 2]), 1e-4), got["partial"])
+m = Msgs()
+S.run(pts, [gap], os.path.join(gdb, "review_span"), summary=S.S_ALL, messages=m)
+check("and a warning says so", any("lacks 1 of its 12 time steps" in w for w in m.warn), m.warn)
+m = Msgs()
+S.run(pts, [nc], os.path.join(gdb, "review_partial"), summary=S.S_SEASON, across_years=True, keep_incomplete=True,
+      messages=m)
+check("periods that lack time steps and are kept, then averaged across the years: a warning says how many",
+      any("went into the averages across the years" in w and "2 period(s)" in w for w in m.warn), m.warn)
+m = Msgs()
+S.run(pts, [nc], os.path.join(gdb, "review_whole"), summary=S.S_SEASON, across_years=True, messages=m)
+check("and without them nothing of the kind is said", not any("went into the averages" in w for w in m.warn), m.warn)
+
+hole_pt = S.Feature(22, "hole", "point", [(np.array([lon(HOLE[1])]), np.array([lat(HOLE[0])]))])
+check("a feature on a cell with no data is told apart from one with values",
+      list(S.summarize(S.open_source([nc]), [hole_pt, pt, gone])["no_values"]) == [True, False, True])
+
+# geodatabase rasters are asked one by one
+def save_raster(gdb_, name, arr, west, south, cell, sr):
+    ras = arcpy.NumPyArrayToRaster(arr, arcpy.Point(west, south), cell, cell, -9999)
+    ras.save(os.path.join(gdb_, name))
+    arcpy.management.DefineProjection(os.path.join(gdb_, name), sr)
+
+
+def review_gdb(name, second, **kw):
+    arcpy.management.CreateFileGDB(work, name + ".gdb")
+    g_ = os.path.join(work, name + ".gdb")
+    save_raster(g_, "PRISM_ppt_stable_4kmM3_201901_bil", PPT[0], WIN.west, WIN.south, WIN.cell, nad83)
+    args = {"west": WIN.west, "south": WIN.south, "cell": WIN.cell, "sr": nad83}
+    args.update(kw)
+    save_raster(g_, "PRISM_ppt_stable_4kmM3_201902_bil", second, **args)
+    return g_
+
+
+whole_numbers = np.where(PPT[1] == P.FILL, -9999, np.trunc(PPT[1])).astype("int32")
+got = S.summarize(S.open_source([review_gdb("whole_numbers", whole_numbers)], max_age=0), [pt, hole_pt])
+check("a geodatabase raster of whole numbers is read, and its cells with no data are still empty",
+      near(got["values"]["ppt"]["mean"][0], [PPT[0, 3, 2], np.trunc(PPT[1, 3, 2])], 1e-6)
+      and bool(np.all(np.isnan(got["values"]["ppt"]["mean"][1]))), got["values"]["ppt"]["mean"])
+for name, has, second, kw in (
+        ("half_cells", "cells of another size", np.repeat(np.repeat(PPT[1], 2, axis=0), 2, axis=1), {"cell": WIN.cell / 2}),
+        ("shifted", "do not line up", PPT[1], {"west": WIN.west + 0.5 * WIN.cell}),
+        ("in_utm", "projected coordinate system", PPT[1], {"west": 400000.0, "south": 3900000.0, "cell": 4000.0, "sr": utm})):
+    g_ = review_gdb(name, second, **kw)
+    raises("a geodatabase raster that is not the first of its geodatabase and is %s: refused" % name.replace("_", " "),
+           S.PrismError, lambda g_=g_: S.summarize(S.open_source([g_], max_age=0), [pt]), has)
+
+# where the table goes, and the field that names the features, are looked at before any grid is read
+check("a place the table cannot go is known beforehand: a feature dataset, another extension, a mobile geodatabase",
+      "feature dataset" in (S.output_problem(os.path.join(gdb, "some_dataset", "t")) or "")
+      and ".csv" in (S.output_problem(os.path.join(work, "t.csv")) or "")
+      and "mobile geodatabase" in (S.output_problem(r"C:\data\field.geodatabase\main.t") or "")
+      and S.output_problem(os.path.join(gdb, "t")) is None and S.output_problem(os.path.join(work, "t.dbf")) is None
+      and S.output_problem(os.path.join(work, "t")) is None and S.output_problem(r"memory\t") is None
+      and S.output_problem(None) is None)
+
+
+class NoGrids(object):
+    """Stands in for the PRISM data: any reading of it is a fault."""
+    def __getattr__(self, name):
+        raise AssertionError("the PRISM data were opened")
+
+
+opened = S.open_source
+S.open_source = lambda *a, **k: NoGrids()
+try:
+    raises("a table with another extension is refused before the PRISM data are opened", S.PrismError,
+           lambda: S.run(pts, [nc], os.path.join(work, "t.csv")), "dBASE")
+finally:
+    S.open_source = opened
+raises("the shape field cannot name the features, and is refused before any grid is read", S.PrismError,
+       lambda: S.run(pts, [nc], os.path.join(gdb, "never5"), id_field="Shape"), "cannot name a feature")
+check("and no table was left", not arcpy.Exists(os.path.join(gdb, "never5")))
+
+# a naming field called like one of the tool's own columns
+yr = os.path.join(gdb, "pts_year")
+arcpy.management.CreateFeatureclass(gdb, "pts_year", "POINT", spatial_reference=nad83)
+arcpy.management.AddFields(yr, [["Year", "TEXT", "", 12, "", ""]])
+with arcpy.da.InsertCursor(yr, ["SHAPE@", "Year"]) as cur:
+    cur.insertRow([arcpy.PointGeometry(arcpy.Point(lon(2), lat(3)), nad83), "first"])
+    cur.insertRow([arcpy.PointGeometry(arcpy.Point(lon(6), lat(8)), nad83), "second"])
+m = Msgs()
+res = S.run(yr, [nc], os.path.join(gdb, "review_year"), id_field="Year", summary=S.S_YEAR, messages=m)
+names, rows = table_rows(os.path.join(gdb, "review_year"))
+check("a naming field called Year: the tool's Year keeps its name, the copy of the field is Year_1, and a message says so",
+      names[:2] == ["Feat_OID", "Year_1"] and "Year" in names and res["id_renamed"] == ("Year", "Year_1")
+      and sorted(set(r_[1] for r_ in rows)) == ["first", "second"] and sorted(set(r_[names.index("Year")] for r_ in rows)) == [2019, 2020, 2021]
+      and any("is named Year_1 in the table" in t for t in m.info), (names, m.info[-6:]))
+check("and its charts are split by the copy of the field, not by the tool's column",
+      [s_["split"] for s_ in res["charts"]] == ["Year_1", "Year_1"] and res["charts"][0]["x"] == "Start_Date", res["charts"])
+
+# charts
+res = S.run(pts, [nc], os.path.join(gdb, "review_lines"), id_field="Name", summary=S.S_YEAR)
+charts = S.build_charts(res["charts"], res["table"])
+check("a line chart keeps its last period (ArcGIS would trim it as an unfinished interval)",
+      [c_.trimIncompleteTimeInterval for c_ in charts] == [False, False])
+res = S.summarize(S.open_source([nc]), FEATS)
+check("a dBASE table that holds missing values gets no charts, and is told why; a geodatabase table gets them",
+      S.chart_specs(res, S.L_LONG, "Name", FEATS, dbf=True)[0] == []
+      and "-999" in S.chart_specs(res, S.L_LONG, "Name", FEATS, dbf=True)[1]
+      and len(S.chart_specs(res, S.L_LONG, "Name", FEATS)[0]) == 2
+      and len(S.chart_specs(S.summarize(S.open_source([nc]), [pt, line]), S.L_LONG, "Name", [pt, line], dbf=True)[0]) == 2)
+
+# the dialog: a file that another tool of a model has yet to write, and a place the table cannot go
+d = Dialog().opened()
+d.sets("in_features", pts)
+d.b["prism_data"].derived = False
+d.sets("prism_data", [os.path.join(work, "not_written_yet.nc")])
+errs, warns = d.messages()
+first = "prism_data" in errs
+d.b["prism_data"].derived = True
+errs, warns = d.messages()
+check("a netCDF file that is not there is an error, unless a model is to hand it over from another tool",
+      first and "prism_data" not in errs, errs)
+d.sets("out_table", os.path.join(work, "t.csv"))
+errs, warns = d.messages()
+check("the dialog says at once when the table cannot be written where it is asked for",
+      ".csv" in (errs.get("out_table") or ""), errs)
+
+# a naming field of one of the newer date and time types is written as text
+try:
+    arcpy.management.AddField(yr, "Seen", "DATEONLY")
+    with arcpy.da.UpdateCursor(yr, ["Seen"]) as cur:
+        for row in cur:
+            cur.updateRow([datetime.date(2020, 5, 1)])
+    newer = True
+except Exception:                                                # noqa: BLE001
+    newer = False
+if newer:
+    S.run(yr, [nc], os.path.join(gdb, "review_seen"), id_field="Seen", summary=S.S_ALL)
+    names, rows = table_rows(os.path.join(gdb, "review_seen"))
+    kinds = {f.name: f.type for f in arcpy.ListFields(os.path.join(gdb, "review_seen"))}
+    check("a naming field that holds dates without times is written as text, as the date reads",
+          kinds.get("Seen") == "String" and rows[0][1] == "2020-05-01", (kinds.get("Seen"), rows[0][1]))
+
+# ==========================================================================================================
+#  J. the second review of 1 December 2026: faults in the first fixes, and subtler ones
+# ==========================================================================================================
+# the dialog asks a REAL ArcGIS parameter whether a model hands its value over (it is a method, not a property)
+real_data = [p_ for p_ in tool.getParameterInfo() if p_.name == "prism_data"][0]
+
+
+class Handed(object):
+    def isInputValueDerived(self):
+        return True
+
+
+check("a parameter of the dialog is not taken for one handed over by a model, and one that is, is",
+      pyt.SummarizePRISMData._derived(real_data) is False and pyt.SummarizePRISMData._derived(Handed()) is True
+      and pyt.SummarizePRISMData._derived(object()) is False)
+d = Dialog().opened()
+d.sets("in_features", pts).sets("prism_data", [two])
+errs, warns = d.messages()
+check("so the dialog still says what is wrong with the PRISM data: here, both of PRISM's datasets in one folder",
+      "two of PRISM's datasets" in (errs.get("prism_data") or ""), errs)
+
+# the name suggested for the table follows the features, unless the user gave a name
+d = Dialog().opened()
+d.sets("in_features", pts)
+first = os.path.basename(d.b["out_table"].valueAsText or "")
+d.sets("in_features", yr)
+second = os.path.basename(d.b["out_table"].valueAsText or "")
+d.b["out_table"].value, d.b["out_table"].altered = os.path.join(gdb, "my_own_table"), True
+d.sets("in_features", pts)
+check("another layer of features gets another suggested name; a name the user gave stays",
+      (first, second) == ("pts_utm_PRISM", "pts_year_PRISM")
+      and os.path.basename(d.b["out_table"].valueAsText) == "my_own_table", (first, second, d.b["out_table"].valueAsText))
+
+# no raster of a geodatabase stays open after the reading, so the geodatabase can be renamed or deleted
+g_ = review_gdb("to_delete", PPT[1])
+m = Msgs()
+S.run(pts, [g_], os.path.join(gdb, "review_lock"), messages=m)
+gone_ok = True
+try:
+    arcpy.management.Delete(g_)
+except Exception:                                                # noqa: BLE001
+    gone_ok = False
+check("after a run from a geodatabase nothing of it is kept open: it can be deleted",
+      S._GDB_LAST == [None, None] and gone_ok and not arcpy.Exists(g_))
+g_ = review_gdb("refused_and_free", PPT[1], west=WIN.west + 0.5 * WIN.cell)
+raises("and after a run that refuses a raster, the same", S.PrismError,
+       lambda: S.summarize(S.open_source([g_], max_age=0), [pt]), "do not line up")
+check("(nothing kept open)", S._GDB_LAST == [None, None])
+g_ = review_gdb("smaller_second", PPT[1][:4, :4], south=WIN.north - 4 * WIN.cell)
+got = S.summarize(S.open_source([g_], max_age=0), [far, pt])["values"]["ppt"]["mean"]
+check("a geodatabase raster cut smaller than the first of its geodatabase is read where it has cells",
+      near(got[0, 0], PPT[0, 8, 6], 1e-6) and np.isnan(got[0, 1]) and near(got[1], [PPT[0, 3, 2], PPT[1, 3, 2]], 1e-6), got)
+flat = arcpy.NumPyArrayToRaster(PPT[1], arcpy.Point(WIN.west, WIN.south), WIN.cell, WIN.cell * 1.5, -9999)
+g_ = review_gdb("not_square", PPT[1])
+flat.save(os.path.join(g_, "PRISM_ppt_stable_4kmM3_201903_bil"))
+arcpy.management.DefineProjection(os.path.join(g_, "PRISM_ppt_stable_4kmM3_201903_bil"), nad83)
+del flat
+raises("a geodatabase raster whose cells are not square is refused", S.PrismError,
+       lambda: S.summarize(S.open_source([g_], max_age=0), [pt]), "not square")
+
+# grids must be on PRISM's own cells, even when they all agree with each other
+off = os.path.join(work, "all_shifted")
+os.makedirs(off)
+for k in range(2):
+    write_grid(os.path.join(off, "PRISM_ppt_stable_4kmM3_2019%02d_bil.bil" % (k + 1)), PPT[k], "EHdr",
+               west=WIN.west + WIN.cell / 3.0)
+raises("grids that were all shifted alike are refused: they are not on PRISM's own cells", S.PrismError,
+       lambda: S.open_source([off], max_age=0), "not on PRISM's own 4 km cells")
+fine = os.path.join(work, "named_4km_but_800m")
+os.makedirs(fine)
+write_grid(os.path.join(fine, "PRISM_ppt_stable_4kmM3_201901_bil.bil"), PPT[0], "EHdr", cell=1.0 / 120)
+raises("and so is a grid named for 4 km whose cells are those of the 800 m grid", S.PrismError,
+       lambda: S.open_source([fine], max_age=0), "not on PRISM's own 4 km cells")
+check("PRISM's whole-country grid at 800 m; a grid on PRISM's cells that reaches beyond its edge is on its cells "
+      "too, and one a fraction of a cell off is not",
+      (S.whole_grid(S.Lattice(P.WEST, P.NORTH, 1.0 / 120, 10, 10)).rows,
+       S.whole_grid(S.Lattice(P.WEST, P.NORTH, 1.0 / 120, 10, 10)).cols) == (3105, 7025)
+      and S.whole_grid(S.Lattice(P.WEST - 5.0 / 24, P.NORTH, 1.0 / 24, 5, 5)).cols == 1405
+      and S.whole_grid(S.Lattice(P.WEST, P.NORTH, 1.0 / 24, 622, 5)).rows == 621
+      and S.whole_grid(S.Lattice(P.WEST - 0.4 / 24, P.NORTH, 1.0 / 24, 5, 5)) is None)
+
+# both datasets: in zip files, in a geodatabase under a dataset's folder, and given as two inputs
+two_z = os.path.join(work, "downloads_zipped")
+os.makedirs(os.path.join(two_z, "an_4km", "ppt"))
+os.makedirs(os.path.join(two_z, "lt_4km", "ppt"))
+stem = "prism_ppt_us_25m_201901"
+tif = os.path.join(work, stem + ".tif")
+write_grid(tif, PPT[0], "GTiff")
+with zipfile.ZipFile(os.path.join(two_z, "an_4km", "ppt", stem + ".zip"), "w") as z:
+    z.write(tif, stem + ".tif")
+os.remove(tif)
+write_grid(os.path.join(two_z, "lt_4km", "ppt", "prism_ppt_us_25m_201902.tif"), PPT[1], "GTiff")
+raises("one dataset in zip files and the other loose: refused", S.PrismError,
+       lambda: S.open_source([two_z], max_age=0), "two of PRISM's datasets")
+raises("the two datasets' folders given as two inputs: refused", S.PrismError,
+       lambda: S.open_source([os.path.join(two, "an_4km"), os.path.join(two, "lt_4km")], max_age=0),
+       "two of PRISM's datasets")
+two_g = os.path.join(work, "downloads_gdb")
+os.makedirs(os.path.join(two_g, "an_4km", "ppt"))
+os.makedirs(os.path.join(two_g, "lt_4km"))
+write_grid(os.path.join(two_g, "an_4km", "ppt", "prism_ppt_us_25m_201901.tif"), PPT[0], "GTiff")
+arcpy.management.CreateFileGDB(os.path.join(two_g, "lt_4km"), "lt.gdb")
+save_raster(os.path.join(two_g, "lt_4km", "lt.gdb"), "prism_ppt_us_25m_201902", PPT[1], WIN.west, WIN.south, WIN.cell, nad83)
+raises("one dataset as files and the other in a geodatabase under its dataset's folder: refused", S.PrismError,
+       lambda: S.open_source([two_g], max_age=0), "two of PRISM's datasets")
+
+# names
+newer = os.path.join(work, "newer_zipped")
+os.makedirs(newer)
+write_grid(os.path.join(newer, "PRISM_ppt_stable_4kmM3_201901_bil.bil"), PPT[0], "EHdr")
+tif = os.path.join(work, stem + ".tif")
+write_grid(tif, PPT[7], "GTiff")
+with zipfile.ZipFile(os.path.join(newer, stem + ".zip"), "w") as z:
+    z.write(tif, stem + ".tif")
+os.remove(tif)
+got = S.summarize(S.open_source([newer], max_age=0), [pt])
+check("a newer name inside a zip file still comes before an older name that is loose, and such a grid does not "
+      "say whether it was provisional",
+      near(got["values"]["ppt"]["mean"][0, 0], PPT[7, 3, 2], 1e-6) and got["rows"][0].provisional is None,
+      (got["values"]["ppt"]["mean"], got["rows"][0].provisional))
+
+# the whole span is one for all the variables
+uneven = os.path.join(work, "uneven_span")
+os.makedirs(uneven)
+for k in range(12):
+    write_grid(os.path.join(uneven, "PRISM_ppt_stable_4kmM3_2019%02d_bil.bil" % (k + 1)), PPT[k], "EHdr")
+    if k < 11:
+        write_grid(os.path.join(uneven, "PRISM_tmean_stable_4kmM3_2019%02d_bil.bil" % (k + 1)), TMEAN[k], "EHdr")
+su = S.open_source([uneven], max_age=0)
+got = S.summarize(su, [pt], summary=S.S_ALL)
+check("the whole span when one variable ends a month sooner: the row is the span of both, and the shorter is "
+      "known to lack a month",
+      got["rows"][0].label == "2019-01 to 2019-12" and (got["rows"][0].steps, got["rows"][0].expected) == (12, 12)
+      and "ppt" not in got["partial"] and got["partial"]["tmean"][0][1:] == (11, 12), (got["rows"][0].label, got["partial"]))
+check("the dialog counts the whole span the same way, lacking months or not",
+      S.estimate(su, 1, summary=S.S_ALL)[0] == 1 and S.estimate(S.open_source([gap], max_age=0), 1, summary=S.S_ALL)[0] == 1)
+got = S.summarize(su, [pt], across_years=True)
+check("averages across the years: a variable with fewer years than the table's count of years is told apart",
+      "ppt" not in got["years_of"] and got["years_of"]["tmean"] == (1, 1, 2019, 2019, 1) and len(got["rows"]) == 12
+      and got["rows"][11].years == 1, got["years_of"])
+more = os.path.join(work, "uneven_years")
+os.makedirs(more)
+for k in range(36):
+    write_grid(os.path.join(more, "PRISM_ppt_stable_4kmM3_%04d%02d_bil.bil" % (months[k].year, months[k].month)), PPT[k], "EHdr")
+    if k < 24:
+        write_grid(os.path.join(more, "PRISM_tmean_stable_4kmM3_%04d%02d_bil.bil" % (months[k].year, months[k].month)), TMEAN[k], "EHdr")
+m = Msgs()
+res = S.run(pts, [more], os.path.join(gdb, "review_years"), summary=S.S_YEAR, across_years=True, messages=m)
+check("and a warning says so: three years of one variable, two of the other",
+      res["years_of"] == {"tmean": (2, 2, 2019, 2020, 0)} and res["rows"][0].years == 3
+      and any("tmean: its averages across the years are of 2 year(s), 2019 to 2020" in w for w in m.warn), m.warn)
+m = Msgs()
+S.run(pts, [nc], os.path.join(gdb, "review_kept"), summary=S.S_SEASON, keep_incomplete=True, messages=m)
+check("periods that lack time steps and are kept are named in a warning, averaged across the years or not",
+      any("were kept, summarized from the time steps they have" in w and "2 period(s)" in w for w in m.warn), m.warn)
+
+# a date the netCDF file holds for some variables only
+late = dict(DATA)
+late["tmean"] = TMEAN.copy()
+late["tmean"][35] = P.FILL
+nc_late = os.path.join(work, "last_month_missing.nc")
+make_nc(nc_late, months, M, late)
+sl = S.open_source([nc_late])
+got = S.summarize(sl, [pt], summary=S.S_YEAR)
+check("the file's last date with no value for a variable is not one of that variable's time steps",
+      sl.empty_tail("tmean") == 1 and sl.empty_tail("ppt") == 0 and len(sl.dates("tmean")) == 35 and len(sl.dates("ppt")) == 36
+      and got["left_out"]["tmean"] == ["2021"] and got["left_out"]["ppt"] == []
+      and np.isnan(got["values"]["tmean"]["mean"][0, 2]) and not np.isnan(got["values"]["ppt"]["mean"][0, 2]), got["left_out"])
+got = S.summarize(sl, [pt], summary=S.S_ALL)
+check("and the whole span knows that variable lacks it", got["partial"]["tmean"][0][1:] == (35, 36) and "ppt" not in got["partial"]
+      and near(got["values"]["tmean"]["mean"][0, 0], float(np.average(TMEAN[:35, 3, 2].astype("float64"),
+               weights=[(S.step_end(d_, M) - d_).days for d_ in months[:35]])), 1e-5), got["partial"])
+sl.close()
+m = Msgs()
+S.run(pts, [nc_late], os.path.join(gdb, "review_late"), summary=S.S_YEAR, messages=m)
+check("a message says which variable the file's last date has no values for",
+      any("last 1 date(s) hold no values for tmean" in t for t in m.info), m.info[:4])
+
+# cells
+got = S.summarize(S.open_source([nc]), [hole_pt], point_method=S.PT_BILINEAR)
+check("bilinear interpolation at the very center of a cell with no data gives no value, as the cell itself does",
+      bool(np.all(np.isnan(got["values"]["ppt"]["mean"]))), got["values"]["ppt"]["mean"][0, :3])
+world = [(np.array([-170.0, -50.0, -50.0, -170.0]), np.array([80.0, 80.0, 5.0, 5.0]))]
+r, c = S.polygon_cells(world, L)
+check("a polygon far larger than the grid lists the grid's cells and no more",
+      len(r) == L.rows * L.cols and r.min() == 0 and r.max() == L.rows - 1 and c.min() == 0 and c.max() == L.cols - 1, len(r))
+part = [(np.array([cx(3) - 0.1, 20.0, 20.0, cx(3) - 0.1]), np.array([60.0, 60.0, cy(5) - 0.01, cy(5) - 0.01]))]
+r, c = S.polygon_cells(part, L)
+check("and one that reaches beyond two sides of the grid keeps the cells it holds inside",
+      sorted(zip(r.tolist(), c.tolist())) == [(rr_, cc_) for rr_ in range(0, 6) for cc_ in range(3, L.cols)], len(r))
+res = S.summarize(srcb, [gone])
+check("a polygon beyond the grids given has no values and is not counted as summarized by the cells it touches",
+      bool(res["no_values"][0]) and not bool((res["touched"] & ~res["no_values"]).any()))
+
+# the table
+check("where the table cannot go, further: the geodatabase itself, a folder named like one, a name it will not take",
+      "is a geodatabase" in (S.output_problem(gdb) or "") and "is a geodatabase" in (S.output_problem(gdb + os.sep) or "")
+      and ".gdb in it" in (S.output_problem(os.path.join(work, "My.gdb_exports", "t")) or "")
+      and "not a name a table can have" in (S.output_problem(os.path.join(gdb, "2019 summary")) or "")
+      and S.output_problem(os.path.join(gdb, "t") + os.sep) is None
+      and S.output_problem(os.path.join(work, "t.dbf")) is None
+      and S.output_problem(r"C:\data\pack.gpkg\main.t") is None
+      and S.output_problem(r"C:\data\conn.sde\owner.t") is None,
+      [S.output_problem(x) for x in (gdb, os.path.join(work, "My.gdb_exports", "t"), os.path.join(gdb, "2019 summary"),
+                                     os.path.join(gdb, "t") + os.sep)])
+res = S.run(pts, [nc], os.path.join(gdb, "review_sep") + os.sep, summary=S.S_ALL)
+check("a table's path that ends in a separator is written as the table it names",
+      arcpy.Exists(os.path.join(gdb, "review_sep")) and res["written"] == 4)
+real_summarize = S.summarize
+
+
+def never(*a, **k):
+    raise AssertionError("the grids were read")
+
+
+S.summarize = never
+try:
+    raises("the shape field as the naming field is refused BEFORE the grids are read", S.PrismError,
+           lambda: S.run(pts, [nc], os.path.join(gdb, "never6"), id_field="Shape"), "cannot name a feature")
+finally:
+    S.summarize = real_summarize
+big = S.Feature(3000000000, "big", "point", pt.parts)
+res = S.summarize(S.open_source([nc]), [big], summary=S.S_ALL)
+S.write_table(res, [big], os.path.join(gdb, "review_big"))
+names, rows = table_rows(os.path.join(gdb, "review_big"))
+check("an object ID beyond the whole numbers of a LONG column is still written", rows[0][0] == 3000000000, rows[0][:2])
+long_fc = os.path.join(gdb, "pts_long_name")
+arcpy.management.CreateFeatureclass(gdb, "pts_long_name", "POINT", spatial_reference=nad83)
+arcpy.management.AddField(long_fc, "Notes", "TEXT", field_length=300)
+with arcpy.da.InsertCursor(long_fc, ["SHAPE@", "Notes"]) as cur:
+    cur.insertRow([arcpy.PointGeometry(arcpy.Point(lon(2), lat(3)), nad83), "n" * 300])
+    cur.insertRow([arcpy.PointGeometry(arcpy.Point(lon(HOLE[1]), lat(HOLE[0])), nad83), "on the cell with no data"])
+dbf_out = os.path.join(work, "review_long.dbf")
+m = Msgs()
+res = S.run(long_fc, [nc], dbf_out, id_field="Notes", summary=S.S_YEAR, messages=m)
+names, rows = table_rows(dbf_out)
+check("a naming value longer than a dBASE table holds is cut to what it holds, and the table is written",
+      len(rows) == 6 and len(rows[0][1]) == 254 and rows[0][1] == "n" * 254, len(rows[0][1]))
+check("that run, to a dBASE table with a feature that has no values: the warning counts the feature, and no chart "
+      "is offered",
+      any("1 feature(s) have no values" in w for w in m.warn) and res["charts"] == [] and "-999" in (res["no_charts"] or ""),
+      (m.warn, res["no_charts"]))
+
+# the size of averages across the years counts every cell's numbers
+keep_bytes = S.RESULT_BYTES
+S.RESULT_BYTES = 2000
+try:
+    raises("averages across the years of more cells than the tool holds at once: refused, and the cells are named",
+           S.PrismError, lambda: S.summarize(S.open_source([nc]), [poly], across_years=True), "three numbers for each of the 6 cells")
+    check("while the same features without the averages are summarized",
+          len(S.summarize(S.open_source([nc]), [poly], summary=S.S_YEAR)["rows"]) == 3)
+finally:
+    S.RESULT_BYTES = keep_bytes
+
+# a run looks at the folder afresh
+grow = os.path.join(work, "growing")
+os.makedirs(grow)
+write_grid(os.path.join(grow, "PRISM_ppt_stable_4kmM3_201901_bil.bil"), PPT[0], "EHdr")
+a = S.run(pts, [grow], os.path.join(gdb, "review_grow1"))
+write_grid(os.path.join(grow, "PRISM_ppt_stable_4kmM3_201902_bil.bil"), PPT[1], "EHdr")
+b = S.run(pts, [grow], os.path.join(gdb, "review_grow2"))
+check("a grid put in the folder between two runs is in the second run", (len(a["rows"]), len(b["rows"])) == (1, 2))
+
+# ==========================================================================================================
+#  K. the third review of 1 December 2026: one more reader, on the second round of fixes alone
+# ==========================================================================================================
+print("\nK. the third review")
+
+# where the table goes
+spaced = os.path.join(work, "my table.dbf")
+check("a dBASE table whose name has a space is not turned away (it was, by the second round), while a table of a "
+      "geodatabase named so still is",
+      S.output_problem(spaced) is None and S.output_problem(os.path.join(work, "prism summary")) is None
+      and "not a name a table can have" in (S.output_problem(os.path.join(gdb, "my table")) or ""),
+      (S.output_problem(spaced), S.output_problem(os.path.join(gdb, "my table"))))
+res = S.run(pts, [nc], spaced, summary=S.S_ALL)
+names, rows = table_rows(spaced)
+check("and it is written and read back", res["written"] == 4 and len(rows) == 4, len(rows))
+check("a geodatabase kept under a folder named like a geodatabase is turned away before any grid is read",
+      ".gdb in it" in (S.output_problem(os.path.join(work, "My.gdb_exports", "inner.gdb", "t")) or "")
+      and S.output_problem(os.path.join(gdb, "t")) is None,
+      S.output_problem(os.path.join(work, "My.gdb_exports", "inner.gdb", "t")))
+
+# a polygon that holds cell centers, none of them in the grid
+beside = [(np.array([L.west - 5.0, L.west + 0.3 * L.cell, L.west + 0.3 * L.cell, L.west - 5.0]),
+           np.array([L.north + 5.0, L.north + 5.0, L.north - 0.3 * L.cell, L.north - 0.3 * L.cell]))]
+r, c, w, how = S.feature_cells(S.Feature(1, None, "polygon", beside), L)
+tiny = [(np.array([cx(3) + 0.05, cx(3) + 0.1, cx(3) + 0.1, cx(3) + 0.05]),
+         np.array([cy(5) + 0.1, cy(5) + 0.1, cy(5) + 0.05, cy(5) + 0.05]))]
+r2, c2, w2, how2 = S.feature_cells(S.Feature(2, None, "polygon", tiny), L)
+check("a large polygon beside the grid, one corner in an edge cell, holds centers but none of the grid's: it has "
+      "no cells (the second round gave it the edge cell); a polygon too small to hold a center still takes the "
+      "cell it lies in",
+      len(r) == 0 and how == "inside" and S.holds_center(beside, L) and not S.holds_center(tiny, L)
+      and how2 == "touched" and list(zip(r2.tolist(), c2.tolist())) == [(5, 3)], (len(r), how, how2, r2, c2))
+rng = np.random.default_rng(7)
+free = S.Lattice(L.west, L.north, L.cell)
+agree, holds, holds_not = True, 0, 0
+for k in range(400):
+    n_ = int(rng.integers(3, 8))
+    size = float(rng.choice([0.05, 0.2, 1.0, 6.0]))
+    x0, y0 = L.west + rng.uniform(-4, 6), L.north - rng.uniform(-4, 6)
+    ang = np.sort(rng.uniform(0, 2 * np.pi, n_))
+    rad = size * rng.uniform(0.3, 1.0, n_)
+    ring = [(x0 + rad * np.cos(ang), y0 + rad * np.sin(ang))]
+    slow = len(S.polygon_cells(ring, free)[0]) > 0
+    agree = agree and slow == S.holds_center(ring, L, rows_at_once=int(rng.choice([1, 3, 2000])))
+    holds += int(slow)
+    holds_not += int(not slow)
+check("whether a polygon holds any cell center, in the grid or beyond it: 400 polygons, a few rows at a time, "
+      "agree with the cells listed on a grid without edges", agree and holds > 50 and holds_not > 50, (holds, holds_not))
+
+# a grid on PRISM's cells that reaches beyond PRISM's edge
+edge = os.path.join(work, "beyond_edge")
+os.makedirs(edge)
+cell4 = 1.0 / 24
+pad = np.arange(36, dtype="float32").reshape(6, 6) + 100.0
+write_grid(os.path.join(edge, "PRISM_ppt_stable_4kmM3_201901_bil.bil"), pad, "EHdr", west=P.WEST - cell4,
+           north=P.NORTH + cell4, cell=cell4)
+corner = S.Feature(31, "corner", "point", [(np.array([P.WEST + 0.5 * cell4]), np.array([P.NORTH - 0.5 * cell4]))])
+got = S.summarize(S.open_source([edge], max_age=0), [corner])["values"]["ppt"]["mean"]
+check("a grid on PRISM's cells that begins a cell beyond PRISM's edge is read (the second round called it "
+      "resampled), and PRISM's first cell has its value", near(got[0, 0], pad[1, 1], 1e-6), got)
+
+# variables with nothing to give
+m = Msgs()
+res = S.run(pts, [more], os.path.join(gdb, "third_nosteps"), date_from="2021-01-01", date_to="2021-12-31",
+            summary=S.S_ALL, messages=m)
+check("a variable with no time step in the dates asked for is named in a warning",
+      res["no_steps"] == ["tmean"] and any("tmean: the PRISM data hold no time step of it" in w_ for w_ in m.warn), m.warn)
+void = dict(DATA)
+void["tmean"] = np.full_like(TMEAN, P.FILL)
+nc_void = os.path.join(work, "void.nc")
+make_nc(nc_void, months, M, void)
+m = Msgs()
+S.run(pts, [nc_void], os.path.join(gdb, "third_void"), summary=S.S_YEAR, messages=m)
+check("a variable with no value at any date of the netCDF file is named in a warning",
+      any("tmean: the file holds no value of it at any date" in w_ for w_ in m.warn), m.warn)
+m = Msgs()
+S.run(pts, [nc_late], os.path.join(gdb, "third_ppt_only"), variables=["ppt"], summary=S.S_YEAR, messages=m)
+check("a run of one variable says nothing of the file's last dates of another",
+      not any("tmean" in t for t in m.info + m.warn), (m.info[:4], m.warn))
+looked = []
+real_has = S.NetcdfSource._has_values
+
+
+def counted(self, code, index):
+    looked.append(code)
+    return real_has(self, code, index)
+
+
+S.NetcdfSource._has_values = counted
+try:
+    s1 = S.open_source([nc_late])
+    again = s1.empty_tail("tmean")
+    s1.close()
+    first_look = list(looked)
+    st_ = os.stat(nc_late)
+    os.utime(nc_late, (st_.st_atime, st_.st_mtime + 10))
+    s1 = S.open_source([nc_late])
+    after_change = s1.empty_tail("tmean")
+    s1.close()
+finally:
+    S.NetcdfSource._has_values = real_has
+check("the file's last dates are looked at once for a file as it stands, and again when the file has changed",
+      again == 1 and first_look == [] and after_change == 1 and len(looked) > 0, (first_look, looked))
+
+# whole numbers longer than a LONG column holds
+big1 = S.Feature(3000000123, 3000000123, "point", pt.parts)
+big2 = S.Feature(123456789012345, 123456789012345, "point", pt.parts)
+res = S.summarize(S.open_source([nc]), [big1, big2], summary=S.S_ALL)
+oid_name = arcpy.Describe(pts).OIDFieldName
+want_ids = [[3000000123, 3000000123], [123456789012345, 123456789012345]]
+S.write_table(res, [big1, big2], os.path.join(gdb, "third_big"), layer=pts, id_field=oid_name)
+names, rows = table_rows(os.path.join(gdb, "third_big"))
+check("the object ID chosen as the naming field, with IDs longer than a LONG column holds: both columns are "
+      "written (the copy of the field stopped the run)",
+      [[int(v) for v in r_[:2]] for r_ in rows] == want_ids, [r_[:2] for r_ in rows])
+dbf_big = os.path.join(work, "third_big.dbf")
+S.write_table(res, [big1, big2], dbf_big, layer=pts, id_field=oid_name)
+names, rows = table_rows(dbf_big)
+check("and in a dBASE table every digit of them is kept (a plain number column keeps twelve)",
+      [[int(v) for v in r_[:2]] for r_ in rows] == want_ids and names[:2] == ["Feat_OID", "Feat_ID"], (names[:3], [r_[:2] for r_ in rows]))
+
+# the warning of a variable with other years
+other = os.path.join(work, "other_years")
+os.makedirs(other)
+for k in range(36):
+    token = "%04d%02d" % (months[k].year, months[k].month)
+    if months[k].year <= 2020:
+        write_grid(os.path.join(other, "PRISM_ppt_stable_4kmM3_%s_bil.bil" % token), PPT[k], "EHdr")
+    if months[k].year >= 2020:
+        write_grid(os.path.join(other, "PRISM_tmean_stable_4kmM3_%s_bil.bil" % token), TMEAN[k], "EHdr")
+m = Msgs()
+res = S.run(pts, [other], os.path.join(gdb, "third_years"), summary=S.S_YEAR, across_years=True, messages=m)
+check("two variables with two years each, not the same two: each is told its own years, and neither that it has "
+      "fewer than the other",
+      set(res["years_of"]) == {"ppt", "tmean"} and sum("which are not all the years" in w_ for w_ in m.warn) == 2
+      and not any("fewer than" in w_ for w_ in m.warn)
+      and any("ppt: its averages across the years are of 2 year(s), 2019 to 2020" in w_ for w_ in m.warn)
+      and any("count of years" in w_ for w_ in m.warn), m.warn)
+m = Msgs()
+S.run(pts, [other], os.path.join(gdb, "third_years_wide"), summary=S.S_YEAR, across_years=True, layout=S.L_WIDE, messages=m)
+check("the table with a row for each feature has no count of years, and the warning does not speak of one",
+      any("which are not all the years" in w_ for w_ in m.warn) and not any("count of years" in w_ for w_ in m.warn), m.warn)
+m = Msgs()
+S.run(pts, [uneven], os.path.join(gdb, "third_periods"), across_years=True, messages=m)
+check("a variable with no value for one of the twelve months of the year is told so",
+      any("tmean" in w_ and "It has no value for 1 of the 12 periods" in w_ for w_ in m.warn), m.warn)
+
+# the line chart's axis
+res = S.run(pts, [nc], os.path.join(gdb, "third_chart"))
+check("a line chart's axis is named for the period alone: Month, not First day of the month",
+      [c_["x_title"] for c_ in res["charts"]] == ["Month", "Month"] and res["charts"][0]["kind"] == "line",
+      [c_["x_title"] for c_ in res["charts"]])
 
 del lyr, md, got, d, md_layer, nc_layer, tif_layer
 print("\n%d passed, %d failed" % (passed, failed))

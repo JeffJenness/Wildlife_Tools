@@ -258,6 +258,10 @@ def point_cells(lons, lats, lattice, bilinear=False):
     rows = np.concatenate([r0, r0, r0 + 1, r0 + 1])
     cols = np.concatenate([c0, c0 + 1, c0, c0 + 1])
     w = np.concatenate([(1 - tx) * (1 - ty), tx * (1 - ty), (1 - tx) * ty, tx * ty])
+    # A point on a cell's center has that cell alone. Rounding left a neighbor a weight of about 1e-13,
+    # and where the point's own cell had no data that neighbor became the whole value (second review, 1
+    # December 2026).
+    w[w < 1e-9] = 0.0
     return _merge(rows, cols, w)
 
 
@@ -345,7 +349,13 @@ def polygon_cells(rings, lattice):
     p2 = (lattice.north - y2) / lattice.cell - 0.5
     lo, hi = np.minimum(p1, p2), np.maximum(p1, p2)
     r0 = np.floor(lo) + 1
-    rows, owner = _runs(r0, np.floor(hi) - r0 + 1)
+    r1 = np.floor(hi)
+    if lattice.rows is not None:
+        # only the rows of the grid: a polygon far larger than the grid listed every cell it covers before
+        # they were cut to the grid, gigabytes for a continent at 800 m (second review, 1 December 2026)
+        r0 = np.maximum(r0, 0)
+        r1 = np.minimum(r1, lattice.rows - 1)
+    rows, owner = _runs(r0, r1 - r0 + 1)
     if len(rows) == 0:
         return np.zeros(0, dtype="int64"), np.zeros(0, dtype="int64")
     t = (rows - p1[owner]) / (p2[owner] - p1[owner])
@@ -358,8 +368,48 @@ def polygon_cells(rings, lattice):
     ra, xa, xb = ra[:n], xa[:n], xb[:n]
     c0 = np.ceil((xa - lattice.west) / lattice.cell - 0.5)
     c1 = np.ceil((xb - lattice.west) / lattice.cell - 0.5) - 1
+    if lattice.cols is not None:
+        c0 = np.maximum(c0, 0)
+        c1 = np.minimum(c1, lattice.cols - 1)
     cols, pair = _runs(c0, c1 - c0 + 1)
     return ra[pair].astype("int64"), cols.astype("int64")
+
+
+def holds_center(rings, lattice, rows_at_once=2000):
+    """True when the polygon holds the center of ANY cell of the lattice's rows and columns carried on beyond
+    the grid's edge. ``polygon_cells`` lists only the cells of the grid, so an empty list does not say
+    whether the polygon is too small to hold a center or holds centers that all lie outside the grid: the
+    first is summarized by the cells its boundary crosses, the second has no cells (third review, 1 December
+    2026: a large polygon beside the grid, one corner inside an edge cell, took that cell's value). The rows
+    are looked at a few at a time and the cells are never listed, so a polygon of any size costs little."""
+    x1, y1, x2, y2 = _edges(rings, True)
+    if len(x1) == 0:
+        return False
+    p1 = (lattice.north - y1) / lattice.cell - 0.5
+    p2 = (lattice.north - y2) / lattice.cell - 0.5
+    lo, hi = np.minimum(p1, p2), np.maximum(p1, p2)
+    r0 = np.floor(lo) + 1
+    r1 = np.floor(hi)
+    if not np.any(r1 >= r0):
+        return False
+    first, last = int(np.min(r0[r1 >= r0])), int(np.max(r1[r1 >= r0]))
+    for a in range(first, last + 1, rows_at_once):
+        b = a + rows_at_once - 1
+        ra0, ra1 = np.maximum(r0, a), np.minimum(r1, b)
+        rows, owner = _runs(ra0, ra1 - ra0 + 1)
+        if len(rows) == 0:
+            continue
+        t = (rows - p1[owner]) / (p2[owner] - p1[owner])
+        xc = x1[owner] + t * (x2[owner] - x1[owner])
+        order = np.lexsort((xc, rows))
+        xc = xc[order]
+        xa, xb = xc[0::2], xc[1::2]
+        n = min(len(xa), len(xb))
+        c0 = np.ceil((xa[:n] - lattice.west) / lattice.cell - 0.5)
+        c1 = np.ceil((xb[:n] - lattice.west) / lattice.cell - 0.5) - 1
+        if np.any(c1 >= c0):
+            return True
+    return False
 
 
 class Feature(object):
@@ -392,7 +442,7 @@ def feature_cells(feature, lattice, bilinear=False):
             rows, cols, w = point_cells(feature.parts[0][0][:1], feature.parts[0][1][:1], lattice)
     else:
         rows, cols = polygon_cells(feature.parts, lattice)
-        if len(rows) == 0:
+        if len(rows) == 0 and not holds_center(feature.parts, lattice):
             how = "touched"
             rows, cols, _lengths = line_cells(feature.parts, lattice, close=True)
             if len(rows) == 0 and feature.parts:
@@ -626,7 +676,8 @@ def _period_for(day, time_step, summary, m0, m1):
     raise PrismError("\"{}\" is not one of the ways to summarize.".format(summary))
 
 
-def plan_periods(dates, time_step, summary, first_month=None, last_month=None, date_from=None, date_to=None):
+def plan_periods(dates, time_step, summary, first_month=None, last_month=None, date_from=None, date_to=None,
+                 span=None):
     """The periods that the time steps beginning on ``dates`` make up, oldest first. Only the time steps
     whose first day lies from ``date_from`` to ``date_to`` are used. Each period lists the time steps found
     for it; ``Period.expected`` says how many it has when none is missing."""
@@ -648,11 +699,15 @@ def plan_periods(dates, time_step, summary, first_month=None, last_month=None, d
     if summary == S_ALL:
         if not chosen:
             return []
-        first, last = chosen[0][1], chosen[-1][1]
+        # ``span``: the first and last time step of ALL the variables summarized (see whole_span)
+        first, last = span or (chosen[0][1], chosen[-1][1])
         end = step_end(last, time_step)
         label = "{} to {}".format(_day_words(first, time_step),
                                   _day_words(end - datetime.timedelta(days=1), time_step))
-        p = Period((0, 0), label, first, end, last.year, len(chosen), (0,), label, 1, "all", "_all", "all", "_all")
+        # every time step from the first to the last, so that the table and a warning can say how many of
+        # them the data lack (review of 1 December 2026: eleven months of twelve passed as a whole year)
+        p = Period((0, 0), label, first, end, last.year, count_steps(first, end, time_step), (0,), label, 1,
+                   "all", "_all", "all", "_all")
         p.steps = [i for i, _d in chosen]
         return [p]
     found = {}
@@ -672,6 +727,9 @@ def _infer_step(dates):
         return C.STEP_MONTHLY
     gap = min((dates[i + 1] - dates[i]).days for i in range(len(dates) - 1))
     return C.STEP_DAILY if gap <= 1 else C.STEP_MONTHLY if gap <= 31 else C.STEP_ANNUAL
+
+
+_TAILS = {}                          # (a netCDF file's path, size, time of writing, variable) -> dates with values
 
 
 class NetcdfSource(object):
@@ -731,12 +789,61 @@ class NetcdfSource(object):
             self._provisional = None
             if "provisional" in ds.variables:
                 self._provisional = np.ma.filled(ds.variables["provisional"][:], -1)
+            self._held = {}                  # {code: how many of the file's dates the variable has values for}
+            self._void = set()               # the variables with no value at any date
         except Exception:
             self.close()
             raise
 
+    def _has_values(self, code, index):
+        """True when the variable has a value anywhere at this date. A few cells are looked at first, since
+        one value settles it; all of them only when those few are empty."""
+        var = self.ds.variables[code]
+        stride = max(1, int(math.sqrt(self.lattice.rows * self.lattice.cols / 10000.0)))
+        for step in ((stride, stride), (1, 1)) if stride > 1 else ((1, 1),):
+            part = np.ma.filled(np.ma.masked_invalid(var[index, ::step[0], ::step[1]]).astype("float32"), np.nan)
+            if np.any(np.isfinite(part) & (part != C.FILL)):
+                return True
+        return False
+
+    def empty_tail(self, code):
+        """How many of the file's LAST dates hold no value for this variable. PRISM Climate Data writes a
+        date that PRISM had issued for some variables and not yet for others, with no-data for the others.
+        Those dates are not time steps of the variable (second review, 1 December 2026: they counted as
+        there, so a year was 12 months of 12 and its value was empty, with nothing said)."""
+        if code not in self._held:
+            # looked at once for a file as it stands: the dialog and the run that follows share the answer
+            # (third review: a whole-country file cost about a second for each variable, each time)
+            key = None
+            try:
+                st = os.stat(self.path)
+                key = (os.path.normcase(os.path.abspath(self.path)), st.st_size, st.st_mtime, code)
+            except OSError:
+                pass
+            n = _TAILS.get(key) if key is not None else None
+            if n is None:
+                n = len(self._dates)
+                try:
+                    while n > 0 and not self._has_values(code, n - 1):
+                        n -= 1
+                except Exception:                                # noqa: BLE001
+                    n, key = len(self._dates), None
+                if key is not None:
+                    if len(_TAILS) > 200:
+                        _TAILS.clear()
+                    _TAILS[key] = n
+            if n == 0:
+                self._void.add(code)
+            self._held[code] = n if n > 0 else len(self._dates)   # a variable with no value at all: as it was
+        return len(self._dates) - self._held[code]
+
+    def no_values_at_all(self, code):
+        """True when the file holds no value of this variable at any date."""
+        self.empty_tail(code)
+        return code in self._void
+
     def dates(self, code):
-        return self._dates
+        return self._dates[:len(self._dates) - self.empty_tail(code)]
 
     def provisional(self, code, index):
         if self._provisional is None or self._provisional[index] < 0:
@@ -787,14 +894,34 @@ _OLD = re.compile(r"^PRISM_(?P<var>[a-z]+)_(?P<how>stable|provisional|early)_(?P
 _NEW = re.compile(r"^prism_(?P<var>[a-z]+)_us_(?P<res>25m|30s)_(?P<date>\d{4}|\d{6}|\d{8})$", re.I)
 _RES = {"4km": C.RES_4KM, "25m": C.RES_4KM, "800m": C.RES_800M, "30s": C.RES_800M}
 _GRID_FILES = (".bil", ".tif", ".tiff", ".asc", ".nc")
-_RANK = {"stable": 0, None: 1, "provisional": 2, "early": 3}
+# Which of two files of the same grid is used. A file under PRISM's newer names (which say nothing of how
+# settled the grid is) is the later download, so it comes before any file under the older names (Jeff, 1
+# December 2026).
+_RANK = {None: 0, "stable": 1, "provisional": 2, "early": 3}
+# PRISM Climate Data keeps its downloads in a folder for each dataset and resolution (an_4km, an_800m,
+# lt_800m), and the two datasets carry the SAME file names: only the folder tells them apart.
+_SET_FOLDER = re.compile(r"^(an|lt)_(4km|800m)$", re.I)
+SET_WORDS = {"an": C.SET_AN, "lt": C.SET_LT}
+
+
+def dataset_of(folder):
+    """"an" or "lt" when ``folder`` is, or lies under, one of the folders PRISM Climate Data keeps a
+    dataset's downloads in; else None."""
+    for part in reversed(os.path.normpath(str(folder)).replace("/", "\\").split("\\")):
+        m = _SET_FOLDER.match(part)
+        if m:
+            return m.group(1).lower()
+    return None
 
 
 class Entry(object):
     """One grid: a variable on a date. ``path`` is what GDAL opens, or the geodatabase raster's path when
     ``reader`` is "arcpy"; ``how`` is stable, provisional or early where the name says so."""
 
-    def __init__(self, code, date, time_step, resolution, how, path, reader, zipped=False):
+    def __init__(self, code, date, time_step, resolution, how, path, reader, zipped=False, dataset=None,
+                 folder=None):
+        self.dataset = dataset       # "an" or "lt" where the folder says so (see dataset_of)
+        self.folder = folder
         self.code = code
         self.date = date
         self.time_step = time_step
@@ -868,6 +995,7 @@ def scan_folder(folder):
     PRISM's. Geodatabases inside the folder are scanned too."""
     entries, strange = [], 0
     for where, folders, files in os.walk(str(folder)):
+        tag = dataset_of(where)
         for name in list(folders):
             if name.lower().endswith(".gdb"):
                 folders.remove(name)
@@ -881,7 +1009,8 @@ def scan_folder(folder):
             if ext in _GRID_FILES:
                 got = parse_name(stem)
                 if got:
-                    entries.append(Entry(got[0], got[1], got[2], got[3], got[4], full, "gdal"))
+                    entries.append(Entry(got[0], got[1], got[2], got[3], got[4], full, "gdal", dataset=tag,
+                                         folder=where))
                 elif stem.lower().startswith("prism"):
                     strange += 1
             elif ext == ".zip" and stem.lower().startswith("prism"):
@@ -897,7 +1026,8 @@ def scan_folder(folder):
                         got = parse_name(mstem)
                         if got:
                             entries.append(Entry(got[0], got[1], got[2], got[3], got[4],
-                                                 "/vsizip/{{{}}}/{}".format(full, member), "gdal", zipped=True))
+                                                 "/vsizip/{{{}}}/{}".format(full, member), "gdal", zipped=True,
+                                                 dataset=tag, folder=where))
     return entries, strange
 
 
@@ -908,7 +1038,8 @@ def scan_geodatabase(gdb):
     for name in geodatabase_rasters(gdb):
         got = parse_name(name)
         if got:
-            entries.append(Entry(got[0], got[1], got[2], got[3], got[4], os.path.join(str(gdb), name), "arcpy"))
+            entries.append(Entry(got[0], got[1], got[2], got[3], got[4], os.path.join(str(gdb), name), "arcpy",
+                                 dataset=dataset_of(str(gdb)), folder=str(gdb)))
         else:
             strange += 1
     return entries, strange
@@ -916,12 +1047,15 @@ def scan_geodatabase(gdb):
 
 class Catalog(object):
     """The PRISM grids found in some folders and geodatabases: ``kinds`` maps (time step, resolution) to
-    {code: {date: Entry}}. Where the same grid is found more than once, a stable grid is kept before a
-    provisional one, and a loose file before one inside a zip file."""
+    {code: {date: Entry}}. Where the same grid is found more than once, a file under PRISM's newer names is
+    kept before one under the older names, a stable grid before a provisional one, and a loose file before
+    one inside a zip file. ``sets`` remembers which of PRISM's datasets each variable's grids came from,
+    where the folders say so."""
 
     def __init__(self, paths):
         self.paths = [str(p) for p in paths]
         self.kinds = {}
+        self.sets = {}
         self.strange = 0
         self.repeats = 0
         self.found = 0
@@ -943,6 +1077,9 @@ class Catalog(object):
             self.strange += odd
             for e in got:
                 self.found += 1
+                if e.dataset:
+                    self.sets.setdefault((e.time_step, e.resolution), {}).setdefault(e.code, {}).setdefault(
+                        e.dataset, e.folder)
                 slot = self.kinds.setdefault((e.time_step, e.resolution), {}).setdefault(e.code, {})
                 old = slot.get(e.date)
                 if old is None:
@@ -951,6 +1088,18 @@ class Catalog(object):
                     self.repeats += 1
                     if (_RANK.get(e.how, 1), e.zipped) < (_RANK.get(old.how, 1), old.zipped):
                         slot[e.date] = e
+
+    def mixed(self, time_step, resolution):
+        """A sentence when a variable's grids of this kind come from BOTH of PRISM's datasets, else None.
+        The two carry the same file names, so their grids would pass for one series (review of 1 December
+        2026: long-term grids for some months and all-networks grids for the rest, with nothing said)."""
+        for code, sets in sorted(self.sets.get((time_step, resolution), {}).items()):
+            if "an" in sets and "lt" in sets:
+                return ("The PRISM data hold {} grids of two of PRISM's datasets under the same file names: {} "
+                        "in {}, and {} in {}. They are different data and their files cannot be told apart. "
+                        "Give the folder of one dataset, not a folder that holds both.").format(
+                            code, SET_WORDS["an"], sets["an"], SET_WORDS["lt"], sets["lt"])
+        return None
 
     def kind_words(self):
         """One line for each kind of grid found: for the messages."""
@@ -978,28 +1127,95 @@ def scan(paths, max_age=600.0):
     return cat
 
 
-def _gdb_reader(path, lattice, r0, r1, c0, c1):
-    """A window of a geodatabase raster through ArcGIS's own reader (0.2 s; GDAL's takes seconds for each
-    raster of a large geodatabase)."""
+_GDB_LAST = [None, None]             # the geodatabase raster asked for last: its path, ArcGIS's object
+
+
+def _gdb_raster(path):
+    """ArcGIS's raster object for a geodatabase raster. The one asked for last is kept, so that a raster's
+    own lattice and then a window of its values cost one opening: 0.17 s for both, the same as the window
+    alone (measured on 1,560 monthly rasters, 1 December 2026)."""
     import arcpy
 
-    x = lattice.west + c0 * lattice.cell
-    y = lattice.north - r1 * lattice.cell
-    a = arcpy.RasterToNumPyArray(path, arcpy.Point(x, y), c1 - c0, r1 - r0, np.nan)
+    if _GDB_LAST[0] != path:
+        _GDB_LAST[0], _GDB_LAST[1] = None, None
+        _GDB_LAST[1] = arcpy.Raster(path)
+        _GDB_LAST[0] = path
+    return _GDB_LAST[1]
+
+
+def _gdb_release():
+    """Lets go of the geodatabase raster kept last. An open raster holds a lock on its geodatabase, which
+    could then not be renamed or deleted until this tool ran again or ArcGIS Pro closed, and a raster
+    replaced under the same name was still served from the kept one (second review, 1 December 2026)."""
+    _GDB_LAST[0], _GDB_LAST[1] = None, None
+
+
+def _gdb_reader(path, lattice, r0, r1, c0, c1):
+    """A window of a geodatabase raster through ArcGIS's own reader (0.2 s; GDAL's takes seconds for each
+    raster of a large geodatabase). ``lattice`` is the raster's OWN lattice. The raster is let go of when
+    its window has been read."""
+    try:
+        return _gdb_window(path, lattice, r0, r1, c0, c1)
+    finally:
+        _gdb_release()
+
+
+def _gdb_window(path, lattice, r0, r1, c0, c1):
+    import arcpy
+
+    r = _gdb_raster(path)
+    corner = arcpy.Point(lattice.west + c0 * lattice.cell, lattice.north - r1 * lattice.cell)
+    if getattr(r, "isInteger", False):
+        # whole numbers cannot hold NaN: cells with no data are asked for as the end of the raster's own
+        # range of numbers, which is then made NaN
+        kind = str(getattr(r, "pixelType", "") or "S32").upper()
+        bits = max(int("".join(ch for ch in kind if ch.isdigit()) or 32), 8)
+        mark = -(2 ** (bits - 1)) if kind.startswith("S") else 2 ** bits - 1
+        whole = np.asarray(arcpy.RasterToNumPyArray(r, corner, c1 - c0, r1 - r0, mark))
+        a = whole.astype("float32")
+        a[whole == mark] = np.nan
+        return a
+    a = arcpy.RasterToNumPyArray(r, corner, c1 - c0, r1 - r0, np.nan)
     return np.asarray(a, dtype="float32")
 
 
 def _gdb_lattice(path):
-    import arcpy
+    """The lattice of ONE geodatabase raster. Every raster is asked (review of 1 December 2026: only the
+    first of a geodatabase was, so a resampled or projected raster among the others gave values from the
+    wrong place, or none, with nothing said)."""
+    try:
+        r = _gdb_raster(path)
+        e = r.extent
+        sr = getattr(r, "spatialReference", None)
+        if sr is not None and getattr(sr, "type", "") == "Projected":
+            raise PrismError(
+                "{} is in a projected coordinate system. This tool reads PRISM's grids as PRISM made them, in "
+                "latitude and longitude.".format(path))
+        wide, tall = float(r.meanCellWidth), float(r.meanCellHeight)
+        if abs(wide - tall) > 1e-9 * wide:
+            raise PrismError("The PRISM grid at {} has cells that are not square.".format(path))
+        return Lattice(e.XMin, e.YMax, wide, r.height, r.width)
+    except Exception:
+        _gdb_release()
+        raise
 
-    r = arcpy.Raster(path)
-    e = r.extent
-    sr = getattr(r, "spatialReference", None)
-    if sr is not None and getattr(sr, "type", "") == "Projected":
-        raise PrismError(
-            "{} is in a projected coordinate system. This tool reads PRISM's grids as PRISM made them, in "
-            "latitude and longitude.".format(path))
-    return Lattice(e.XMin, e.YMax, r.meanCellWidth, r.height, r.width)
+
+def whole_grid(own):
+    """PRISM's whole-country lattice when ``own`` lies on its cells (cut smaller, whole, or carried on
+    beyond PRISM's edge with cells that hold no data), else None. With it as the lattice of a run, the
+    grids may differ in extent in any order (review of 1 December 2026: the earliest grid of the first
+    variable set the extent for all). A grid that reaches beyond PRISM's edge is not turned away: it is on
+    PRISM's cells, and was called resampled or shifted when it was neither (third review)."""
+    for g in C.GRIDS.values():
+        cell = 1.0 / g["per_degree"]
+        if abs(own.cell - cell) > 1e-7 * cell:
+            continue
+        dr = (C.NORTH - own.north) / cell
+        dc = (own.west - C.WEST) / cell
+        if abs(dr - round(dr)) > 0.01 or abs(dc - round(dc)) > 0.01:
+            return None
+        return Lattice(C.WEST, C.NORTH, cell, g["rows"], g["cols"])
+    return None
 
 
 def pick_kind(catalog, time_step=None, resolution=None):
@@ -1277,6 +1493,9 @@ def outline(paths, time_step=None, resolution=None, max_age=600.0):
     if needs:
         held = set(c for (s_, _r), by in cat.kinds.items() if step is None or s_ == step for c in by)
         return Outline(step, res, {}, 0.0, steps, ress, needs, why, kind="catalog", held=held)
+    two = cat.mixed(step, res)
+    if two:
+        raise PrismError(two)
     by_code = cat.kinds[(step, res)]
     slow = any(e.reader == "arcpy" or e.zipped for d in by_code.values() for e in d.values())
     return Outline(step, res, {c: sorted(d) for c, d in by_code.items()}, 0.2 if slow else 0.06, steps, ress,
@@ -1285,7 +1504,8 @@ def outline(paths, time_step=None, resolution=None, max_age=600.0):
 
 class CatalogSource(object):
     """PRISM grids kept one to a file or one to a geodatabase raster. Every grid may have its own extent
-    (a grid cut to a state is as good as a whole one), but all must lie on the cells of one lattice."""
+    (a grid cut to a state is as good as a whole one), but all must lie on PRISM's own cells: the lattice of
+    a run is PRISM's whole-country lattice, and a grid that is not a part of it is refused."""
 
     kind = "catalog"
     gdb_reader = staticmethod(_gdb_reader)       # tests put their own here
@@ -1297,6 +1517,9 @@ class CatalogSource(object):
         if needs:
             raise PrismError(why)
         self.time_step, self.resolution = step, res
+        two = catalog.mixed(step, res)
+        if two:
+            raise PrismError(two)
         self.by_code = catalog.kinds[(self.time_step, self.resolution)]
         self.codes = [v.code for v in C.VARIABLES if v.code in self.by_code]
         self._dates = {c: sorted(self.by_code[c]) for c in self.codes}
@@ -1304,21 +1527,30 @@ class CatalogSource(object):
         self.citation = ""
         self._lattices = {}
         first = self.by_code[self.codes[0]][self._dates[self.codes[0]][0]]
-        self.lattice = self._lattice_of(first)
+        own = self._lattice_of(first)
+        _gdb_release()
+        whole = whole_grid(own)
+        named = 1.0 / C.GRIDS[self.resolution]["per_degree"]
+        if whole is None or abs(whole.cell - named) > 1e-7 * named:
+            # the help has always said so; until the second review of 1 December 2026 grids that were all
+            # shifted or resampled alike were read, and only grids that disagreed with each other refused
+            raise PrismError(
+                "The PRISM grid at {} is not on PRISM's own {} cells: its cells are {:.6f} degrees wide and "
+                "begin at longitude {:.6f}, latitude {:.6f}. This tool reads PRISM's grids as PRISM made them. "
+                "A grid cut to a smaller area is read; one that was resampled, shifted or projected is "
+                "not.".format(first.path, self.resolution, own.cell, own.west, own.north))
+        self.lattice = whole
         self._readers = set(e.reader for d in self.by_code.values() for e in d.values())
         self._zipped = any(e.zipped for d in self.by_code.values() for e in d.values())
 
     def _lattice_of(self, entry):
-        """The lattice of one grid. The rasters of one geodatabase are taken to share one (PRISM's
-        whole-country grid), so that thousands of rasters need not each be asked."""
-        key = os.path.dirname(entry.path) if entry.reader == "arcpy" else entry.path
-        got = self._lattices.get(key)
+        """The lattice of one grid: its own, asked of every grid."""
+        if entry.reader == "arcpy":
+            return type(self).gdb_lattice(entry.path)
+        got = self._lattices.get(entry.path)
         if got is None:
-            if entry.reader == "arcpy":
-                got = type(self).gdb_lattice(entry.path)
-            else:
-                got, _ds = self._open(entry)
-            self._lattices[key] = got
+            got, _ds = self._open(entry)
+            self._lattices[entry.path] = got
         return got
 
     @staticmethod
@@ -1365,6 +1597,13 @@ class CatalogSource(object):
         return int(round(dr)), int(round(dc))
 
     def grids(self, code, indices, r0, r1, c0, c1):
+        try:
+            for got in self._grids(code, indices, r0, r1, c0, c1):
+                yield got
+        finally:
+            _gdb_release()               # however the reading ends, no raster of a geodatabase stays open
+
+    def _grids(self, code, indices, r0, r1, c0, c1):
         dates = self._dates[code]
         for i in indices:
             entry = self.by_code[code][dates[i]]
@@ -1382,8 +1621,8 @@ class CatalogSource(object):
                     got = type(self).gdb_reader(entry.path, own, a0, a1, b0, b1)
                     if got.shape != (a1 - a0, b1 - b0):
                         raise PrismError(
-                            "The raster {} does not have the extent of the other rasters of its geodatabase. "
-                            "Put rasters of different extents in different geodatabases.".format(entry.path))
+                            "The raster {} did not give the cells asked of it ({} by {} came, {} by {} "
+                            "were asked for).".format(entry.path, got.shape[0], got.shape[1], a1 - a0, b1 - b0))
                 else:
                     band = ds.GetRasterBand(1)
                     got = band.ReadAsArray(b0, a0, b1 - b0, a1 - a0).astype("float32")
@@ -1404,7 +1643,7 @@ class CatalogSource(object):
         return "{} ({} grids at {})".format("; ".join(self.catalog.paths), self.time_step.lower(), self.resolution)
 
     def close(self):
-        pass
+        _gdb_release()
 
 
 def open_source(paths, time_step=None, resolution=None, max_age=600.0):
@@ -1426,6 +1665,16 @@ def open_source(paths, time_step=None, resolution=None, max_age=600.0):
 # ---------------------------------------------------------------------------
 #  the summary
 # ---------------------------------------------------------------------------
+def whole_span(source, codes, date_from=None, date_to=None):
+    """(first, last) time step that ANY of these variables has in the span of dates asked for, or None.
+    The whole span of dates is one period for all the variables, so one that begins later or ends sooner
+    than the others is seen to lack time steps (second review, 1 December 2026: ten years of one variable
+    and two of another shared a row that named the ten, with nothing said)."""
+    d0, d1 = C._as_date(date_from), C._as_date(date_to)
+    days = [d for c in codes for d in source.dates(c) if (d0 is None or d >= d0) and (d1 is None or d <= d1)]
+    return (min(days), max(days)) if days else None
+
+
 class Row(object):
     """One row of the result for every feature: a period, or the same period of every year."""
 
@@ -1492,13 +1741,20 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
 
     # the periods of each variable, and the rows they make
     plans, used, left_out = {}, {}, {}
+    partial = {}                     # {code: [(label, time steps it has, time steps it should have)]}
     meta = {}
+    span = whole_span(source, codes, date_from, date_to) if summary == S_ALL else None
     for code in codes:
         periods = plan_periods(source.dates(code), source.time_step, summary, first_month, last_month,
-                               date_from, date_to)
+                               date_from, date_to, span)
         plans[code] = periods
-        used[code] = [p for p in periods if p.steps and (keep_incomplete or len(p.steps) >= p.expected)]
-        left_out[code] = [p.label for p in periods if p.steps and len(p.steps) < p.expected and not keep_incomplete]
+        # the whole span is one period and is never left out: a warning says what it lacks
+        keep = keep_incomplete or summary == S_ALL
+        used[code] = [p for p in periods if p.steps and (keep or len(p.steps) >= p.expected)]
+        left_out[code] = [p.label for p in periods if p.steps and len(p.steps) < p.expected and not keep]
+        short = [p for p in used[code] if len(p.steps) < p.expected]
+        if short:
+            partial[code] = [(p.label, len(p.steps), p.expected) for p in short]
         for p in used[code]:
             meta.setdefault(p.key, p)
     if not meta:
@@ -1532,6 +1788,18 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
             r.token, r.short = p.token, p.short
             rows.append(r)
     K = len(rows)
+    # the table's N_Years, First_Year and Last_Year are of all the variables together: a variable averaged
+    # over fewer years is told apart here, for a warning (second review, 1 December 2026)
+    years_of = {}
+    if across_years:
+        for code in codes:
+            per = {}
+            for p in used[code]:
+                per.setdefault(col_of_group[(p.order, p.group)], []).append(p.year)
+            if per and (len(per) != K or any(len(ys) != rows[g].years for g, ys in per.items())):
+                every = [y for ys in per.values() for y in ys]
+                years_of[code] = (min(len(ys) for ys in per.values()), max(len(ys) for ys in per.values()),
+                                  min(every), max(every), K - len(per))
     year_keys = list(YEAR_KEYS) if across_years else []
     size = F * K * (len(codes) * (1 + len(want) + len(year_keys)) + (5 if across_years else 0)) * 8
     if size > RESULT_BYTES:
@@ -1539,6 +1807,12 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
             "{} features and {} periods make {} numbers for each of {} variable(s), which is more than this "
             "tool holds at once. Summarize fewer features, a shorter span of dates or longer periods.".format(
                 n0(F), n0(K), n0(F * K), len(codes)))
+    # averages across the years keep every cell's sum, count and mean for each period of the year
+    if across_years and size + 3 * K * len(sets.urow) * 8 > RESULT_BYTES:
+        raise PrismError(
+            "The averages across the years keep three numbers for each of the {} cells of the features in each "
+            "of {} periods, which is more than this tool holds at once. Summarize fewer or smaller features, or "
+            "longer periods.".format(n0(len(sets.urow)), n0(K)))
 
     values = {c: {k: np.full((F, K), np.nan) for k in ["mean"] + [w for w in want if w != "count"] + year_keys}
               for c in codes}
@@ -1626,10 +1900,13 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
                 if counts is not None:
                     counts[:, col] = np.fmax(counts[:, col], got["count"])
                 rows[col].steps = max(rows[col].steps, len(p.steps))
+                # the most that any variable had; None while no variable's names have said (a later
+                # variable under PRISM's older names met None here and stopped the run with a TypeError)
                 if prov_known:
-                    provisional_seen[col] = max(provisional_seen.get(col, 0), prov)
+                    before = provisional_seen.get(col)
+                    provisional_seen[col] = prov if before is None else max(before, prov)
                 else:
-                    provisional_seen[col] = None if col not in provisional_seen else provisional_seen[col]
+                    provisional_seen.setdefault(col, None)
         if across_years:
             with np.errstate(invalid="ignore", divide="ignore"):
                 gmean = gsum / gcnt
@@ -1654,6 +1931,10 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
     return {
         "codes": codes, "rows": rows, "values": values, "counts": counts, "want": want,
         "cells": sets.counts.copy(), "touched": sets.touched.copy(), "left_out": left_out,
+        "partial": partial, "years_of": years_of,
+        # the variables that have no time step at all in the dates asked for: their columns are empty
+        "no_steps": [c for c in codes if not plans[c]],
+        "no_values":~np.any([np.isfinite(values[c]["mean"]).any(axis=1) for c in codes], axis=0),
         "across_years": bool(across_years), "summary": summary, "bilinear": bilinear,
         "grids": total_grids, "seconds": time.time() - began, "time_step": source.time_step,
         "keep_incomplete": bool(keep_incomplete),
@@ -1667,10 +1948,11 @@ def estimate(source, n_features, variables=None, date_from=None, date_to=None, s
     codes = [v.code for v in C.variables_from(variables)] if variables else list(source.codes)
     codes = [c for c in codes if c in source.codes]
     keys, groups, grids, left = set(), set(), 0, 0
+    span = whole_span(source, codes, date_from, date_to) if summary == S_ALL else None
     for code in codes:
         for p in plan_periods(source.dates(code), source.time_step, summary, first_month, last_month,
-                              date_from, date_to):
-            if p.steps and (keep_incomplete or len(p.steps) >= p.expected):
+                              date_from, date_to, span):
+            if p.steps and (keep_incomplete or summary == S_ALL or len(p.steps) >= p.expected):
                 keys.add(p.key)
                 groups.add((p.order, p.group))
                 grids += len(p.steps)
@@ -1925,8 +2207,13 @@ def _id_plan(layer, id_field, out_table, dbf):
 
     for f in arcpy.ListFields(layer):
         if f.name.lower() == str(id_field).lower():
+            if f.type in ("Geometry", "Blob", "Raster"):
+                raise PrismError("The field {} holds shapes or pictures, which cannot name a feature. Choose "
+                                 "another field.".format(f.name))
             if f.type in ("String", "GlobalID", "Guid"):
                 ftype, flen = "TEXT", max(int(f.length or 50), 1)
+            elif f.type in ("DateOnly", "TimeOnly", "TimestampOffset"):
+                ftype, flen = "TEXT", 40          # written as text: a number would hide what it is
             elif f.type in ("Integer", "SmallInteger", "OID"):
                 ftype, flen = "LONG", None
             elif f.type == "Date":
@@ -1935,6 +2222,8 @@ def _id_plan(layer, id_field, out_table, dbf):
                 ftype, flen = ("DOUBLE" if dbf else "BIGINTEGER"), None
             else:
                 ftype, flen = "DOUBLE", None
+            if dbf and ftype == "TEXT":
+                flen = min(flen, 254)        # the most a dBASE table holds; longer values are cut to it
             name = f.name if f.type != "OID" else "Feat_ID"
             try:
                 name = arcpy.ValidateFieldName(name, os.path.dirname(str(out_table)))
@@ -1942,8 +2231,74 @@ def _id_plan(layer, id_field, out_table, dbf):
                 pass
             if dbf:
                 name = name[:10]
-            return [name, ftype, flen, f.aliasName or f.name]
+            return [name, ftype, flen, f.aliasName or f.name, f.type]
     raise PrismError("The features have no field named {}.".format(id_field))
+
+
+def output_problem(out_table):
+    """A sentence when the table cannot be written where it is asked for, else None. Asked before any grid
+    is read (review of 1 December 2026: these surfaced as ArcGIS errors after the whole run)."""
+    import mahalanobis as _mh
+
+    text = str(out_table or "").strip().strip("'\"")
+    if not text:
+        return None
+    low = text.lower().replace("/", "\\")
+    if _mh.is_memory_workspace(low):
+        # the memory workspace: a name in it is all that is asked
+        return None if "\\" in low.rstrip("\\") else "{} is the memory workspace. Give the table a name in it.".format(text)
+    if _mh.is_gdb_workspace(low):
+        return "{} is a geodatabase. Give the table a name in it.".format(text)
+    low = low.rstrip("\\")
+    text = text.rstrip("\\/")
+    if low.endswith(".geodatabase") or ".geodatabase\\" in low:
+        return ("{} is in a mobile geodatabase, which this tool does not write to. Write the table to a file "
+                "geodatabase or to a folder.".format(text))
+    if ".gpkg\\" in low:
+        return None                  # a GeoPackage: ArcGIS says what it will
+    parent = os.path.dirname(low)
+    name = os.path.basename(text)
+    if _mh.in_gdb_container(low):
+        # a geodatabase kept under a folder that is itself named like one: ArcGIS makes the table and then
+        # cannot add a field to it (ERROR 000852, third review)
+        parts = low.split("\\")
+        at = next(i for i, p in enumerate(parts) if p.endswith((".gdb", ".sde")))
+        if any(".gdb" in p for p in parts[:at]):
+            return ("ArcGIS cannot write a table to {}, which lies under a folder whose name has .gdb in it. "
+                    "Choose a geodatabase somewhere else.".format(text))
+        if not _mh.is_gdb_workspace(parent):
+            return ("{} is inside a feature dataset, where a table cannot be written. Give the table a place in "
+                    "the geodatabase itself.".format(text))
+        if ".sde\\" in low:
+            return None              # an enterprise geodatabase names its tables with their owner
+        return _name_problem(name, os.path.dirname(text))
+    ext = os.path.splitext(low)[1]
+    if ext not in ("", ".dbf"):
+        return ("A table in a folder is written as a dBASE table (.dbf). Take {} off the name {}, or write the "
+                "table to a geodatabase.".format(ext, name))
+    if ".gdb" in parent:
+        # ArcGIS itself cannot make a table in a folder that is named like a geodatabase (ERROR 161025)
+        return ("ArcGIS cannot write a table to {}, a folder whose name has .gdb in it. Choose another "
+                "folder.".format(os.path.dirname(text)))
+    return _name_problem(name[:-4] if name.lower().endswith(".dbf") else name, os.path.dirname(text), True)
+
+
+def _name_problem(name, workspace, folder=False):
+    """A sentence when ArcGIS would not take this name for a table of this workspace, else None. In a
+    ``folder`` a space is let through: ArcGIS's own check turns it into an underscore, but a dBASE table
+    named with spaces is made, written and read without trouble (third review: "my table.dbf" was turned
+    away)."""
+    try:
+        import arcpy
+
+        good = arcpy.ValidateTableName(name, workspace)
+    except Exception:                                            # noqa: BLE001
+        return None
+    if not good or good.lower() == name.lower():
+        return None
+    if folder and len(good) == len(name) and all(a.lower() == b.lower() or a == " " for a, b in zip(name, good)):
+        return None
+    return "{} is not a name a table can have there. {} would do.".format(name, good)
 
 
 def write_table(result, features, out_table, layout=L_LONG, layer=None, id_field=None, messages=None,
@@ -1962,23 +2317,58 @@ def write_table(result, features, out_table, layout=L_LONG, layer=None, id_field
     if why:
         raise PrismError(why)
     planned = [f[0] for f in fields]
+    # The tool's own columns keep their names, and the copy of the user's field gives way to them: a field
+    # named Year becomes Year_1 (Jeff, 1 December 2026; it was the other way round, and a chart then split
+    # on the tool's column).
+    mine = 1 if idp else None
     taken = set()
-    for f in fields:
+    for i in [j for j in range(len(fields)) if j != mine] + ([mine] if idp else []):
+        f = fields[i]
         base, k = f[0], 0
         while f[0].lower() in taken or f[0].lower() in ("objectid", "oid", "fid"):
             k += 1
             f[0] = "{}_{}".format(base[:8] if dbf else base, k)
         taken.add(f[0].lower())
-    # the names the columns were given, for the charts
-    result["column_names"] = dict(zip(planned, [f[0] for f in fields]))
+    # the names the tool's columns were given, for the charts
+    result["column_names"] = {p: f[0] for j, (p, f) in enumerate(zip(planned, fields)) if j != mine}
     result["id_column"] = fields[1][0] if idp else None
     result["id_alias"] = (fields[1][2] or None) if idp else None
+    result["id_renamed"] = (planned[1], fields[1][0]) if idp and planned[1] != fields[1][0] else None
+    as_text = bool(idp) and idp[1] == "TEXT"
+    cut = int(idp[2]) if (as_text and dbf and idp[2]) else None
+    def long_number(v):
+        return isinstance(v, int) and not isinstance(v, bool) and abs(v) > 2147483647
+
+    exact = []                           # whole numbers too long for a plain number column of a dBASE table
+    if any(f.oid is not None and long_number(int(f.oid)) for f in features):
+        fields[0][1] = "DOUBLE"            # object IDs beyond the whole numbers a LONG column holds
+        exact.append(0)
+    if idp and idp[1] == "LONG" and any(long_number(f.ident) for f in features):
+        # the object ID chosen as the naming field: its copy is as long as Feat_OID (third review: this
+        # column was still LONG, and the first long ID stopped the run after every grid had been read)
+        fields[1][1] = "DOUBLE"
+        exact.append(1)
+    elif idp and len(idp) > 4 and idp[4] == "BigInteger" and dbf:
+        exact.append(1)
     ws, name = os.path.split(out_table)
     if arcpy.Exists(out_table):
         arcpy.management.Delete(out_table)
     arcpy.management.CreateTable(ws, name)
     try:
-        arcpy.management.AddFields(out_table, [[f[0], f[1], f[2], f[3] if f[3] else "", "", ""] for f in fields])
+        ahead = 0
+        if dbf and exact:
+            # A plain number column of a dBASE table keeps 12 digits, so a longer whole number came back
+            # rounded (123456789012345 as 123456789012000). With 18 digits and no decimals it keeps all
+            # that a number can hold. These are the first columns of the table, so they are added first.
+            ahead = max(exact) + 1
+            for j in range(ahead):
+                f = fields[j]
+                if j in exact:
+                    arcpy.management.AddField(out_table, f[0], "DOUBLE", 18, 0, field_alias=f[2] or "")
+                else:
+                    arcpy.management.AddFields(out_table, [[f[0], f[1], f[2], f[3] if f[3] else "", "", ""]])
+        arcpy.management.AddFields(
+            out_table, [[f[0], f[1], f[2], f[3] if f[3] else "", "", ""] for f in fields[ahead:]])
         if dbf:
             try:
                 arcpy.management.DeleteField(out_table, ["Field1"])
@@ -1990,7 +2380,12 @@ def write_table(result, features, out_table, layout=L_LONG, layer=None, id_field
             for i, feat in enumerate(features):
                 if cancelled is not None and i % 200 == 0 and cancelled():
                     raise Cancelled()
-                head = [feat.oid] + ([feat.ident] if idp else [])
+                ident = feat.ident
+                if as_text and ident is not None and not isinstance(ident, str):
+                    ident = str(ident)
+                if cut and ident is not None and len(ident) > cut:
+                    ident = ident[:cut]
+                head = [feat.oid] + ([ident] if idp else [])
                 for body in make(i):
                     row = head + body
                     if dbf:
@@ -2055,7 +2450,7 @@ NO_CHART_WIDE = ("Charts are made of the table format with a row for each featur
                  "gives each period a column of its own.")
 
 
-def chart_specs(result, layout=L_LONG, id_column=None, features=None, names=None, id_alias=None):
+def chart_specs(result, layout=L_LONG, id_column=None, features=None, names=None, id_alias=None, dbf=False):
     """(what charts to make of the table, why none), without arcpy: a list of dicts, one chart for each
     variable, or an empty list and a sentence.
 
@@ -2081,6 +2476,11 @@ def chart_specs(result, layout=L_LONG, id_column=None, features=None, names=None
         return [], "The table has no rows to chart."
     if not across and len(rows) < 2:
         return [], "The table holds one period for each feature, so there is nothing to chart over time."
+    if dbf and any(not np.all(np.isfinite(result["values"][c][k]))
+                   for c in codes for k in (("mean", "ylo", "yhi") if across else ("mean",))):
+        # a chart cannot leave values out, and would draw -999 as data (review of 1 December 2026)
+        return [], ("The table is a dBASE table and holds missing values, which a dBASE table keeps as -999 and "
+                    "a chart would draw as data. Write the table to a geodatabase to have charts.")
     unit = {S_MONTH: "month", S_SEASON: "season", S_YEAR: "calendar year", S_WATER: "water year",
             S_YEAR_FROM: "year", S_OWN: "season", S_ALL: "span"}.get(summary) or {
                 C.STEP_DAILY: "day", C.STEP_MONTHLY: "month", C.STEP_ANNUAL: "year"}[step]
@@ -2090,7 +2490,7 @@ def chart_specs(result, layout=L_LONG, id_column=None, features=None, names=None
     if n > 1:
         kinds = len(set(str(f.ident) for f in features)) if id_column else n
         if 1 < kinds <= CHART_SERIES:
-            split = col(id_column) if id_column else "Feat_OID"
+            split = id_column if id_column else col("Feat_OID")     # id_column is the name as given
             if kinds < n:
                 how = " (mean of the features of each {})".format(split)
         else:
@@ -2115,7 +2515,8 @@ def chart_specs(result, layout=L_LONG, id_column=None, features=None, names=None
                           "legend": legend,
                           "aggregation": "MEAN", "interval": interval,
                           "title": "{} by {}{}".format(name, unit, how),
-                          "x_title": "First day of the {}".format(unit), "y_title": _alias(code)})
+                          # the unit alone: "Month", not "First day of the month" (Jeff, 1 December 2026)
+                          "x_title": unit[:1].upper() + unit[1:], "y_title": _alias(code)})
     return specs, None
 
 
@@ -2131,7 +2532,8 @@ def build_charts(specs, data_source=None):
         if s["kind"] == "line":
             chart = arcpy.charts.Line(
                 x=s["x"], y=y, aggregation=s["aggregation"], timeIntervalUnits=s["interval"][0],
-                timeIntervalSize=s["interval"][1], nullPolicy="null", title=s["title"], xTitle=s["x_title"],
+                timeIntervalSize=s["interval"][1], trimIncompleteTimeInterval=False, nullPolicy="null",
+                title=s["title"], xTitle=s["x_title"],
                 yTitle=s["y_title"])
         else:
             chart = arcpy.charts.Bar(x=s["x"], y=y, aggregation=s["aggregation"], title=s["title"],
@@ -2317,19 +2719,36 @@ def _run(in_features, prism_data, out_table, id_field=None, variables=None, date
 
     if layout not in LAYOUTS:
         raise PrismError("\"{}\" is not one of the layouts. They are: {}.".format(layout, "; ".join(LAYOUTS)))
+    why = output_problem(out_table)
+    if why:
+        raise PrismError(why)
+    out_table = str(out_table).strip().strip("'\"").rstrip("\\/")
     paths = clean_paths(prism_data)
     step(0, "Looking at the PRISM data")
-    source = open_source(paths, time_step, resolution)
+    # a run looks at the folders afresh: a scan kept from a moment ago may lack a grid added since
+    source = open_source(paths, time_step, resolution, max_age=0)
     try:
         say("PRISM data: {}.".format(source.words()))
+        if source.kind == "netcdf":
+            # only the variables of this run are looked at and spoken of (third review: a run of ppt alone
+            # told of tmean, and paid for looking)
+            asked = [v.code for v in C.variables_from(variables)] if variables else list(source.codes)
+            for code in [c for c in source.codes if c in asked]:
+                n_empty = source.empty_tail(code)
+                if n_empty:
+                    say("The file's last {} date(s) hold no values for {}: PRISM had not issued them when the "
+                        "file was made. They are taken as missing for {}.".format(n0(n_empty), code, code))
+                elif source.no_values_at_all(code):
+                    warn("{}: the file holds no value of it at any date, so its columns are empty.".format(code))
         if source.kind == "catalog":
             cat = source.catalog
             if cat.repeats:
-                say("{} grid(s) were found more than once; a stable grid was used before a provisional one, and "
-                    "a loose file before one in a zip file.".format(n0(cat.repeats)))
+                say("{} grid(s) were found more than once. A file under PRISM's newer names was used before one "
+                    "under the older names, a stable grid before a provisional one, and a loose file before "
+                    "one in a zip file.".format(n0(cat.repeats)))
             if cat.strange:
-                say("{} raster(s) or file(s) do not carry a name PRISM gives its grids and were left alone."
-                    .format(n0(cat.strange)))
+                say("{} raster(s), or file(s) whose names begin with prism, do not carry a name PRISM gives "
+                    "the grids this tool reads, and were left alone.".format(n0(cat.strange)))
         step(0, "Reading the features")
         features, kind, words = read_features(in_features, id_field, source.lattice)
         say("Features: {}{}.".format(words, " of " + layer_name if layer_name else ""))
@@ -2341,6 +2760,8 @@ def _run(in_features, prism_data, out_table, id_field=None, variables=None, date
                  "row for each feature and period. They were left out.")
             stats = []
         dbf = _mh.is_shapefile_target(_mh.dbf_table_path(str(out_table)))
+        if id_field:
+            _id_plan(in_features, id_field, out_table, dbf)      # a field that cannot name a feature: said now
         rows_each, grids, seconds, _left = estimate(
             source, len(features), variables, date_from, date_to, summary, first_month, last_month, across_years,
             keep_incomplete)
@@ -2360,16 +2781,51 @@ def _run(in_features, prism_data, out_table, id_field=None, variables=None, date
                 warn("{}: {} period(s) lack some of their time steps and were left out: {}{}. Check \"Keep "
                      "periods that lack some of their time steps\" to have them.".format(
                          code, n0(len(gone)), ", ".join(gone[:6]), " ..." if len(gone) > 6 else ""))
-        outside = int(np.sum(result["cells"] == 0))
+        for code in result["codes"]:
+            short = result["partial"].get(code) or []
+            if short and summary == S_ALL:
+                label, have, should = short[0]
+                warn("{}: the span {} lacks {} of its {} time steps. Its row is made of the {} that are "
+                     "there.".format(code, label, n0(should - have), n0(should), n0(have)))
+            elif short and across_years:
+                warn("{}: {} period(s) that lack some of their time steps went into the averages across the "
+                     "years: {}{}.".format(code, n0(len(short)), ", ".join(s[0] for s in short[:6]),
+                                           " ..." if len(short) > 6 else ""))
+            elif short:
+                warn("{}: {} period(s) lack some of their time steps and were kept, summarized from the time "
+                     "steps they have: {}{}.".format(code, n0(len(short)), ", ".join(s[0] for s in short[:6]),
+                                                    " ..." if len(short) > 6 else ""))
+            few = result["years_of"].get(code)
+            if few:
+                # said of what the variable has, not against the others: two variables with two years each,
+                # not the same two, were both told they had "fewer than the other variables" (third review)
+                text = ("{}: its averages across the years are of {} year(s), {} to {}, which are not all the "
+                        "years that the variables have together.".format(
+                            code, n0(few[0]) if few[0] == few[1] else "{} to {}".format(n0(few[0]), n0(few[1])),
+                            few[2], few[3]))
+                if few[4]:
+                    text += " It has no value for {} of the {} periods.".format(n0(few[4]), n0(len(result["rows"])))
+                if layout == L_LONG:
+                    text += (" The table's count of years and its first and last year are of all the variables "
+                             "together.")
+                warn(text)
+        for code in result.get("no_steps") or []:
+            warn("{}: the PRISM data hold no time step of it in the dates asked for, so its columns are "
+                 "empty.".format(code))
+        outside = int(np.sum(result["no_values"]))
         if outside:
-            warn("{} feature(s) lie outside the PRISM data and have no values.".format(n0(outside)))
-        touched = int(np.sum(result["touched"]))
+            warn("{} feature(s) have no values: they lie outside the PRISM data, or on cells that hold no "
+                 "data.".format(n0(outside)))
+        touched = int(np.sum(result["touched"] & ~result["no_values"]))
         if touched:
             say("{} polygon(s) hold no cell center and were summarized by the cells their boundaries cross."
                 .format(n0(touched)))
         settings = {"layout": layout, "layer_name": layer_name}
         table, written, dbf = write_table(result, features, out_table, layout, in_features, id_field, messages,
                                           cancelled)
+        if result.get("id_renamed"):
+            say("The field {} is named {} in the table, because the table has a column of its own named "
+                "{}.".format(result["id_renamed"][0], result["id_renamed"][1], result["id_renamed"][0]))
         for line in how_words(result, kind):
             say(line)
         say("Wrote {}: {} row(s), {} for each of {} feature(s), from {} PRISM grid(s) in {}.".format(
@@ -2383,7 +2839,7 @@ def _run(in_features, prism_data, out_table, id_field=None, variables=None, date
         stamp_metadata(table, result, source, kind, words, settings, messages)
         result["charts"], result["no_charts"] = chart_specs(
             result, layout, result.get("id_column"), features, result.get("column_names"),
-            result.get("id_alias"))
+            result.get("id_alias"), dbf)
         result["table"] = table
         result["written"] = written
         result["features"] = len(features)

@@ -19803,10 +19803,11 @@ class SummarizePRISMData(object):
             "vapor pressure deficit and solar radiation, for every date in "
             "a span or summarized by month, season, calendar year, water "
             "year or a season of your own, and optionally averaged across "
-            "the years. It reads the netCDF file that the PRISM Climate "
-            "Data tool writes, and also PRISM grids that are already on the "
-            "computer as BIL or TIFF files (loose or in zip files) or as "
-            "rasters in file geodatabases. A point has the value of its "
+            "the years. This tool reads the netCDF file created by the "
+            "PRISM Climate Data download tool, and it also reads PRISM "
+            "grids that are already on your computer as BIL or TIFF files "
+            "(loose or in zip files) or as rasters in file geodatabases. A "
+            "point has the value of its "
             "cell or a value interpolated from the four nearest cells; a "
             "line is summarized by the cells it crosses, weighted by the "
             "length of line in each; a polygon by the cells whose centers "
@@ -19990,9 +19991,29 @@ class SummarizePRISMData(object):
             return S.outline(paths, P["time_step"].valueAsText or None,
                              P["resolution"].valueAsText or None), None
         except S.PrismError as e:
+            if SummarizePRISMData._derived(P["prism_data"]):
+                return None, None
             return None, str(e)
         except Exception as e:
+            if SummarizePRISMData._derived(P["prism_data"]):
+                return None, None
             return None, "The PRISM data could not be read: {}".format(e)
+
+    @staticmethod
+    def _derived(p):
+        """True when a model hands the value over from the output of
+        another tool: the file may not be there until that tool has run
+        (review of 1 December 2026: PRISM Climate Data's file, joined to
+        this tool in ModelBuilder, was an error before the model ran).
+        The data are then looked at when the tool runs.
+        isInputValueDerived is a METHOD of arcpy.Parameter: taken as a
+        property it is always true, and every error about the PRISM data
+        was then silenced (found by the second review)."""
+        try:
+            derived = p.isInputValueDerived
+            return bool(derived() if callable(derived) else derived)
+        except Exception:
+            return False
 
     @staticmethod
     def _kind(P):
@@ -20088,8 +20109,14 @@ class SummarizePRISMData(object):
         P["open_chart"].enabled = (layout == S.L_LONG
                                    and summary != S.S_ALL)
         outp = P["out_table"]
-        if (not outp.altered and not outp.valueAsText
-                and P["in_features"].valueAsText):
+        # The suggested name follows the features. A name suggested for
+        # one layer used to stay when another layer was chosen, so a
+        # second run from the same pane would have replaced the first
+        # layer's table (second review, 1 December 2026). A name the
+        # user gave is never touched.
+        feats_new = not P["in_features"].hasBeenValidated
+        if (not outp.altered and P["in_features"].valueAsText
+                and (feats_new or not outp.valueAsText)):
             try:
                 ws = str(arcpy.env.workspace or arcpy.env.scratchGDB or "")
                 if ws and not mahalanobis.is_memory_workspace(ws):
@@ -20105,6 +20132,14 @@ class SummarizePRISMData(object):
         S = prism_summary
         C = prism_climate
         P = {p.name: p for p in parameters}
+        # a place the table cannot be written to is said here, not after
+        # every grid has been read
+        try:
+            nowhere = S.output_problem(P["out_table"].valueAsText)
+        except Exception:
+            nowhere = None
+        if nowhere:
+            P["out_table"].setErrorMessage(nowhere)
         o, err = self._outline(P)
         if err:
             P["prism_data"].setErrorMessage(err)
