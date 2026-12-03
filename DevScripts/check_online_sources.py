@@ -27,7 +27,8 @@ Run it once a month or so, and before every release:
 It needs an internet connection and nothing else: no ArcGIS license, no
 account, no password. It reads only. It never signs in, never requests a
 GBIF download, never asks the Burn Severity Portal for a data bundle, never
-accepts a Movebank study's license terms and never downloads a PRISM grid.
+accepts a Movebank study's license terms, never downloads a PRISM grid and
+never shows the Planetary Computer's reading token.
 
 Three kinds of check:
 
@@ -303,6 +304,7 @@ def tool_requests():
             return "HTTP 200 (no bundle was asked for)"
 
     prism_requests()
+    naip_requests()
 
 
 def prism_requests():
@@ -345,6 +347,94 @@ def prism_requests():
             code, head = r.getcode(), r.read(4)
         assert head[:2] == b"PK", "HTTP {}; it began with {!r}".format(code, head)
         return "HTTP {} and a zip file's first bytes".format(code)
+
+
+def naip_requests():
+    """NAIP imagery: the Planetary Computer's catalog and token, a small window of one image, and the catalog
+    and one small tile of USGS The National Map. The token is used and never printed."""
+    print("\nNAIP (planetarycomputer.microsoft.com, imagery.nationalmap.gov)")
+    try:
+        import naip_imagery as N
+        from osgeo import gdal
+    except Exception as e:                                       # noqa: BLE001
+        record("NAIP", "import naip_imagery", "FAIL", str(e))
+        return
+    gdal.UseExceptions()
+    box = (-98.02, 38.48, -97.96, 38.52)                         # a place in Kansas, flown in 2019 and 2021
+    pc = N.PlanetaryComputer()
+    found = {}
+
+    @check("NAIP", "the Planetary Computer's catalog lists the images of a place and a year")
+    def _():
+        images, complete = pc.search(box, 2021)
+        assert complete and images, "it listed {} images of 2021".format(len(images))
+        assert all(im.year == 2021 and im.epsg == 26914 and abs(im.gsd - 0.6) < 1e-6 for im in images), \
+            "the images were not all of 2021, UTM zone 14 and 0.6 m cells"
+        found["image"] = images[0]
+        return "{} images of 2021, 0.6 m cells, NAD 83 UTM zone 14".format(len(images))
+
+    @check("NAIP", "the catalog lists every year of a place, 2012 and 2019 among them")
+    def _():
+        years = sorted(N.years_of(pc.search(box)[0]))
+        assert 2012 in years and 2019 in years, "the years were {}".format(years)
+        return ", ".join(str(y) for y in years)
+
+    @check("NAIP", "a reading token is given without an account (it is not shown)")
+    def _():
+        import time
+        token, expires = pc._fresh_token()
+        assert token and "sig=" in token, "what came back does not look like a token"
+        minutes = (expires - time.time()) / 60.0
+        # the service gives everyone the same token until it replaces it, so what is left of its hour varies
+        assert minutes > 0, "the token it gave has run out already ({:.0f} minutes ago)".format(-minutes)
+        return "a token with {:.0f} minutes of its life left".format(minutes)
+
+    @check("NAIP", "a window of one image is read in pieces: four bands of 8 bits")
+    def _():
+        im = found.get("image")
+        assert im is not None, "no image to read (the catalog check failed)"
+        try:
+            ds = gdal.Open(pc.path(im))
+            kind = gdal.GetDataTypeName(ds.GetRasterBand(1).DataType)
+            assert ds.RasterCount == 4 and kind == "Byte", "{} bands of {}".format(ds.RasterCount, kind)
+            a = ds.ReadAsArray(ds.RasterXSize // 2, ds.RasterYSize // 2, 64, 64)
+            cols, rows = ds.RasterXSize, ds.RasterYSize
+            ds = None
+        except RuntimeError as e:
+            raise AssertionError(pc.scrub(e)[:300])
+        assert a.shape == (4, 64, 64) and int(a.max()) > 0, "the window came back as {}".format(a.shape)
+        return "64 by 64 cells out of an image of {} by {}".format(cols, rows)
+
+    usgs = N.NationalMap(pause=0.0)
+
+    @check("NAIP", "USGS The National Map lists the imagery it holds of the place, with its band count")
+    def _():
+        rows = usgs.newest(box)
+        assert rows and rows[0][0] >= 2021, "it listed {}".format(rows[:2])
+        assert rows[0][4] == 4, "the catalog gave {} as the band count".format(rows[0][4])
+        found["usgs_year"] = rows[0][0]
+        return "the year it holds there is {}, four bands".format(rows[0][0])
+
+    @check("NAIP", "USGS The National Map sends a small tile: four bands of 8 bits")
+    def _():
+        a = usgs.read_tile(26914, 585000.0, 4262000.0, 50, 50, 1.0)
+        assert a.shape == (4, 50, 50) and str(a.dtype) == "uint8", "the tile came back as {} {}".format(a.shape, a.dtype)
+        assert int(a.max()) > 0, "the tile is empty"
+        return "50 by 50 cells"
+
+    @check("NAIP", "USGS The National Map honors the rule that keeps one year: the same tile, and none of another year")
+    def _():
+        year = found.get("usgs_year")
+        assert year is not None, "no year to keep (the catalog check failed)"
+        plain = usgs.read_tile(26914, 585000.0, 4262000.0, 50, 50, 1.0)
+        usgs.keep_year(year)
+        kept = usgs.read_tile(26914, 585000.0, 4262000.0, 50, 50, 1.0)
+        usgs.keep_year(year - 40)
+        other = usgs.read_tile(26914, 585000.0, 4262000.0, 50, 50, 1.0)
+        usgs.only_year = None
+        assert (kept == plain).all(), "the tile of {} differs from the tile with no rule".format(year)
+        assert int(other.max()) == 0, "a year it does not hold came back with imagery in it"
+        return "the tile of {} is the plain tile; the tile of {} is empty".format(year, year - 40)
 
 
 # =============================================================================
@@ -397,6 +487,18 @@ PAGES = [
     ("PRISM", "https://prism.oregonstate.edu/terms/", (200,)),
     ("PRISM", "https://prism.oregonstate.edu/documents/PRISM_datasets.pdf", (200,)),
     ("PRISM", "https://prism.oregonstate.edu/documents/PRISM_downloads_web_service.pdf", (200,)),
+    ("NAIP", "https://planetarycomputer.microsoft.com/dataset/naip", (200,)),
+    ("NAIP", "https://planetarycomputer.microsoft.com/terms", (200,)),
+    ("NAIP", "https://planetarycomputer.microsoft.com/docs/concepts/sas/", (200,)),
+    ("NAIP", "https://naip-usdaonline.hub.arcgis.com/", (200,)),
+    ("NAIP", "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPPlus/ImageServer", (200,)),
+    ("NAIP", "https://www.fsa.usda.gov/Internet/FSA_File/fourband_info_sheet_2015.pdf", (200,)),
+    ("NAIP", "https://www.fisheries.noaa.gov/inport/item/57155", (200,)),
+    ("NAIP", "https://ntrs.nasa.gov/citations/19740022614", (200,)),
+    ("NAIP", "https://doi.org/10.3390/rs11161931", BROWSER_ONLY),
+    ("NAIP", "https://doi.org/10.1016/0034-4257(79)90013-0", BROWSER_ONLY),
+    ("NAIP", "https://doi.org/10.1080/01431169608948714", BROWSER_ONLY),
+    ("NAIP", "https://doi.org/10.1016/S0034-4257(96)00067-3", BROWSER_ONLY),
 ]
 
 

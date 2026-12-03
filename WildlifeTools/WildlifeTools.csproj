@@ -281,6 +281,10 @@
     <Content Include="Images\SummarizePRISMData_32.png" />
     <Content Include="DarkImages\SummarizePRISMData_16.png" />
     <Content Include="DarkImages\SummarizePRISMData_32.png" />
+    <Content Include="Images\NAIPImagery_16.png" />
+    <Content Include="Images\NAIPImagery_32.png" />
+    <Content Include="DarkImages\NAIPImagery_16.png" />
+    <Content Include="DarkImages\NAIPImagery_32.png" />
     <Content Include="Images\UnitConverter_16.png" />
     <Content Include="Images\UnitConverter_32.png" />
     <Content Include="DarkImages\UnitConverter_16.png" />

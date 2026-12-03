@@ -105,6 +105,7 @@ _HELP_PAGES = {
     "LoadBurnSeverityBundle": "data-tools/load-burn-severity-bundle.html",
     "PRISMClimateData": "data-tools/prism-climate-data.html",
     "SummarizePRISMData": "ecological-analysis/summarize-prism-data-for-features.html",
+    "NAIPImagery": "data-tools/naip-imagery.html",
     "MultiSunHillshade": "cartography/multi-sun-hillshade.html",
     "NormalizeExistingHSM": "corridor-designer-tools/normalize-existing-hsm.html",
     "PatchAnalysis": "corridor-designer-tools/patch-analysis.html",
@@ -221,6 +222,7 @@ import burn_severity  # noqa: E402
 import burn_severity_bundle  # noqa: E402
 import prism_climate  # noqa: E402
 import prism_summary  # noqa: E402
+import naip_imagery  # noqa: E402
 import tool_metadata  # noqa: E402
 import error_report   # noqa: E402
 
@@ -1154,7 +1156,7 @@ class Toolbox(object):
                       INaturalistObservations, MTBSBurnSeverity,
                       RAVGBurnSeverity, BAERBurnSeverity,
                       LoadBurnSeverityBundle, PRISMClimateData,
-                      SummarizePRISMData]
+                      SummarizePRISMData, NAIPImagery]
 
 
 class LoCoHStandard(object):
@@ -20955,6 +20957,354 @@ class SummarizePRISMData(object):
         except Exception:
             pass
         return
+
+
+class NAIPImagery(object):
+    """NAIP Imagery -- NAIP aerial imagery for a study area, as one
+    four-band raster cut to the area. See ``naip_imagery.run``."""
+
+    def __init__(self):
+        self.label = "NAIP Imagery"
+        self.description = (
+            "Gets aerial imagery of the National Agriculture Imagery "
+            "Program (NAIP) for a study area and writes it to one raster of "
+            "four bands (red, green, blue and near infrared), cut to the "
+            "study area. NAIP, of the USDA Farm Service Agency, photographs "
+            "the United States from the air, state by state, in cells of "
+            "1 m, 0.6 m or 0.3 m. The imagery is read from Microsoft's "
+            "Planetary Computer, which holds the years from 2010 on: the "
+            "tool reads only the cells of the study area, at their own "
+            "size, out of as many images as the area lies on, and puts them "
+            "together. Any of the years there can be chosen. USGS The "
+            "National Map can be chosen as a second source, for the one year "
+            "of imagery it holds of each place. NDVI and NDWI rasters can be "
+            "written as well. No "
+            "account is needed. Works at every license level.")
+        self.category = "Data Tools"
+        self.canRunInBackground = False
+
+    def getParameterInfo(self):
+        N = naip_imagery
+        study_area = arcpy.Parameter(
+            displayName="Study area features (points, lines or polygons; "
+                        "selection honored)",
+            name="study_area", datatype=["GPFeatureLayer", "DEFeatureClass"],
+            parameterType="Optional", direction="Input")
+        extent = arcpy.Parameter(
+            displayName="Or a rectangle as the study area",
+            name="extent", datatype="GPExtent", parameterType="Optional",
+            direction="Input")
+        source = arcpy.Parameter(
+            displayName="Source of the imagery", name="source",
+            datatype="GPString", parameterType="Required", direction="Input")
+        source.filter.type = "ValueList"
+        source.filter.list = list(N.SOURCES)
+        source.value = N.SOURCE_PC
+        year = arcpy.Parameter(
+            displayName="Year of the imagery", name="year",
+            datatype="GPString", parameterType="Required", direction="Input")
+        year.filter.type = "ValueList"
+        year.filter.list = [N.YEAR_NEWEST]
+        year.value = N.YEAR_NEWEST
+        out_raster = arcpy.Parameter(
+            displayName="Output imagery raster (four bands)",
+            name="out_raster", datatype="DERasterDataset",
+            parameterType="Required", direction="Output")
+        out_ndvi = arcpy.Parameter(
+            displayName="Output NDVI raster (optional)", name="out_ndvi",
+            datatype="DERasterDataset", parameterType="Optional",
+            direction="Output")
+        out_ndwi = arcpy.Parameter(
+            displayName="Output NDWI raster (optional)", name="out_ndwi",
+            datatype="DERasterDataset", parameterType="Optional",
+            direction="Output")
+        cell_size = arcpy.Parameter(
+            displayName="Cell size of the output in meters (empty for the "
+                        "imagery's own)",
+            name="cell_size", datatype="GPDouble", parameterType="Optional",
+            direction="Input")
+        margin = arcpy.Parameter(
+            displayName="Distance to add around the study area (meters)",
+            name="margin", datatype="GPDouble", parameterType="Optional",
+            direction="Input")
+        clip = arcpy.Parameter(
+            displayName="Set the cells outside the study area's polygons to "
+                        "NoData",
+            name="clip_to_polygons", datatype="GPBoolean",
+            parameterType="Optional", direction="Input")
+        clip.value = True
+        max_gb = arcpy.Parameter(
+            displayName="Largest output allowed (GB)", name="max_output_gb",
+            datatype="GPDouble", parameterType="Optional", direction="Input")
+        max_gb.value = N.DEFAULT_MAX_GB
+        for p in (cell_size, margin, clip, max_gb):
+            p.category = "Cells and limits"
+        year_out = arcpy.Parameter(
+            displayName="Year of the imagery written", name="imagery_year",
+            datatype="GPLong", parameterType="Derived", direction="Output")
+        return [study_area, extent, source, year, out_raster, out_ndvi,
+                out_ndwi, cell_size, margin, clip, max_gb, year_out]
+
+    def isLicensed(self):
+        return True
+
+    @staticmethod
+    def _box(P):
+        """The study area's rectangle in degrees, with the distance added
+        around it, or None when there is no study area yet or it cannot be
+        read. A layer of more than 2,000 features is taken as the rectangle
+        of all of them: the dialog must stay quick."""
+        N = naip_imagery
+        try:
+            sa, ex = P["study_area"], P["extent"]
+            if bool(sa.valueAsText) == bool(ex.valueAsText):
+                return None
+            m = P["margin"].value
+            m = float(m) if m is not None and float(m) > 0 else 0.0
+            if sa.valueAsText:
+                geoms, _polygons = N.study_area(
+                    sa.value or sa.valueAsText, None, most=2000)
+            else:
+                e = _extent_arg(ex)
+                if not isinstance(e, arcpy.Extent):
+                    return None
+                geoms, _polygons = N.study_area(None, e)
+            return N.lonlat_box(geoms, m)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _year_labels(years):
+        """The choices of the year list, newest first: the year, the size
+        of its cells, and how much of the study area's rectangle its images
+        lie on when that is not all of it."""
+        out = []
+        for y in sorted(years, reverse=True):
+            facts = years[y]
+            text = "{}: {:g} m cells".format(y, facts["gsd"])
+            share = facts.get("share")
+            if share is not None and share < 0.98:
+                text += ", about {:.0f}% of the study area's rectangle".format(
+                    100.0 * share)
+            out.append(text)
+        return out
+
+    @staticmethod
+    def _year_of(text):
+        """The year a choice of the year list stands for ("2023", from
+        "2023: 0.3 m cells"), or Newest. A script gives the year alone."""
+        text = (text or "").strip()
+        if text[:4].isdigit():
+            return text[:4]
+        if text.lower() in ("", naip_imagery.YEAR_NEWEST.lower()):
+            return naip_imagery.YEAR_NEWEST
+        return text
+
+    def _offer_years(self, parameters, P, drivers):
+        """Fills the year list from the catalog for the study area as it is
+        now. The catalog is asked once for a study area (the engine keeps
+        the answer), and only when the study area or the source has just
+        been set. When it cannot be asked the list is emptied, so that any
+        year can be typed: the run asks again and checks the year."""
+        N = naip_imagery
+        yr = P["year"]
+        given = (yr.valueAsText or "").strip()
+        choices = [N.YEAR_NEWEST]
+        if (P["source"].valueAsText or N.SOURCE_PC) != N.SOURCE_USGS:
+            box = self._box(P)
+            if box is not None:
+                try:
+                    years = N.years_at(box, N.SOURCE_PC, timeout=8)
+                except Exception:
+                    yr.filter.list = []
+                    return
+                choices += self._year_labels(years)
+        yr.filter.list = choices
+        same = [c for c in choices
+                if c.lower() == given.lower()
+                or (given[:4].isdigit() and c[:4] == given[:4])]
+        _keep_given_choice(parameters, yr, choices, same, drivers=drivers,
+                           fallback=N.YEAR_NEWEST)
+
+    def updateParameters(self, parameters):
+        P = {p.name: p for p in parameters}
+        drivers = (P["study_area"], P["extent"], P["source"])
+        if any(not d.hasBeenValidated for d in drivers):
+            try:
+                self._offer_years(parameters, P, drivers)
+            except Exception:
+                pass
+        outp = P["out_raster"]
+        if not outp.altered and not outp.valueAsText:
+            try:
+                where = _file_output_folder()
+                if where:
+                    outp.value = _unique_name("NAIP_imagery", where) + ".tif"
+            except Exception:
+                pass
+        return
+
+    def _size_notes(self, P):
+        """Before anything is read: how much of the study area the chosen
+        year covers, and how large the request is. From what the engine
+        remembers of the catalog's answer; nothing is asked here."""
+        N = naip_imagery
+        if (P["source"].valueAsText or N.SOURCE_PC) == N.SOURCE_USGS:
+            return
+        box = self._box(P)
+        if box is None:
+            return
+        years = N.years_known(box, N.SOURCE_PC)
+        if years is None:
+            return
+        area = P["study_area"] if P["study_area"].valueAsText else P["extent"]
+        if not years:
+            if not area.hasError():
+                area.setWarningMessage(
+                    "The Planetary Computer's catalog lists no NAIP imagery "
+                    "on this study area." + N.PlanetaryComputer.covers)
+            return
+        year = self._year_of(P["year"].valueAsText)
+        y = int(year) if year.isdigit() else max(years)
+        facts = years.get(y)
+        if facts is None:
+            return
+        share = facts.get("share")
+        if share is not None and share < 0.98 and not P["year"].hasError():
+            whole = [str(k) for k in sorted(years, reverse=True)
+                     if (years[k].get("share") or 0.0) >= 0.98]
+            P["year"].setWarningMessage(
+                "The imagery of {} lies on about {:.0f}% of the study area's "
+                "rectangle. The cells it does not cover will be NoData.{}"
+                .format(y, 100.0 * share,
+                        " Years whose imagery lies on all of it: {}.".format(
+                            ", ".join(whole)) if whole else ""))
+        cs = P["cell_size"].value
+        cell = float(cs) if cs is not None and float(cs) > 0 else facts["gsd"]
+        plan = N.rough_plan(box, cell)
+        ndvi = bool(P["out_ndvi"].valueAsText)
+        ndwi = bool(P["out_ndwi"].valueAsText)
+        size = N.raw_bytes(plan.cells, ndvi, ndwi)
+        g = P["max_output_gb"].value
+        limit = float(g) if g is not None and float(g) > 0 \
+            else N.DEFAULT_MAX_GB
+        service = N.PlanetaryComputer()
+        text = N.size_sentence(plan, facts["images"], service, ndvi, ndwi, y)
+        outp = P["out_raster"]
+        if outp.hasError():
+            return
+        if size > limit * 1024 ** 3:
+            outp.setWarningMessage(
+                text + " That is more than the largest output allowed "
+                "({:g} GB), so the tool will stop before reading anything. "
+                "Make the study area smaller, give a larger cell size (the "
+                "imagery's own is {:g} m), or raise the largest output "
+                "allowed.".format(limit, facts["gsd"]))
+        elif size >= 1024 ** 3 or N.seconds_for(
+                plan, facts["images"], service) >= 600:
+            outp.setWarningMessage(text)
+
+    def updateMessages(self, parameters):
+        N = naip_imagery
+        P = {p.name: p for p in parameters}
+        if P["study_area"].valueAsText and P["extent"].valueAsText:
+            P["extent"].setErrorMessage(
+                "Give a study area layer or a rectangle, not both.")
+        elif not P["study_area"].valueAsText and not P["extent"].valueAsText:
+            P["study_area"].setErrorMessage(
+                "Give a study area: a layer of points, lines or polygons, or "
+                "a rectangle. The tool reads the imagery that lies on it.")
+        named = {}
+        for name, what in (("out_raster", "output raster"),
+                           ("out_ndvi", "NDVI raster"),
+                           ("out_ndwi", "NDWI raster")):
+            text = (P[name].valueAsText or "").strip()
+            if not text:
+                continue
+            why = N.check_output(text, what)
+            key = os.path.normcase(
+                mahalanobis.resolve_raster_output(text, None))
+            if not why and key in named:
+                why = ("The {} and the {} must have names of their "
+                       "own.".format(named[key], what))
+            if why:
+                P[name].setErrorMessage(why)
+            named.setdefault(key, what)
+        v = P["cell_size"].value
+        if v is not None and float(v) <= 0:
+            P["cell_size"].setErrorMessage(
+                "Give a cell size in meters greater than zero, or leave the "
+                "box empty for the imagery's own cells.")
+        v = P["margin"].value
+        if v is not None and float(v) < 0:
+            P["margin"].setErrorMessage(
+                "Give a distance in meters of zero or more.")
+        g = P["max_output_gb"].value
+        if g is not None and float(g) <= 0:
+            P["max_output_gb"].setErrorMessage(
+                "Give a number of gigabytes greater than zero.")
+        try:
+            self._size_notes(P)
+        except Exception:
+            pass
+        return
+
+    def execute(self, parameters, messages):
+        P = {p.name: p for p in parameters}
+        try:
+            _scripting_hint(messages, type(self).__name__)
+            importlib.reload(gbif_occurrences)
+            importlib.reload(naip_imagery)
+            N = naip_imagery
+            layer = None
+            area_words = None
+            sa = P["study_area"]
+            if sa.valueAsText:
+                layer = sa.value or sa.valueAsText
+                area_words = "the features of " + os.path.basename(
+                    str(sa.valueAsText))
+            ext = None
+            if P["extent"].valueAsText:
+                ext = _extent_arg(P["extent"])
+                if not isinstance(ext, arcpy.Extent):
+                    raise N.NaipError("The rectangle could not be read.")
+                area_words = "a rectangle"
+            if layer is not None and ext is not None:
+                raise N.NaipError(
+                    "Give a study area layer or a rectangle, not both.")
+            out = N.run(
+                P["out_raster"].valueAsText, study_area_layer=layer,
+                extent=ext, year=self._year_of(P["year"].valueAsText),
+                source=P["source"].valueAsText or N.SOURCE_PC,
+                cell_size=P["cell_size"].value, margin=P["margin"].value,
+                clip_to_polygons=P["clip_to_polygons"].value is not False,
+                out_ndvi=P["out_ndvi"].valueAsText or None,
+                out_ndwi=P["out_ndwi"].valueAsText or None,
+                max_gb=P["max_output_gb"].value, messages=messages,
+                area_words=area_words)
+            # the rasters as they were written (a name given no extension
+            # in a folder is a GeoTIFF), so that the map gets the real ones
+            for key, name in (("image", "out_raster"), ("ndvi", "out_ndvi"),
+                              ("ndwi", "out_ndwi")):
+                path = (out.get("paths") or {}).get(key)
+                if path and path != P[name].valueAsText:
+                    try:
+                        P[name].value = path
+                    except Exception:
+                        pass
+            P["imagery_year"].value = int(out["year"])
+        except naip_imagery.Cancelled:
+            messages.addWarningMessage(
+                "Cancelled. No raster was written.")
+        except naip_imagery.NaipError as e:
+            # a failure the user can act on: an error message and a clean
+            # return fail the tool without a traceback
+            messages.addErrorMessage(str(e))
+        except arcpy.ExecuteError as e:
+            messages.addErrorMessage(str(e) or arcpy.GetMessages(2))
+        except Exception:
+            importlib.reload(error_report)
+            error_report.report(messages, self.label, parameters)
 
 
 # Every tool of the toolbox checks where it is asked to write

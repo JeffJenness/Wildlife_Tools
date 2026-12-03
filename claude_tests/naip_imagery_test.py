@@ -1,0 +1,1292 @@
+# Wildlife and Forestry Tools for ArcGIS Pro
+# Copyright (C) 2000-2026 Jeff Jenness, Jenness Enterprises, Flagstaff, Arizona
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version, together with the additional terms
+# in LICENSE-ADDITIONAL-TERMS.md (preservation of the Lois Engelman
+# Memorial Award notice, marking of modified versions, use of names,
+# and an additional permission to link with ArcGIS Pro).
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""NAIP Imagery (naip_imagery.py). Nothing here touches the Planetary Computer or The National Map. The
+images are made up: every cell's four values say which image it is from and where on the ground it lies, so
+the right answer for any output cell is known beforehand. They are handed to the engine by a stand-in
+source of files on this computer, and the engine's own web code (the catalog, the token, the image service)
+is run against a web server on this computer (stand_in_service.py). The whole suite runs inside the guard
+that notices any attempt to reach another computer.
+
+Whether the real services still answer in the form written out here is asked by
+DevScripts/check_online_sources.py, monthly and before each release.
+
+Run with Pro's Python:
+  "C:\\Program Files\\ArcGIS\\Pro\\bin\\Python\\envs\\arcgispro-py3\\python.exe" naip_imagery_test.py
+"""
+import datetime
+import json
+import math
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+import numpy as np
+from osgeo import gdal, ogr, osr
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "WildlifeTools", "Toolboxes"))
+sys.path.insert(0, HERE)
+from stand_in_service import StandIn, no_internet, pointed  # noqa: E402
+
+guard = no_internet()
+import naip_imagery as N  # noqa: E402
+
+gdal.UseExceptions()
+passed = failed = 0
+
+
+def check(name, ok, detail=""):
+    global passed, failed
+    if ok:
+        passed += 1
+    else:
+        failed += 1
+        print("FAIL  %s  %s" % (name, detail))
+
+
+def raises(name, kind, fn, has=None, lacks=None):
+    try:
+        fn()
+        check(name, False, "nothing was raised")
+        return ""
+    except kind as e:
+        text = str(e)
+        check(name, (has is None or has in text) and (lacks is None or lacks not in text), text[:260])
+        return text
+
+
+class Msgs:
+    def __init__(self):
+        self.lines = []
+
+    def addMessage(self, text):
+        self.lines.append(("message", str(text)))
+
+    def addWarningMessage(self, text):
+        self.lines.append(("warning", str(text)))
+
+    def addErrorMessage(self, text):
+        self.lines.append(("error", str(text)))
+
+    def all(self, kind=None):
+        return " | ".join(t for k, t in self.lines if kind in (None, k))
+
+
+work = tempfile.mkdtemp(prefix="naip_test_")
+
+
+# ---- where the made-up images lie -------------------------------------------------------------------------
+# On the line between UTM zones 14 and 15 (96 degrees west), at 38.5 north: A and B in zone 14 just west of
+# it (B reaches 50 m past it, as real images do), C in zone 15 across it, D an older and coarser year.
+def to(epsg_from, epsg_to, x, y):
+    a, b = osr.SpatialReference(), osr.SpatialReference()
+    a.ImportFromEPSG(epsg_from)
+    b.ImportFromEPSG(epsg_to)
+    a.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    b.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    return osr.CoordinateTransformation(a, b).TransformPoint(x, y)[:2]
+
+
+PX, PY = (int(round(v)) for v in to(4269, 26914, -96.0, 38.5))
+QX, QY = (int(round(v)) for v in to(4269, 26915, -96.0, 38.5))
+XA, Y0 = PX - 1250, PY - 300
+
+
+def cells(x0, y1, cols, rows, cell, const):
+    """The four bands of a rectangle: band 1 from the cell's easting, band 2 from its northing, band 3 the
+    image's own number, band 4 from both. Never 0 in all four, never 255."""
+    ix = np.round(x0 + np.arange(cols) * cell).astype(np.int64)
+    iy = np.round(y1 - (np.arange(rows) + 1) * cell).astype(np.int64)
+    a = np.empty((4, rows, cols), np.uint8)
+    a[0] = np.broadcast_to((ix % 251)[None, :], (rows, cols))
+    a[1] = np.broadcast_to((iy % 241)[:, None], (rows, cols))
+    a[2] = const
+    a[3] = ((ix[None, :] + 2 * iy[:, None]) % 239) + 10
+    return a
+
+
+def wkt(epsg):
+    sr = osr.SpatialReference()
+    sr.ImportFromEPSG(epsg)
+    return sr.ExportToWkt()
+
+
+PLAIN = ["TILED=YES", "COMPRESS=DEFLATE", "PHOTOMETRIC=RGB", "ALPHA=NO"]   # as the real images: band 4 is a band
+
+
+def make_image(name, epsg, x0, y1, cols, rows, cell, const, year, day, zero=None, options=PLAIN, bands=4, nodata=None,
+               collar=0):
+    a = cells(x0, y1, cols, rows, cell, const)[:bands]
+    if zero:                                                   # dark cells: 0 in all four bands, and still imagery
+        zx0, zy0, zx1, zy1 = zero
+        a[:, int((y1 - zy1) / cell):int((y1 - zy0) / cell), int((zx0 - x0) / cell):int((zx1 - x0) / cell)] = 0
+    path = os.path.join(work, "images", name + ".tif")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if collar:
+        gdal.SetConfigOption("GDAL_TIFF_INTERNAL_MASK", "YES")
+    ds = gdal.GetDriverByName("GTiff").Create(path, cols, rows, bands, gdal.GDT_Byte, options)
+    ds.SetGeoTransform((x0, cell, 0, y1, 0, -cell))
+    ds.SetProjection(wkt(epsg))
+    if nodata is not None:
+        for i in range(bands):
+            ds.GetRasterBand(i + 1).SetNoDataValue(nodata)
+    ds.WriteArray(a)
+    if collar:                                                 # a mask of the file's own: its edge is not imagery
+        ds.CreateMaskBand(gdal.GMF_PER_DATASET)
+        m = np.zeros((rows, cols), np.uint8)
+        m[collar:rows - collar, collar:cols - collar] = 255
+        ds.GetRasterBand(1).GetMaskBand().WriteArray(m)
+    ds = None
+    gdal.SetConfigOption("GDAL_TIFF_INTERNAL_MASK", None)
+    box = (x0, y1 - rows * cell, x0 + cols * cell, y1)
+    corners = [to(epsg, 4269, x, y) for x in (box[0], box[2]) for y in (box[1], box[3])]
+    lonlat = (min(c[0] for c in corners), min(c[1] for c in corners), max(c[0] for c in corners),
+              max(c[1] for c in corners))
+    return N.Image(name, year, day, "ks", cell, epsg, box, lonlat, path)
+
+
+ZERO = (XA + 230, Y0 + 200, XA + 290, Y0 + 240)
+A = make_image("m_a", 26914, XA, Y0 + 600, 700, 600, 1.0, 10, 2023, "2023-07-01", zero=ZERO)
+B = make_image("m_b", 26914, XA + 600, Y0 + 650, 700, 600, 1.0, 20, 2023, "2023-07-20")
+C = make_image("m_c", 26915, QX - 100, QY + 400, 700, 700, 1.0, 30, 2023, "2023-08-01")
+D = make_image("m_d", 26914, XA, Y0 + 600, 350, 300, 2.0, 40, 2021, "2021-06-15")
+SCRUB = N.PlanetaryComputer().scrub
+
+
+class Local(object):
+    """A source of the made-up images: what ``build`` and ``run`` ask of any source."""
+    name = "the test's own files"
+    words = "the test's own files"
+    rate = 1.0e7
+
+    def __init__(self, images, loose=False):
+        self.images, self.loose = list(images), loose
+        self.searches, self.paths, self.renew_at, self._asked = [], 0, None, 0
+
+    def search(self, box, year=None, cancelled=None, most_pages=None, timeout=None):
+        self.searches.append((tuple(box), year))
+        w, s, e, n = box
+        got = [im for im in self.images
+               if (self.loose or (im.lonlat[0] <= e and im.lonlat[2] >= w and im.lonlat[1] <= n and im.lonlat[3] >= s))
+               and (year is None or im.year == int(year))]
+        return got, True
+
+    def path(self, image):
+        self.paths += 1
+        return image.href
+
+    def renewed(self):
+        self._asked += 1
+        return self.renew_at is not None and self._asked == self.renew_at
+
+    def scrub(self, text):
+        return SCRUB(text)
+
+
+def truth(plan, images):
+    """What the plan's cells must hold: the images pasted in the order of their days, the later on top."""
+    vals = np.zeros((4, plan.rows, plan.cols), np.uint8)
+    valid = np.zeros((plan.rows, plan.cols), bool)
+    for im in sorted(images, key=lambda i: (i.day, i.id)):
+        ds = gdal.Open(im.href)
+        a = ds.ReadAsArray()
+        ds = None
+        c0 = int(round((im.box[0] - plan.x0) / plan.cell))
+        r0 = int(round((plan.y1 - im.box[3]) / plan.cell))
+        rows, cols = a.shape[1:]
+        pc0, pr0, pc1, pr1 = max(c0, 0), max(r0, 0), min(c0 + cols, plan.cols), min(r0 + rows, plan.rows)
+        if pc1 > pc0 and pr1 > pr0:
+            vals[:, pr0:pr1, pc0:pc1] = a[:, pr0 - r0:pr1 - r0, pc0 - c0:pc1 - c0]
+            valid[pr0:pr1, pc0:pc1] = True
+    return vals, valid
+
+
+def zone_of(ds):
+    """The UTM zone a file is in, as "26914". (Pro's GDAL writes a GeoTIFF's coordinate system in Esri's own
+    form, which reads back without its EPSG number: so the system is compared, not its number.)"""
+    sr = ds.GetSpatialRef()
+    for epsg in (26914, 26915):
+        ref = osr.SpatialReference()
+        ref.ImportFromEPSG(epsg)
+        if sr is not None and sr.IsSame(ref):
+            return str(epsg)
+    return None
+
+
+def read(path):
+    ds = gdal.Open(path)
+    a = ds.ReadAsArray()
+    b = ds.GetRasterBand(1)
+    info = {"mask": b.GetMaskBand().ReadAsArray() > 0, "flags": b.GetMaskFlags(), "nodata": b.GetNoDataValue(),
+            "gt": ds.GetGeoTransform(), "epsg": zone_of(ds),
+            "names": [ds.GetRasterBand(i + 1).GetDescription() for i in range(ds.RasterCount)],
+            "stats": [ds.GetRasterBand(i + 1).GetStatistics(0, 0) for i in range(ds.RasterCount)],
+            "hist": [ds.GetRasterBand(i + 1).GetDefaultHistogram(force=0) for i in range(ds.RasterCount)]}
+    ds = None
+    return a, info
+
+
+def out_path(name):
+    folder = os.path.join(work, "out")
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, name)
+
+
+def polygon_wkb(points):
+    ring = ogr.Geometry(ogr.wkbLinearRing)
+    for x, y in points:
+        ring.AddPoint_2D(x, y)
+    ring.CloseRings()
+    poly = ogr.Geometry(ogr.wkbPolygon)
+    poly.AddGeometry(ring)
+    return bytes(poly.ExportToWkb())
+
+
+def inside_triangle(plan, tri):
+    """The cells of a plan whose CENTERS lie in a triangle, by the sides' own arithmetic."""
+    xc = (plan.x0 + (np.arange(plan.cols) + 0.5) * plan.cell)[None, :]
+    yc = (plan.y1 - (np.arange(plan.rows) + 0.5) * plan.cell)[:, None]
+    signs = []
+    for i in range(3):
+        (x1, y1), (x2, y2) = tri[i], tri[(i + 1) % 3]
+        signs.append((x2 - x1) * (yc - y1) - (y2 - y1) * (xc - x1) > 0)
+    return (signs[0] == signs[1]) & (signs[1] == signs[2])
+
+
+TRI = [(XA + 100.3, Y0 + 100.2), (XA + 900.7, Y0 + 150.4), (XA + 400.1, Y0 + 520.6)]
+TRI_AREA = abs(sum(TRI[i][0] * TRI[(i + 1) % 3][1] - TRI[(i + 1) % 3][0] * TRI[i][1] for i in range(3))) / 2.0
+TRI_EDGE = sum(math.hypot(TRI[i][0] - TRI[(i + 1) % 3][0], TRI[i][1] - TRI[(i + 1) % 3][1]) for i in range(3))
+
+# ---- small arithmetic ------------------------------------------------------------------------------------
+check("the UTM zone of a longitude: Kansas, both sides of 96 west, Hawaii, Puerto Rico",
+      [N.utm_epsg(v) for v in (-98.0, -96.0001, -95.9999, -155.5, -66.2, -65.9)] == [26914, 26914, 26915, 26905, 26919, 26920],
+      [N.utm_epsg(v) for v in (-98.0, -96.0001, -95.9999, -155.5, -66.2, -65.9)])
+p = N.plan_for((1000.4, 2000.4, 1010.2, 2005.7), 26914, 0.6, (1000.0, 2010.0))
+check("a plan's cells are whole cells away from an image's corner, and hold the rectangle",
+      (round(p.x0, 6), round(p.y1, 6), p.cols, p.rows) == (1000.0, 2005.8, 17, 9)
+      and p.bounds[0] <= 1000.4 and p.bounds[1] <= 2000.4 and p.bounds[2] >= 1010.2 and p.bounds[3] >= 2005.7,
+      (vars(p), p.bounds))
+check("the size before compression: four bytes a cell, and four more for each index",
+      (N.raw_bytes(1000), N.raw_bytes(1000, True), N.raw_bytes(1000, True, True)) == (4000, 8000, 12000))
+words = N.size_sentence(N.Plan(26914, 0.6, 0, 0, 12000, 9000), 6, N.PlanetaryComputer(), True, False, 2023)
+check("what a request asks for, in words: the images, the cells, the size and the time",
+      "6 images of 2023" in words and "12,000 by 9,000 cells of 0.6 m" in words and "108,000,000 cells" in words
+      and "824.0 MB" in words and "84 seconds" in words, words)
+small = N.size_sentence(N.Plan(26914, 0.6, 0, 0, 300, 200), 4, N.PlanetaryComputer(), False, False, 2023)
+check("... and a small request is given the time its images take to open, not 'about 1 seconds'",
+      "about 5 seconds" in small and "1 seconds" not in small
+      and abs(N.seconds_for(N.Plan(26914, 0.6, 0, 0, 12000, 9000), 6, N.PlanetaryComputer()) - (108e6 / N.RATE_PC + 2.0 + 0.8 * 6)) < 1e-6
+      and abs(N.seconds_for(N.Plan(26914, 0.6, 0, 0, 1000, 1000), 0, N.NationalMap()) - (1e6 / N.RATE_USGS + 12.0)) < 1e-6, small)
+box_ = (-98.02, 38.48, -97.96, 38.52)
+check("what the dialog remembers of the catalog: nothing until it was asked, and nothing is asked to find that out",
+      N.years_known(box_) is None and N.years_known(box_, N.SOURCE_USGS) is None)
+
+
+def stac_item(id_, year, day, form="code", epsg=26914, href="https://example.blob/naip/x.tif", gsd=0.6, drop=()):
+    props = {"datetime": day + "T16:00:00Z", "gsd": gsd, "naip:year": str(year), "naip:state": "ks",
+             "proj:bbox": [584000.0, 4259000.0, 590000.0, 4266500.0],
+             "proj:transform": [0.6, 0.0, 584000.0, 0.0, -0.6, 4266500.0]}
+    if form == "code":
+        props["proj:code"] = "EPSG:%d" % epsg
+    elif form == "epsg":
+        props["proj:epsg"] = epsg
+    item = {"id": id_, "bbox": [-98.03, 38.47, -97.96, 38.54], "properties": props,
+            "assets": {"image": {"href": href}}}
+    for key in drop:
+        if key in props:
+            del props[key]
+        elif key == "href":
+            item["assets"] = {}
+    return item
+
+
+i1, i2 = N.image_from_item(stac_item("a", 2025, "2025-05-12")), N.image_from_item(stac_item("b", 2019, "2019-07-01", "epsg"))
+check("an image of the catalog, with its zone written the new way (proj:code) and the old (proj:epsg)",
+      (i1.epsg, i1.year, i1.day, i1.gsd, i1.box, i1.state) == (26914, 2025, "2025-05-12", 0.6,
+                                                               (584000.0, 4259000.0, 590000.0, 4266500.0), "ks")
+      and i2.epsg == 26914 and i2.year == 2019, (vars(i1) if hasattr(i1, "__dict__") else i1.epsg, i2.epsg))
+check("an image with no cell size takes it from its transform; one with no zone, rectangle or file is left out",
+      N.image_from_item(stac_item("c", 2021, "2021-06-01", gsd=None)).gsd == 0.6
+      and N.image_from_item(stac_item("d", 2021, "2021-06-01", form="none")) is None
+      and N.image_from_item(stac_item("e", 2021, "2021-06-01", drop=("proj:bbox",))) is None
+      and N.image_from_item(stac_item("f", 2021, "2021-06-01", drop=("href",))) is None
+      and N.image_from_item(stac_item("h", 2017, "2017-06-01", gsd=0.5999999999999955)).gsd == 0.6
+      and N.image_from_item({"id": "g"}) is None)
+ys = N.years_of([A, B, C, D])
+check("the years of a list of images: how many, the finest cells, the days flown",
+      sorted(ys) == [2021, 2023] and ys[2023]["images"] == 3 and ys[2023]["gsd"] == 1.0
+      and ys[2023]["days"] == ["2023-07-01", "2023-08-01"] and ys[2021]["gsd"] == 2.0, ys)
+sh = N.shares([A, D], (A.lonlat[0], A.lonlat[1], A.lonlat[0] + 2 * (A.lonlat[2] - A.lonlat[0]), A.lonlat[3]))
+check("about how much of a rectangle each year's images lie on (half, here)",
+      abs(sh[2023] - 0.5) < 0.03 and abs(sh[2021] - 0.5) < 0.03, sh)
+
+# ---- build: the images' own cells ------------------------------------------------------------------------
+src = Local([A, B])
+plan1 = N.plan_for((XA + 50.3, Y0 + 20.2, XA + 1249.6, Y0 + 640.7), 26914, 1.0, (A.box[0], A.box[3]))
+want, there = truth(plan1, [A, B])
+steps = []
+got = N.build(out_path("own.tif"), plan1, src, [A, B], step=lambda d, t, label: steps.append((d, t, label)))
+a, info = read(out_path("own.tif"))
+check("own cells: the plan is 1,200 by 621 cells on the images' grid, and nothing is resampled",
+      (plan1.cols, plan1.rows, plan1.x0, plan1.y1) == (1200, 621, XA + 50, Y0 + 641)
+      and got["methods"] == ["own"] and got["shift"] == 0.0, (vars(plan1), got["methods"]))
+check("own cells: every cell an image covers holds that image's own values",
+      np.array_equal(a[:, there], want[:, there]), int((a != want)[:, there].sum()))
+check("own cells: the cells no image covers are NoData by the file's own mask, and no value means NoData",
+      np.array_equal(info["mask"], there) and info["flags"] == gdal.GMF_PER_DATASET and info["nodata"] is None
+      and 0 < int((~there).sum()) < plan1.cells, (info["flags"], info["nodata"], int((info["mask"] != there).sum())))
+check("own cells: where two images overlap the later one lies on top",
+      set(np.unique(a[2][:, 560:640][there[:, 560:640]])) == {10, 20}
+      and (a[2][100:500, 551:650] == 20).all() and (a[2][100:500, 450:550] == 10).all(),
+      np.unique(a[2][100:500, 540:660]))
+zr0, zc0 = int(plan1.y1 - ZERO[3]), int(ZERO[0] - plan1.x0)
+check("own cells: dark cells (0 in all four bands) are values, not NoData",
+      (a[:, zr0:zr0 + 40, zc0:zc0 + 60] == 0).all() and info["mask"][zr0:zr0 + 40, zc0:zc0 + 60].all())
+check("own cells: the count of cells wanted and of cells with imagery",
+      got["wanted"] == plan1.cells and got["with_imagery"] == int(there.sum()), (got["wanted"], got["with_imagery"]))
+check("own cells: the georeference, the zone and the bands' names",
+      info["gt"] == (XA + 50.0, 1.0, 0.0, Y0 + 641.0, 0.0, -1.0) and info["epsg"] == "26914"
+      and info["names"] == ["Red", "Green", "Blue", "NearInfrared"], (info["gt"], info["epsg"], info["names"]))
+ok = True
+for i in range(4):
+    v = want[i][there].astype(np.float64)
+    mn, mx, mean, std = info["stats"][i]
+    ok = ok and (mn, mx) == (v.min(), v.max()) and abs(mean - v.mean()) < 1e-9 and abs(std - v.std()) < 1e-9
+    ok = ok and sum(info["hist"][i][3]) == v.size and info["hist"][i][3][int(v.max())] == int((v == v.max()).sum())
+check("own cells: each band's statistics and histogram are those of the cells with imagery", ok, info["stats"])
+check("own cells: one strip, and progress said so", steps and steps[-1][:2] == (1, 1), steps)
+
+with pointed(N, STRIP_CELLS=1200 * 256):
+    steps = []
+    got3 = N.build(out_path("strips.tif"), plan1, src, [A, B], step=lambda d, t, label: steps.append((d, t, label)))
+a3, info3 = read(out_path("strips.tif"))
+check("read in three strips the result is the same, cell for cell, and so are the statistics",
+      [s[:2] for s in steps] == [(1, 3), (2, 3), (3, 3)] and np.array_equal(a3, a) and np.array_equal(info3["mask"], there)
+      and info3["stats"] == info["stats"] and "about" in steps[1][2], [s[:2] for s in steps])
+
+# ---- build: cut to polygons, and the indices ----------------------------------------------------------------
+tri_in = inside_triangle(plan1, TRI)
+got = N.build(out_path("tri.tif"), plan1, src, [A, B], [polygon_wkb(TRI)], 0.0, out_path("tri_ndvi.tif"),
+              out_path("tri_ndwi.tif"))
+a, info = read(out_path("tri.tif"))
+keep = tri_in & there
+check("cut to a polygon: a cell is kept when its CENTER lies in the polygon",
+      int((info["mask"] != keep).sum()) <= 3 and abs(got["wanted"] - int(tri_in.sum())) <= 3
+      and abs(int(tri_in.sum()) - TRI_AREA) < 0.005 * TRI_AREA,
+      (int((info["mask"] != keep).sum()), got["wanted"], int(tri_in.sum()), TRI_AREA))
+both = info["mask"] & keep
+check("cut to a polygon: the cells kept hold the images' values, dark cells among them; the rest hold 0 under the mask",
+      np.array_equal(a[:, both], want[:, both]) and (a[:, ~info["mask"]] == 0).all()
+      and info["mask"][zr0:zr0 + 40, zc0:zc0 + 60].all())
+
+
+def index_truth(top, bottom_other, valid):
+    fa, fb = top.astype(np.float32), bottom_other.astype(np.float32)
+    okay = valid & ((fa + fb) > 0)
+    out = np.full(top.shape, np.float32(-9999.0), np.float32)
+    out[okay] = (fa[okay] - fb[okay]) / (fa[okay] + fb[okay])
+    return out, okay
+
+
+for name, top, other, key in (("NDVI", 3, 0, "ndvi"), ("NDWI", 1, 3, "ndwi")):
+    ds = gdal.Open(out_path("tri_%s.tif" % key))
+    b = ds.GetRasterBand(1)
+    x = b.ReadAsArray()
+    nd, st, kind = b.GetNoDataValue(), b.GetStatistics(0, 0), gdal.GetDataTypeName(b.DataType)
+    ds = None
+    t, okay = index_truth(a[top], a[other], info["mask"])
+    check("%s: (%s) by the formula, as 32-bit numbers from -1 to 1" % (name, "NIR - Red) / (NIR + Red" if key == "ndvi"
+                                                                         else "Green - NIR) / (Green + NIR"),
+          kind == "Float32" and np.allclose(x, t, atol=1e-6) and x[okay].min() >= -1 and x[okay].max() <= 1,
+          (kind, float(np.abs(x - t).max())))
+    check("%s: NoData (-9999) outside the polygon and where both bands are 0; statistics of the rest" % name,
+          nd == -9999.0 and (x[~info["mask"]] == -9999.0).all() and (x[zr0:zr0 + 40, zc0:zc0 + 60] == -9999.0).all()
+          and abs(st[2] - float(t[okay].astype(np.float64).mean())) < 1e-6 and abs(st[0] - float(t[okay].min())) < 1e-6
+          and got[key + "_stats"]["count"] == int(okay.sum()), (nd, st, got[key + "_stats"]))
+
+got = N.build(out_path("tri25.tif"), plan1, src, [A, B], [polygon_wkb(TRI)], 25.0)
+grown = TRI_AREA + TRI_EDGE * 25.0 + math.pi * 25.0 ** 2
+check("cut to a polygon with a distance added around it: the cells within that distance are kept too",
+      abs(got["with_imagery"] - grown) < 0.005 * grown and got["wanted"] == got["with_imagery"],
+      (got["with_imagery"], grown))
+raises("cut to polygons, and none of them has a shape: an error", N.NaipError,
+       lambda: N.build(out_path("none.tif"), plan1, src, [A, B], [bytes(ogr.Geometry(ogr.wkbPolygon).ExportToWkb())]),
+       "no polygons")
+check("... and nothing was written", not os.path.exists(out_path("none.tif")))
+
+# ---- build: other cell sizes --------------------------------------------------------------------------------
+plan4 = N.plan_for((XA + 100, Y0 + 100, XA + 500, Y0 + 500), 26914, 4.0)
+got = N.build(out_path("four.tif"), plan4, src, [A, B])
+a4, info4 = read(out_path("four.tif"))
+fine, _t = truth(N.Plan(26914, 1.0, plan4.x0, plan4.y1, plan4.cols * 4, plan4.rows * 4), [A, B])
+mean4 = fine.reshape(4, plan4.rows, 4, plan4.cols, 4).astype(np.float64).mean(axis=(2, 4))
+check("cells of 4 m from images of 1 m: each cell is the mean of the sixteen it covers",
+      got["methods"] == ["average"] and info4["mask"].all() and float(np.abs(a4 - mean4).max()) <= 1.0,
+      (got["methods"], float(np.abs(a4 - mean4).max())))
+half = N.Plan(26914, 1.0, XA + 100.5, Y0 + 300.5, 50, 50)
+got = N.build(out_path("half.tif"), half, src, [A, B])
+ah, infoh = read(out_path("half.tif"))
+wh, _th = truth(half, [A])
+check("cells of the images' size that lie half a cell off the images': the values are kept, moved by half a cell",
+      got["methods"] == ["moved"] and got["shift"] == 0.5 and np.array_equal(ah, wh) and infoh["mask"].all(),
+      (got["methods"], got["shift"]))
+fine_plan = N.Plan(26914, 0.5, XA + 100.0, Y0 + 300.0, 80, 60)
+got = N.build(out_path("fine.tif"), fine_plan, src, [A, B])
+af, infof = read(out_path("fine.tif"))
+check("cells finer than the images' are interpolated, and said to be",
+      got["methods"] == ["bilinear"] and (af[2] == 10).all() and infof["mask"].all()
+      and float(np.abs(af[0].astype(float) - ((fine_plan.x0 + (np.arange(80) + 0.5) * 0.5 - 0.5) % 251)[None, :]).max()) <= 1.0,
+      got["methods"])
+
+# ---- build: files that are not as the sample was -----------------------------------------------------------------
+# The images measured have four plain bands, no NoData value and no mask. A file may differ: GDAL itself calls
+# the fourth band of a four-band 8-bit file "alpha" unless told otherwise, and a file may declare a NoData value.
+# Neither may turn a dark cell or a cell of no near infrared into "no imagery". A mask of the file's own is the
+# one thing that does.
+OZ = (XA + 40, Y0 + 140, XA + 80, Y0 + 170)                    # dark cells in each of the odd files
+E = make_image("m_e", 26914, XA, Y0 + 300, 300, 200, 1.0, 50, 2020, "2020-07-01", zero=OZ,
+               options=["TILED=YES", "COMPRESS=DEFLATE"])
+F = make_image("m_f", 26914, XA, Y0 + 300, 300, 200, 1.0, 60, 2019, "2019-07-01", zero=OZ, nodata=0)
+G = make_image("m_g", 26914, XA, Y0 + 300, 300, 200, 1.0, 70, 2023, "2023-09-01", zero=OZ, collar=20)
+H3 = make_image("m_h", 26914, XA, Y0 + 300, 300, 200, 1.0, 80, 2018, "2018-07-01", bands=3,
+                options=["TILED=YES", "COMPRESS=DEFLATE"])
+_e, _f, _g, _a = (gdal.Open(im.href) for im in (E, F, G, A))
+check("(the test's own files: one calls its fourth band transparency, one declares 0 as NoData, one has a mask)",
+      _e.GetRasterBand(4).GetColorInterpretation() == gdal.GCI_AlphaBand
+      and _f.GetRasterBand(1).GetNoDataValue() == 0
+      and _g.GetRasterBand(1).GetMaskFlags() == gdal.GMF_PER_DATASET
+      and _a.GetRasterBand(1).GetMaskFlags() == gdal.GMF_ALL_VALID,
+      (_e.GetRasterBand(4).GetColorInterpretation(), _f.GetRasterBand(1).GetNoDataValue(),
+       _g.GetRasterBand(1).GetMaskFlags(), _a.GetRasterBand(1).GetMaskFlags()))
+_e = _f = _g = _a = None
+odd_plan = N.Plan(26914, 1.0, XA - 10, Y0 + 310, 320, 220)
+odd4 = N.Plan(26914, 4.0, XA - 12, Y0 + 312, 81, 56)
+for im, label in ((E, "a fourth band called transparency"), (F, "0 declared as NoData")):
+    w_o, t_o = truth(odd_plan, [im])
+    got = N.build(out_path("odd_%s.tif" % im.id), odd_plan, Local([im]), [im])
+    ao, io = read(out_path("odd_%s.tif" % im.id))
+    check("a file with %s: all four bands are values, the dark cells too, and every cell of it is imagery" % label,
+          np.array_equal(ao, w_o) and np.array_equal(io["mask"], t_o) and got["methods"] == ["own"]
+          and (ao[:, 140:170, 50:90] == 0).all() and io["mask"][140:170, 50:90].all(), int((ao != w_o).sum()))
+    got = N.build(out_path("odd4_%s.tif" % im.id), odd4, Local([im]), [im])
+    ao, io = read(out_path("odd4_%s.tif" % im.id))
+    check("... and the same when its cells are averaged to larger ones",
+          got["methods"] == ["average"] and (ao[:, 36:42, 14:22] == 0).all() and io["mask"][36:42, 14:22].all()
+          and (ao[2][io["mask"]][ao[3][io["mask"]] > 0] == im.gsd * 0 + (50 if im is E else 60)).mean() > 0.9
+          and int(io["mask"].sum()) in range(74 * 49, 77 * 52), (got["methods"], int(io["mask"].sum())))
+w_g, t_g = truth(odd_plan, [G])
+inner = np.zeros_like(t_g)
+inner[30:190, 30:290] = True
+got = N.build(out_path("odd_g.tif"), odd_plan, Local([G]), [G])
+ag, ig = read(out_path("odd_g.tif"))
+check("a file with a mask of its own: the cells its mask leaves out are not imagery, the others are, dark ones too",
+      np.array_equal(ig["mask"], inner) and np.array_equal(ag[:, inner], w_g[:, inner]) and ig["mask"][140:170, 50:90].all(),
+      int((ig["mask"] != inner).sum()))
+got = N.build(out_path("odd_ga.tif"), odd_plan, Local([A, G]), [A, G])
+aga, iga = read(out_path("odd_ga.tif"))
+w_a, t_a = truth(odd_plan, [A])
+check("... and an earlier image shows through where the later one's mask leaves cells out",
+      np.array_equal(aga[:, inner], w_g[:, inner]) and (aga[2][inner] == 70).mean() > 0.95
+      and np.array_equal(aga[:, t_a & ~inner], w_a[:, t_a & ~inner]) and (aga[2][t_a & ~inner] == 10).mean() > 0.95
+      and np.array_equal(iga["mask"], t_a), (np.unique(aga[2][inner]), np.unique(aga[2][t_a & ~inner])))
+got = N.build(out_path("odd4_g.tif"), odd4, Local([G]), [G])
+ag4, ig4 = read(out_path("odd4_g.tif"))
+check("... and the mask is kept when the cells are averaged to larger ones",
+      not ig4["mask"][:7].any() and not ig4["mask"][:, :7].any() and ig4["mask"][12:44, 14:70].all()
+      and (ag4[2][ig4["mask"]] >= 69).mean() > 0.95 and int(ig4["mask"].sum()) == 65 * 40, int(ig4["mask"].sum()))
+raises("an image of three bands has no near infrared band: an error that says so", N.NaipError,
+       lambda: N.build(out_path("three.tif"), odd_plan, Local([H3]), [H3]), "no near infrared band")
+check("... and nothing was written", not os.path.exists(out_path("three.tif")))
+M = make_image("m_m", 26914, XA + 250.4, Y0 + 300.3, 300, 200, 1.0, 90, 2023, "2023-09-02")
+got = N.build(out_path("moved.tif"), odd_plan, Local([A, M]), [A, M])
+am, imv = read(out_path("moved.tif"))
+w_m, t_m = truth(odd_plan, [A, M])
+check("images of one year on two grids of cells: each keeps its values, the one off the grid moved by under half a cell",
+      got["methods"] == ["moved", "own"] and abs(got["shift"] - 0.4) < 1e-6 and np.array_equal(am, w_m)
+      and np.array_equal(imv["mask"], t_m) and set(np.unique(am[2])) == {0, 10, 90}, (got["methods"], got["shift"]))
+
+# ---- build: two UTM zones -------------------------------------------------------------------------------------
+src3 = Local([A, B, C])
+plan2 = N.plan_for((QX - 250, QY - 100, QX + 250, QY + 100), 26915, 1.0, (C.box[0], C.box[3]))
+got = N.build(out_path("zones.tif"), plan2, src3, [A, B, C])
+az, infoz = read(out_path("zones.tif"))
+check("two zones: the images of the output's zone keep their cells, those of the other are reprojected",
+      got["methods"] == ["bilinear", "own"] and got["with_imagery"] == got["wanted"] == plan2.cells
+      and infoz["epsg"] == "26915", (got["methods"], got["with_imagery"], got["wanted"]))
+wc, _wv = truth(plan2, [C])
+c_there = truth(plan2, [C])[1]
+check("two zones: the zone's own image lies on top and the other fills the rest",
+      np.array_equal(az[:, c_there], wc[:, c_there]) and (az[2][~c_there] == 20).all() and 0 < int((~c_there).sum()),
+      np.unique(az[2]))
+cols_w = np.nonzero(~c_there.any(axis=0))[0]
+xc, yc = plan2.x0 + cols_w + 0.5, plan2.y1 - 100.5
+back = np.array([to(26915, 26914, float(x), yc)[0] for x in xc])
+expect = (back - 0.5) % 251
+usable = (expect > 5) & (expect < 245)
+check("two zones: the reprojected image is in its place, to well within a cell",
+      usable.sum() > 50 and float(np.abs(az[0][100, cols_w][usable] - expect[usable]).max()) < 0.75,
+      float(np.abs(az[0][100, cols_w][usable] - expect[usable]).max()) if usable.any() else "no cells")
+
+
+# ---- build: a source that sends tiles ---------------------------------------------------------------------------
+class Tiles(object):
+    name = N.SOURCE_USGS
+    words = "the test's own tiles"
+    rate = 1.0e6
+    tile = 256
+
+    def __init__(self, images, rows=None):
+        self.images, self.asked, self.kept = images, [], []
+        self.rows = rows if rows is not None else [(2023, "2023-07-20", 1.0, "KS"), (2023, "2023-07-01", 1.0, "KS"),
+                                                   (2021, "2021-06-15", 2.0, "KS")]
+
+    def newest(self, box, cancelled=None):
+        return list(self.rows)
+
+    def keep_year(self, year):
+        self.kept.append(year)
+
+    def read_tile(self, epsg, x0, y1, cols, rows, cell, cancelled=None):
+        self.asked.append((cols, rows))
+        return truth(N.Plan(epsg, cell, x0, y1, cols, rows), self.images)[0]
+
+    def renewed(self):
+        return False
+
+    def scrub(self, text):
+        return str(text)
+
+
+tiles = Tiles([A, B])
+got = N.build(out_path("tiles.tif"), plan1, tiles, None)
+at, infot = read(out_path("tiles.tif"))
+dark = np.zeros_like(there)
+dark[zr0:zr0 + 40, zc0:zc0 + 60] = True
+check("tiles: fifteen tiles of at most 256 cells make the same raster as the files do",
+      len(tiles.asked) == 15 and max(max(t) for t in tiles.asked) <= 256 and np.array_equal(at[:, there], want[:, there]),
+      (len(tiles.asked), tiles.asked[:4]))
+check("tiles: the service marks nothing as empty, so a cell of 0 in all four bands is NoData (as the help says)",
+      np.array_equal(infot["mask"], there & ~dark), int((infot["mask"] != (there & ~dark)).sum()))
+tiles = Tiles([A, B])
+got = N.build(out_path("tiles_tri.tif"), plan1, tiles, None, [polygon_wkb(TRI)])
+check("tiles: the tiles that lie wholly outside the polygons are not asked for",
+      0 < len(tiles.asked) < 15 and abs(got["wanted"] - int(tri_in.sum())) <= 3, len(tiles.asked))
+
+# ---- build: stopping and failing ------------------------------------------------------------------------------
+calls = []
+
+
+def stop_at_third():
+    calls.append(1)
+    return len(calls) >= 4
+
+
+three = [out_path("c.tif"), out_path("c_ndvi.tif"), out_path("c_ndwi.tif")]
+with pointed(N, STRIP_CELLS=1200 * 256):
+    raises("cancelled while reading: the run stops", N.Cancelled,
+           lambda: N.build(three[0], plan1, src, [A, B], None, 0.0, three[1], three[2], cancelled=stop_at_third))
+check("... and nothing it had begun to write is left", not any(os.path.exists(p) or os.path.exists(p + ".aux.xml")
+                                                               for p in three), os.listdir(os.path.dirname(three[0])))
+gone = N.Image("m_gone", 2023, "2023-07-02", "ks", 1.0, 26914, A.box, A.lonlat, os.path.join(work, "images", "gone.tif"))
+with pointed(time, sleep=lambda s: None):
+    raises("an image that cannot be opened: an error that says so", N.NaipError,
+           lambda: N.build(out_path("gone.tif"), plan1, src, [A, gone]), "broke off three times")
+check("... and nothing was written", not os.path.exists(out_path("gone.tif")))
+raises("no images at all: an error", N.NaipError, lambda: N.build(out_path("no.tif"), plan1, src, []), "no images")
+check("... and nothing was written", not os.path.exists(out_path("no.tif")))
+raises("a plan of no cells: an error", N.NaipError,
+       lambda: N.build(out_path("no.tif"), N.Plan(26914, 1.0, 0, 0, 0, 5), src, [A]), "no cells")
+
+real_read = N.Mosaic.read
+breaks = {"left": 0, "seen": 0}
+
+
+def breaking(self, row0, nrows):
+    if breaks["left"] > 0:
+        breaks["left"] -= 1
+        breaks["seen"] += 1
+        raise RuntimeError("HTTP response code: 403 - https://x.blob/naip/m.tif?sv=2024&se=2026-12-04&sig=SECRETSECRET")
+    return real_read(self, row0, nrows)
+
+
+with pointed(N.Mosaic, read=breaking), pointed(time, sleep=lambda s: None):
+    breaks.update(left=1, seen=0)
+    got = N.build(out_path("once.tif"), plan1, src, [A, B])
+    ao, infoo = read(out_path("once.tif"))
+    check("a read that breaks off once is made again, and the result is whole",
+          breaks["seen"] == 1 and np.array_equal(ao[:, there], want[:, there]) and np.array_equal(infoo["mask"], there))
+    breaks.update(left=99, seen=0)
+    text = raises("a read that breaks off three times: an error that says where from, with no signature in it",
+                  N.NaipError, lambda: N.build(out_path("thrice.tif"), plan1, src, [A, B], None, 0.0,
+                                               out_path("thrice_ndvi.tif")), "broke off three times", "SECRETSECRET")
+    check("... three tries and no more; nothing left behind",
+          breaks["seen"] == 3 and not os.path.exists(out_path("thrice.tif")) and not os.path.exists(out_path("thrice_ndvi.tif")),
+          breaks["seen"])
+
+renewing = Local([A, B])
+renewing.renew_at = 2
+with pointed(N, STRIP_CELLS=1200 * 256):
+    got = N.build(out_path("renew.tif"), plan1, renewing, [A, B])
+ar, infor = read(out_path("renew.tif"))
+check("a token replaced part way: the images are opened again with the new one, and the result is whole",
+      renewing.paths == 4 and np.array_equal(ar[:, there], want[:, there]) and np.array_equal(infor["mask"], there),
+      renewing.paths)
+
+# ---- the Planetary Computer's catalog and token, against the stand-in --------------------------------------------
+BOX = (-98.02, 38.48, -97.96, 38.52)
+SECRET = "sv=2024-05-04&se=2026-12-03T23%3A00%3A00Z&sr=c&sp=rl&sig=SECRETSECRET%2Babc"
+with StandIn() as web:
+    with pointed(N, STAC=web.url + "stac", TOKEN_URL=web.url + "token"):
+        pc = N.PlanetaryComputer()
+        five = [stac_item("p%d" % i, 2023 if i < 3 else 2021, "2023-07-0%d" % (i + 1) if i < 3 else "2021-06-11",
+                          "code" if i % 2 else "epsg", href="https://example.blob/naip/p%d.tif" % i) for i in range(5)]
+
+        def pages(req):
+            body = req.json()
+            if body.get("token") == "next:2":
+                return {"features": five[3:], "links": [{"rel": "self", "href": web.url + "stac/search"}]}
+            return {"features": five[:3], "links": [
+                {"rel": "next", "href": web.url + "stac/search", "method": "POST", "body": dict(body, token="next:2")}]}
+
+        web.answer("/stac/search", handler=pages)
+        images, complete = pc.search(BOX)
+        asked = web.asked("/stac/search")
+        first = asked[0].json()
+        check("the catalog is asked by POST for the NAIP images on the rectangle, 250 at a time, under the add-in's name",
+              asked[0].method == "POST" and first["collections"] == ["naip"] and first["bbox"] == list(BOX)
+              and first["limit"] == 250 and "datetime" not in first
+              and asked[0].headers.get("user-agent") == N.USER_AGENT and "json" in asked[0].headers.get("content-type", ""),
+              (first, asked[0].headers))
+        check("two pages: both are read, the second asked for with the first's token and the same rectangle",
+              complete and [im.id for im in images] == ["p0", "p1", "p2", "p3", "p4"] and len(asked) == 2
+              and asked[1].json().get("token") == "next:2" and asked[1].json()["bbox"] == list(BOX),
+              ([im.id for im in images], len(asked)))
+        check("... each image with its year, zone and file", [(im.year, im.epsg) for im in images] ==
+              [(2023, 26914)] * 3 + [(2021, 26914)] * 2 and images[4].href.endswith("p4.tif"))
+
+        web.forget()
+        web.answer("/stac/search", handler=pages)
+        images, complete = pc.search(BOX, 2023)
+        check("one year: the catalog is asked for that year, and an image of another year it sends is left out",
+              web.asked("/stac/search")[0].json().get("datetime") == "2023-01-01T00:00:00Z/2023-12-31T23:59:59Z"
+              and [im.id for im in images] == ["p0", "p1", "p2"], [im.id for im in images])
+
+        def token_only(req):                                   # the token alone, to be laid over the request
+            if req.json().get("token") == "t2":
+                return {"features": five[3:], "links": []}
+            return {"features": five[:3], "links": [{"rel": "next", "href": web.url + "stac/search", "method": "POST",
+                                                     "merge": True, "body": {"token": "t2"}}]}
+
+        web.forget()
+        web.answer("/stac/search", handler=token_only)
+        images, complete = pc.search(BOX)
+        second = web.asked("/stac/search")[1].json()
+        check("a next page given as a token alone: the rectangle and the collection are sent with it",
+              len(images) == 5 and complete and second["collections"] == ["naip"] and second["bbox"] == list(BOX)
+              and second["token"] == "t2", second)
+
+        def in_address(req):                                   # the token in the link's address, no body
+            if req.json().get("token") == "t3":
+                return {"features": five[3:], "links": []}
+            return {"features": five[:3], "links": [{"rel": "next", "href": web.url + "stac/search?token=t3"}]}
+
+        web.forget()
+        web.answer("/stac/search", handler=in_address)
+        images, complete = pc.search(BOX)
+        check("a next page given as an address with a token: read too", len(images) == 5 and complete, len(images))
+
+        web.forget()
+        web.answer("/stac/search", handler=lambda req: {"features": five[:2], "links": [
+            {"rel": "next", "href": web.url + "stac/search", "method": "POST", "body": dict(req.json(), token="again")}]})
+        images, complete = pc.search(BOX, most_pages=3)
+        check("a catalog that always says there is more: reading stops at the limit, and says it is not complete",
+              len(web.requests) == 3 and len(images) == 6 and complete is False, (len(web.requests), complete))
+        web.forget()
+        web.answer("/stac/search", json={"features": [], "links": [{"rel": "next", "href": web.url + "stac/search?token=x"}]})
+        images, complete = pc.search(BOX)
+        check("an empty answer: no images, and no second request", images == [] and complete and len(web.requests) == 1)
+        web.forget()
+        web.answer("/stac/search", json={"features": [stac_item("ok", 2023, "2023-07-01"), {"id": "bare"},
+                                                      stac_item("nohref", 2023, "2023-07-01", drop=("href",))], "links": []})
+        check("images that lack what is needed are left out, the others kept", [im.id for im in pc.search(BOX)[0]] == ["ok"])
+        web.forget()
+        web.answer("/stac/search", json={"features": [], "links": []})
+        raises("cancelled before the catalog is asked: the run stops", N.Cancelled, lambda: pc.search(BOX, cancelled=lambda: True))
+        check("... and the catalog was not asked", web.requests == [])
+
+        # the catalog fails
+        for how, kw, has in (("refuse", {}, "could not be reached"), ("cut", {"body": json.dumps({"features": five}).encode()}, "broke off"),
+                             ("cut stream", {"body": json.dumps({"features": five}).encode()}, None)):
+            web.forget()
+            web.fail("/stac/search", how, **kw)
+            raises("the catalog fails (%s): an error a user can act on" % how, N.NaipError, lambda: pc.search(BOX), has)
+        for status, has in ((500, "(500)"), (503, "(503)"), (404, "(404)"), (429, "limiting requests")):
+            web.forget()
+            web.answer("/stac/search", status=status, body='{"detail": "no"}')
+            raises("the catalog answers %d: an error that says so" % status, N.NaipError, lambda: pc.search(BOX), has)
+        web.forget()
+        web.answer("/stac/search", body="<html><body>Service is being updated</body></html>", headers={"Content-Type": "text/html"})
+        raises("the catalog sends a web page in place of its answer: an error", N.NaipError, lambda: pc.search(BOX),
+               "could not be read")
+        web.forget()
+        web.fail("/stac/search", "silence", seconds=4.0)
+        began = time.time()
+        raises("the catalog says nothing: the wait ends at the time allowed", N.NaipError,
+               lambda: pc.search(BOX, timeout=1), "could not be reached")
+        check("... after about a second", time.time() - began < 3.5, time.time() - began)
+
+        # the token
+        web.forget()
+        soon = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=58)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        web.answer("/token", json={"msft:expiry": soon, "token": SECRET})
+        pc = N.PlanetaryComputer()
+        path = pc.path(i1)
+        check("a token is asked for when the first file's path is made, once, under the add-in's name",
+              len(web.asked("/token")) == 1 and web.asked("/token")[0].method == "GET"
+              and web.asked("/token")[0].headers.get("user-agent") == N.USER_AGENT, len(web.asked("/token")))
+        check("the path GDAL opens: read in pieces, no folder listing, the file's address with the token after it",
+              path.startswith("/vsicurl?empty_dir=yes&max_retry=3&retry_delay=2&url=")
+              and N.urllib.parse.unquote(path.split("&url=", 1)[1]) == i1.href + "?" + SECRET, path[:70])
+        check("the paths just made are current: nothing is to be opened again, and the token is not asked for again",
+              pc.renewed() is False and pc.renewed() is False and len(web.asked("/token")) == 1)
+        clean = pc.scrub("could not open %s and %s?%s" % (path, i1.href, SECRET))
+        check("the token is taken out of any text before it is shown: neither whole nor its signature remains",
+              "SECRETSECRET" not in clean and SECRET not in clean and "x.tif" in clean, clean)
+        check("... nor a signature of another token in an error GDAL wrote",
+              "abc123" not in N.PlanetaryComputer().scrub("HTTP 403 https://x.blob/a.tif?sv=1&sig=abc123%2Bdef&se=2026"))
+        check("the token's own time of expiry is read (58 minutes from now)", 55 * 60 < pc._expires - time.time() < 59 * 60,
+              pc._expires - time.time())
+        # the service gives the same token to every request until it replaces it
+        late = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        web.forget()
+        web.answer("/token", json={"msft:expiry": late, "token": SECRET})
+        pc._expires, pc._asked = time.time() + 7 * 60, time.time() - 3600
+        check("a token with seven minutes left is not asked for again", pc.renewed() is False and len(web.asked("/token")) == 0,
+              len(web.asked("/token")))
+        pc._expires = time.time() + 3 * 60
+        check("a token with under five minutes left is asked for again; the SAME token come back is no replacement: "
+              "nothing is opened again", pc.renewed() is False and len(web.asked("/token")) == 1, len(web.asked("/token")))
+        check("... and it is not asked for again at every read: once a minute at most",
+              [pc.renewed() for _ in range(5)] == [False] * 5 and len(web.asked("/token")) == 1, len(web.asked("/token")))
+        pc._asked = time.time() - 61
+        check("... a minute later it is asked for once more", pc.renewed() is False and len(web.asked("/token")) == 2,
+              len(web.asked("/token")))
+        web.forget()
+        web.answer("/token", json={"msft:expiry": soon, "token": SECRET.replace("SECRETSECRET", "ANOTHERTOKEN")})
+        pc._asked = time.time() - 61
+        check("when the service gives ANOTHER token the engine is told to open the files again, once",
+              pc.renewed() is True and pc.renewed() is False and len(web.asked("/token")) == 1
+              and "ANOTHERTOKEN" in N.urllib.parse.unquote(pc.path(i1)), len(web.asked("/token")))
+        check("... and with most of an hour left it is not asked for again", pc.renewed() is False and len(web.asked("/token")) == 1)
+        web.forget()
+        web.answer("/token", json={"msft:expiry": soon, "token": SECRET})
+        pc._asked = time.time() - 6
+        pc.refresh()
+        check("after a read that failed the token is asked for again (it may have run out), and the new one is used",
+              len(web.asked("/token")) == 1 and "SECRETSECRET" in N.urllib.parse.unquote(pc.path(i1)) and pc.renewed() is False,
+              len(web.asked("/token")))
+        pc.refresh()
+        check("... but not twice within a few seconds", len(web.asked("/token")) == 1, len(web.asked("/token")))
+        web.forget()
+        web.answer("/token", status=503, body="busy")
+        pc._asked = time.time() - 6
+        held = pc._token
+        pc.refresh()
+        check("... and a token service that does not answer then is not an error of its own: the token held is kept",
+              pc._token == held and len(web.asked("/token")) == 1)
+        for label, rule in (("an error", lambda: web.answer("/token", status=500, body="no")),
+                            ("an answer with no token", lambda: web.answer("/token", json={"msft:expiry": soon})),
+                            ("a web page", lambda: web.answer("/token", body="<html>busy</html>")),
+                            ("an answer cut short", lambda: web.fail("/token", "cut", body=json.dumps({"token": SECRET}).encode()))):
+            web.forget()
+            rule()
+            raises("the token service gives %s: an error, with no token in it" % label, N.NaipError,
+                   lambda: N.PlanetaryComputer().renewed(), None, "SECRETSECRET")
+
+        # what the dialog asks
+        web.forget()
+        N._YEARS.clear()
+        web.answer("/stac/search", json={"features": five, "links": []})
+        y1 = N.years_at(BOX)
+        y2 = N.years_at(BOX)
+        check("the dialog's question: the years on the rectangle, how many images, the cells, how much is covered",
+              sorted(y1) == [2021, 2023] and y1[2023]["images"] == 3 and y1[2023]["gsd"] == 0.6 and y1[2023]["share"] == 1.0, y1)
+        check("... asked of the catalog once for a rectangle, and remembered", y2 == y1 and len(web.requests) == 1,
+              len(web.requests))
+        check("no request the stand-in could not answer", web.unanswered == [], web.unanswered)
+
+
+# ---- The National Map's image service, against the stand-in ----------------------------------------------------
+def tiff_bytes(a):
+    name = "/vsimem/naip_test_tile.tif"
+    ds = gdal.GetDriverByName("GTiff").Create(name, a.shape[2], a.shape[1], a.shape[0], gdal.GDT_Byte)
+    ds.WriteArray(a)
+    ds = None
+    f = gdal.VSIFOpenL(name, "rb")
+    gdal.VSIFSeekL(f, 0, 2)
+    size = gdal.VSIFTellL(f)
+    gdal.VSIFSeekL(f, 0, 0)
+    body = gdal.VSIFReadL(1, size, f)
+    gdal.VSIFCloseL(f)
+    gdal.Unlink(name)
+    return bytes(body)
+
+
+def tile_of(req):
+    x0, y0, x1, y1 = (float(v) for v in req.one("bbox").split(","))
+    cols, rows = (int(v) for v in req.one("size").split(","))
+    return 200, {"Content-Type": "image/tiff"}, tiff_bytes(cells(x0, y1, cols, rows, (x1 - x0) / cols, 77))
+
+
+ms = lambda y, m, d: int((datetime.datetime(y, m, d) - datetime.datetime(1970, 1, 1)).total_seconds() * 1000)  # noqa: E731
+with StandIn() as web:
+    with pointed(N, USGS=web.url + "usgs", USGS_TIMEOUT=2):
+        nm = N.NationalMap(pause=0.0)
+        web.answer("/usgs/query", json={"features": [
+            {"attributes": {"Name": "m_1", "Year": 2021, "acquisition_date": ms(2021, 6, 11), "resolution_value": 0.6,
+                            "resolution_units": "Meter", "State": "KS", "Category": 1}},
+            {"attributes": {"Name": "m_2", "Year": 2023, "acquisition_date": ms(2023, 7, 23), "resolution_value": 0.3,
+                            "resolution_units": "Meter", "State": "KS", "Category": 1, "band_count": 4}},
+            {"attributes": {"Name": "m_3", "Year": 2023, "acquisition_date": None, "resolution_value": 1,
+                            "resolution_units": "Foot", "State": "KS", "Category": 1}},
+            {"attributes": {"Name": "odd", "Year": None, "Category": 1}}]})
+        rows = nm.newest(BOX)
+        q = web.asked("/usgs/query")[0]
+        check("the image service's catalog is asked for the images (not the overviews) on the rectangle",
+              q.one("where") == "Category = 1" and q.one("geometry") == "-98.02,38.48,-97.96,38.52" and q.one("inSR") == "4269"
+              and q.one("f") == "json" and q.one("returnGeometry") == "false" and q.headers.get("user-agent") == N.USER_AGENT,
+              q.query)
+        check("... its answer: newest first, each with its day, its cell size in meters and its bands when the catalog "
+              "gives them; a row with no year left out",
+              rows == [(2023, "2023-07-23", 0.3, "KS", 4), (2023, "", 0.3048, "KS", None),
+                       (2021, "2021-06-11", 0.6, "KS", None)], rows)
+        check("... and it is asked for the newest first (it answers with 50 rows at most) and for the band counts",
+              q.one("orderByFields") == "Year DESC" and "band_count" in q.one("outFields"), q.query)
+        web.forget()
+        web.answer("/usgs/query", json={"error": {"code": 400, "message": "Invalid query parameters"}})
+        raises("the catalog refuses the question: an error with its words", N.NaipError, lambda: nm.newest(BOX),
+               "Invalid query parameters")
+        for how, kw in (("refuse", {}), ("cut", {"body": b'{"features": [' + b" " * 3000 + b"]}"}),
+                        ("cut stream", {"body": b'{"features": [' + b" " * 3000 + b"]}"})):
+            web.forget()
+            web.fail("/usgs/query", how, **kw)
+            raises("the catalog fails (%s): an error" % how, N.NaipError, lambda: nm.newest(BOX), "could not be reached")
+        web.forget()
+        web.answer("/usgs/query", status=503, body="busy")
+        raises("the catalog answers 503: an error that says so", N.NaipError, lambda: nm.newest(BOX), "(503)")
+        web.forget()
+        web.answer("/usgs/query", body="<html>Gateway</html>")
+        raises("the catalog sends a web page: an error", N.NaipError, lambda: nm.newest(BOX), "could not be reached")
+
+        web.forget()
+        web.answer("/usgs/exportImage", handler=tile_of)
+        t = nm.read_tile(26914, 584000.0, 4260000.0, 40, 30, 0.3)
+        q = web.asked("/usgs/exportImage")[0]
+        check("a tile: four 8-bit bands of the rectangle asked for, in its own zone, not resampled by the service",
+              q.one("bbox") == "584000.0000,4259991.0000,584012.0000,4260000.0000" and q.one("size") == "40,30"
+              and q.one("bboxSR") == q.one("imageSR") == "26914" and q.one("bandIds") == "0,1,2,3" and q.one("format") == "tiff"
+              and q.one("pixelType") == "U8" and q.one("interpolation") == "RSP_NearestNeighbor" and q.one("f") == "image",
+              q.query)
+        check("... and its cells are the ones sent", t.shape == (4, 30, 40) and t.dtype == np.uint8
+              and np.array_equal(t, cells(584000.0, 4260000.0, 40, 30, 0.3, 77)))
+        check("... with no rule of its own until a run names its year", "mosaicRule" not in q.query, q.query)
+        web.forget()
+        web.answer("/usgs/exportImage", handler=tile_of)
+        one = N.NationalMap(pause=0.0)
+        one.keep_year(2023)
+        one.read_tile(26914, 584000.0, 4260000.0, 40, 30, 0.3)
+        rule = json.loads(web.asked("/usgs/exportImage")[0].one("mosaicRule") or "{}")
+        check("a run's year is kept alone: every tile carries a rule that leaves the other years out, so no other "
+              "year shows under it", rule.get("where") == "Year = 2023" and rule.get("mosaicMethod") == "esriMosaicAttribute"
+              and rule.get("sortField") == "Year" and rule.get("mosaicOperator") == "MT_FIRST", rule)
+
+        web.forget()
+        web.answer("/usgs/exportImage", status=504, body="<html>Gateway Time-out</html>", times=2)
+        web.answer("/usgs/exportImage", handler=tile_of)
+        t = nm.read_tile(26914, 584000.0, 4260000.0, 600, 400, 1.0)
+        sizes = [r.one("size") for r in web.requests]
+        check("a tile the gateway gives up on twice is asked for again in four pieces, each put in its place",
+              sizes == ["600,400", "600,400", "300,200", "300,200", "300,200", "300,200"]
+              and np.array_equal(t, cells(584000.0, 4260000.0, 600, 400, 1.0, 77)), sizes)
+        web.forget()
+        web.answer("/usgs/exportImage", status=504, body="<html>Gateway Time-out</html>")
+        raises("a service that gives up on every piece: an error, after a bounded number of requests", N.NaipError,
+               lambda: nm.read_tile(26914, 584000.0, 4260000.0, 600, 400, 1.0), "did not send the imagery")
+        check("... (two for the tile, two for its first quarter, three for that quarter's first quarter)",
+              [r.one("size") for r in web.requests] == ["600,400"] * 2 + ["300,200"] * 2 + ["150,100"] * 3,
+              [r.one("size") for r in web.requests])
+        whole = tiff_bytes(cells(584000.0, 4260000.0, 200, 200, 1.0, 77))
+        for how in ("cut", "cut stream"):
+            web.forget()
+            web.fail("/usgs/exportImage", how, body=whole)
+            raises("a tile cut off on its way (%s) is not used: an error after three tries" % how, N.NaipError,
+                   lambda: nm.read_tile(26914, 584000.0, 4260000.0, 200, 200, 1.0), "did not send the imagery")
+            check("... three requests (%s)" % how, len(web.requests) == 3, len(web.requests))
+        web.forget()
+        web.fail("/usgs/exportImage", "cut", body=whole, times=1)
+        web.answer("/usgs/exportImage", handler=tile_of)
+        t = nm.read_tile(26914, 584000.0, 4260000.0, 200, 200, 1.0)
+        check("cut off once and whole the second time: the whole tile is used",
+              len(web.requests) == 2 and np.array_equal(t, cells(584000.0, 4260000.0, 200, 200, 1.0, 77)))
+        web.forget()
+        web.answer("/usgs/exportImage", body='{"error": {"code": 400, "message": "The requested image exceeds the size limit."}}')
+        raises("the service answers with words in place of an image: an error that carries them", N.NaipError,
+               lambda: nm.read_tile(26914, 584000.0, 4260000.0, 200, 200, 1.0), "exceeds the size limit")
+        web.forget()
+        web.answer("/usgs/exportImage", body=tiff_bytes(cells(0, 0, 100, 100, 1.0, 5)), headers={"Content-Type": "image/tiff"})
+        raises("an image of another size than was asked for is not used", N.NaipError,
+               lambda: nm.read_tile(26914, 584000.0, 4260000.0, 200, 200, 1.0), "another size")
+        web.forget()
+        web.fail("/usgs/exportImage", "silence", seconds=8.0)
+        began = time.time()
+        raises("the service says nothing: three waits of the time allowed, then an error", N.NaipError,
+               lambda: nm.read_tile(26914, 584000.0, 4260000.0, 200, 200, 1.0), "did not send the imagery")
+        check("... in about six seconds", time.time() - began < 9.0, time.time() - began)
+        web.forget()
+        web.answer("/usgs/exportImage", handler=tile_of)
+        waiting = N.NationalMap(pause=30.0)
+        waiting.read_tile(26914, 584000.0, 4260000.0, 20, 20, 1.0)                # the first goes at once
+        began = time.time()
+        raises("cancelled while a request waits its turn: the run stops", N.Cancelled,
+               lambda: waiting.read_tile(26914, 584000.0, 4260000.0, 20, 20, 1.0, lambda: True))
+        check("... at once, and the request is not sent", time.time() - began < 2.0 and len(web.requests) == 1,
+              (time.time() - began, len(web.requests)))
+        slow = N.NationalMap(pause=0.4)
+        web.forget()
+        web.answer("/usgs/exportImage", handler=tile_of)
+        slow.read_tile(26914, 584000.0, 4260000.0, 20, 20, 1.0)
+        slow.read_tile(26914, 584020.0, 4260000.0, 20, 20, 1.0)
+        check("requests wait their turn: at least the pause between two",
+              web.requests[1].time - web.requests[0].time >= 0.38, web.requests[1].time - web.requests[0].time)
+
+        web.forget()
+        N._YEARS.clear()
+        web.answer("/usgs/query", json={"features": [
+            {"attributes": {"Year": 2021, "resolution_value": 0.6, "resolution_units": "Meter", "Category": 1}},
+            {"attributes": {"Year": 2023, "resolution_value": 0.3, "resolution_units": "Meter", "Category": 1}}]})
+        y = N.years_at(BOX, N.SOURCE_USGS)
+        check("the dialog's question of this source: one year only, the newest it holds",
+              sorted(y) == [2023] and y[2023]["gsd"] == 0.3, y)
+        check("no request the stand-in could not answer", web.unanswered == [], web.unanswered)
+
+check("the source of a label: the Planetary Computer unless The National Map is named",
+      isinstance(N.source_for(None), N.PlanetaryComputer) and isinstance(N.source_for(N.SOURCE_PC), N.PlanetaryComputer)
+      and isinstance(N.source_for(N.SOURCE_USGS), N.NationalMap))
+
+# ---- whole runs (arcpy) ---------------------------------------------------------------------------------------
+import arcpy  # noqa: E402
+
+arcpy.env.overwriteOutput = True
+gdb = arcpy.management.CreateFileGDB(work, "areas.gdb")[0]
+sr14 = arcpy.SpatialReference(26914)
+
+
+def poly(points, sr=sr14):
+    return arcpy.Polygon(arcpy.Array([arcpy.Point(x, y) for x, y in points]), sr)
+
+
+def fc(name, kind, shapes, sr=sr14):
+    path = arcpy.management.CreateFeatureclass(gdb, name, kind, spatial_reference=sr)[0]
+    with arcpy.da.InsertCursor(path, ["SHAPE@"]) as cur:
+        for s in shapes:
+            cur.insertRow([s])
+    return path
+
+
+def seen(path):
+    """What ArcGIS reads: the four bands with NoData shown as 255 (a value no made-up cell holds)."""
+    return arcpy.RasterToNumPyArray(path, nodata_to_value=255)
+
+
+def run_dir(name):
+    folder = os.path.join(work, name)
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+tri_fc = fc("tri", "POLYGON", [poly(TRI)])
+every = Local([A, B, C, D])
+folder = run_dir("run1")
+with open(os.path.join(folder, "was_here.txt"), "w") as f:
+    f.write("a file that was in the folder before the tool ran")
+msgs = Msgs()
+out = os.path.join(folder, "naip_tri.tif")
+got = N.run(out, study_area_layer=tri_fc, year="2023", service=every, out_ndvi=os.path.join(folder, "naip_tri_ndvi.tif"),
+            out_ndwi=os.path.join(folder, "naip_tri_ndwi"), messages=msgs, area_words="the features of tri")
+plan_t = N.Plan(26914, 1.0, XA + 100, Y0 + 521, 801, 421)
+want_t, there_t = truth(plan_t, [A, B])
+keep_t = inside_triangle(plan_t, TRI) & there_t
+arr = seen(out)
+check("a run on a polygon: the raster holds the polygon's rectangle on the images' cells, in NAD 83 UTM 14",
+      (got["cols"], got["rows"], got["cell"], got["epsg"], got["year"], got["images"]) == (801, 421, 1.0, 26914, 2023, 2)
+      and arcpy.Describe(out).spatialReference.factoryCode == 26914 and arr.shape == (4, 421, 801),
+      (got["cols"], got["rows"], got["epsg"], got["images"], arr.shape))
+nodata = (arr == 255).all(axis=0)
+check("a run on a polygon: ArcGIS reads the cells outside the polygon as NoData and the others as the images' values",
+      int((nodata == keep_t).sum()) <= 3 and np.array_equal(arr[:, keep_t & ~nodata], want_t[:, keep_t & ~nodata]),
+      int((nodata == keep_t).sum()))
+zr, zc = int(plan_t.y1 - ZERO[3]), int(ZERO[0] - plan_t.x0)
+check("... and the dark cells as 0, not as NoData", (arr[:, zr:zr + 40, zc:zc + 60] == 0).all())
+texts = [t for _k, t in msgs.lines]
+size_at = next((i for i, t in enumerate(texts) if t.startswith("This request reads")), -1)
+wrote_at = next((i for i, t in enumerate(texts) if t.startswith("Wrote")), -1)
+check("the messages say BEFORE the reading how many images, how many cells, how large and about how long",
+      0 <= size_at < wrote_at and "2 images of 2023" in texts[size_at] and "801 by 421 cells of 1 m" in texts[size_at]
+      and "MB" in texts[size_at] or "KB" in texts[size_at], texts[:3])
+check("the messages name the raster, the year and the days flown, the indices and what an index from NAIP is worth",
+      "flown 2023-07-01 to 2023-07-20" in msgs.all() and "NDVI" in msgs.all() and "not surface reflectance" in msgs.all()
+      and "nothing was resampled" in msgs.all() and "USDA Farm Service Agency" in msgs.all(), msgs.all()[:400])
+check("an index given no extension in a folder is a GeoTIFF", got["paths"]["ndwi"].endswith("naip_tri_ndwi.tif")
+      and os.path.isfile(got["paths"]["ndwi"]), got["paths"])
+ndvi = arcpy.RasterToNumPyArray(got["paths"]["ndvi"], nodata_to_value=-5)
+t_ndvi, ok_ndvi = index_truth(want_t[3], want_t[0], keep_t & ~nodata)
+check("the NDVI raster as ArcGIS reads it: the formula's values, NoData elsewhere",
+      np.allclose(ndvi[ok_ndvi], t_ndvi[ok_ndvi], atol=1e-6) and int((ndvi[~ok_ndvi] != -5).sum()) <= 3,
+      int((ndvi[~ok_ndvi] != -5).sum()))
+md, md2 = arcpy.metadata.Metadata(out), arcpy.metadata.Metadata(got["paths"]["ndvi"])
+check("metadata: what it is, how this run made it, who made the imagery and where it was read from",
+      md.title == "NAIP imagery of 2023" and "the features of tri" in (md.summary or "") and "801 by 421" in (md.summary or "")
+      and "USDA Farm Service Agency" in (md.credits or "") and "near infrared" in (md.description or "")
+      and "m_a" in (md.description or ""), (md.title, md.summary, md.credits))
+check("metadata of an index: its formula, its source's citation, and that it is relative",
+      md2.title == "NDVI from NAIP imagery of 2023" and "(NIR - Red) / (NIR + Red)" in (md2.description or "")
+      and "Rouse" in (md2.description or "") and "10.1016/0034-4257(79)90013-0" in (md2.description or "")
+      and "not surface reflectance" in (md2.description or "") and "10.3390/rs11161931" in (md2.description or ""), md2.title)
+left = sorted(os.listdir(folder))
+check("the folder afterward: the three rasters and their side files, the file that was there, and no working file",
+      "was_here.txt" in left and not any(".part." in n for n in left)
+      and {"naip_tri.tif", "naip_tri_ndvi.tif", "naip_tri_ndwi.tif"} <= set(left), left)
+try:
+    stats = arcpy.Raster(out).getStatistics()
+    v = want_t[0][keep_t & ~nodata].astype(np.float64)
+    check("statistics are with the raster, so ArcGIS need not scan it",
+          len(stats) == 4 and abs(stats[0]["mean"] - v.mean()) < 0.05 and stats[0]["max"] == v.max(), stats[0])
+except Exception as e:                                         # noqa: BLE001
+    check("statistics are with the raster, so ArcGIS need not scan it", False, repr(e))
+
+# into a geodatabase
+gdb2 = arcpy.management.CreateFileGDB(work, "results.gdb")[0]
+before = sorted(os.listdir(work))
+got = N.run(os.path.join(gdb2, "naip_tri"), study_area_layer=tri_fc, service=every, out_ndvi=os.path.join(gdb2, "naip_ndvi"),
+            messages=Msgs())
+arr2 = seen(os.path.join(gdb2, "naip_tri"))
+check("into a file geodatabase: the same cells and the same NoData; the newest year when none is named",
+      got["year"] == 2023 and np.array_equal(arr2, arr) and arcpy.Exists(os.path.join(gdb2, "naip_ndvi")),
+      (got["year"], int((arr2 != arr).sum())))
+check("... and the working files beside the geodatabase are gone", sorted(os.listdir(work)) == before,
+      sorted(set(os.listdir(work)) ^ set(before)))
+try:
+    stats = arcpy.Raster(os.path.join(gdb2, "naip_tri")).getStatistics()
+    check("... and the statistics went with it", len(stats) == 4 and abs(stats[2]["mean"] - want_t[2][keep_t & ~nodata].mean()) < 0.05,
+          stats[2])
+except Exception as e:                                         # noqa: BLE001
+    check("... and the statistics went with it", False, repr(e))
+
+# years
+msgs = Msgs()
+got = N.run(os.path.join(run_dir("run2"), "newest.tif"), study_area_layer=tri_fc, year="Newest", service=every, messages=msgs)
+check("the newest year: 2023, and the other years with imagery there are named",
+      got["year"] == 2023 and "Other years with imagery here: 2021." in msgs.all(), msgs.all()[:300])
+msgs = Msgs()
+got = N.run(os.path.join(run_dir("run2"), "older.tif"), study_area_layer=tri_fc, year="2021", service=every, messages=msgs)
+arr21 = seen(os.path.join(run_dir("run2"), "older.tif"))
+check("an older year of coarser cells: its own cells (2 m), its own values",
+      got["cell"] == 2.0 and got["year"] == 2021 and set(np.unique(arr21[2])) == {40, 255}, np.unique(arr21[2]))
+check("... and a warning of how much of the study area that year does not cover",
+      "No imagery of 2021 covers" in msgs.all("warning") and 0 < got["with_imagery"] < got["wanted"], msgs.all("warning"))
+text = raises("a year with no imagery there: an error that names the years there are", N.NaipError,
+              lambda: N.run(os.path.join(run_dir("run2"), "none.tif"), study_area_layer=tri_fc, year="2019", service=every),
+              "The years with imagery there: 2023, 2021.")
+raises("a year that is not a year: an error", N.NaipError,
+       lambda: N.run(os.path.join(run_dir("run2"), "none.tif"), study_area_layer=tri_fc, year="20x3", service=every),
+       "four digits")
+far = fc("far", "POLYGON", [poly([(XA - 90000, Y0), (XA - 89000, Y0), (XA - 89000, Y0 + 900)])])
+raises("a study area with no imagery of any year: an error that says where NAIP is", N.NaipError,
+       lambda: N.run(os.path.join(run_dir("run2"), "none.tif"), study_area_layer=far, service=every), "no NAIP imagery on the study area")
+gap = fc("gap", "POLYGON", [poly([(XA + 100, Y0 + 605), (XA + 200, Y0 + 605), (XA + 200, Y0 + 640), (XA + 100, Y0 + 640)])])
+raises("images beside the study area and none on it: an error, not an empty raster", N.NaipError,
+       lambda: N.run(os.path.join(run_dir("run2"), "none.tif"), study_area_layer=gap, year="2023", service=Local([A, B], loose=True)),
+       "Nothing was written")
+check("... and none of those runs left a file", sorted(os.listdir(run_dir("run2"))) ==
+      sorted(n for n in os.listdir(run_dir("run2")) if n.startswith(("newest.", "older."))), os.listdir(run_dir("run2")))
+
+# the size limit, and what was there before
+folder = run_dir("run3")
+with open(os.path.join(folder, "big.tif"), "w") as f:
+    f.write("not a raster: a file of that name that was there before")
+before = {n: os.path.getsize(os.path.join(folder, n)) for n in os.listdir(folder)}
+msgs = Msgs()
+raises("more than the largest output allowed: nothing is read, and the error says what to change", N.NaipError,
+       lambda: N.run(os.path.join(folder, "big2.tif"), study_area_layer=tri_fc, service=every, max_gb=0.001, messages=msgs),
+       "largest output allowed (0.001 GB)")
+check("... the size was said first, and the folder is as it was", "This request reads" in msgs.all()
+      and {n: os.path.getsize(os.path.join(folder, n)) for n in os.listdir(folder)} == before, os.listdir(folder))
+arcpy.env.overwriteOutput = False
+existing = os.path.join(folder, "there.tif")
+N.run(existing, extent=arcpy.Extent(XA + 100, Y0 + 100, XA + 160, Y0 + 150, spatial_reference=sr14), service=every)
+stamp = (os.path.getsize(existing), os.path.getmtime(existing))
+raises("the output exists and may not be replaced: an error", N.NaipError,
+       lambda: N.run(existing, extent=arcpy.Extent(XA + 100, Y0 + 100, XA + 300, Y0 + 250, spatial_reference=sr14),
+                     service=every), "exists already")
+check("... and it is as it was, with no working file beside it",
+      (os.path.getsize(existing), os.path.getmtime(existing)) == stamp and not any(".part." in n for n in os.listdir(folder)),
+      os.listdir(folder))
+arcpy.env.overwriteOutput = True
+got = N.run(existing, extent=arcpy.Extent(XA + 100, Y0 + 100, XA + 300, Y0 + 250, spatial_reference=sr14), service=every)
+arr = seen(existing)
+check("with replacing allowed it is replaced; a rectangle is filled to its corners",
+      arr.shape == (4, 150, 200) and not (arr == 255).all(axis=0).any() and got["clip"] is False
+      and np.array_equal(arr, truth(N.Plan(26914, 1.0, XA + 100, Y0 + 250, 200, 150), [A])[0]), arr.shape)
+w, s = to(26914, 4269, XA + 100, Y0 + 100)
+e, n = to(26914, 4269, XA + 300, Y0 + 250)
+got = N.run(os.path.join(folder, "degrees.tif"), extent=arcpy.Extent(w, s, e, n), service=every)
+check("a rectangle of plain degrees is taken as longitude and latitude",
+      abs(got["cols"] - 200) <= 12 and abs(got["rows"] - 150) <= 12 and got["with_imagery"] == got["wanted"],
+      (got["cols"], got["rows"]))
+
+# the study area's kinds
+folder = run_dir("run4")
+two = fc("two", "POLYGON", [poly([(XA + 100, Y0 + 100), (XA + 180, Y0 + 100), (XA + 180, Y0 + 160), (XA + 100, Y0 + 160)]),
+                            poly([(XA + 400, Y0 + 300), (XA + 450, Y0 + 300), (XA + 450, Y0 + 420), (XA + 400, Y0 + 420)])])
+arcpy.management.MakeFeatureLayer(two, "naip_two_selected")
+arcpy.management.SelectLayerByAttribute("naip_two_selected", "NEW_SELECTION", "OBJECTID = 2")
+got = N.run(os.path.join(folder, "selected.tif"), study_area_layer="naip_two_selected", service=every)
+check("a layer with a selection: the selected feature alone", (got["cols"], got["rows"]) == (50, 120), (got["cols"], got["rows"]))
+arcpy.management.MakeFeatureLayer(two, "naip_two_query", "OBJECTID = 1")
+got = N.run(os.path.join(folder, "queried.tif"), study_area_layer="naip_two_query", service=every)
+check("a layer with a definition query: the features it shows", (got["cols"], got["rows"]) == (80, 60), (got["cols"], got["rows"]))
+got = N.run(os.path.join(folder, "both.tif"), study_area_layer=two, service=every)
+arr = seen(os.path.join(folder, "both.tif"))
+check("two polygons apart: one raster of their common rectangle, NoData between them",
+      (got["cols"], got["rows"]) == (350, 320) and int((arr[2] != 255).sum()) == 80 * 60 + 50 * 120, int((arr[2] != 255).sum()))
+got = N.run(os.path.join(folder, "both_whole.tif"), study_area_layer=two, service=every, clip_to_polygons=False)
+check("... or, when asked, the whole rectangle", got["with_imagery"] == 350 * 320 and got["clip"] is False)
+pts = fc("pts", "POINT", [arcpy.PointGeometry(arcpy.Point(XA + 300.5, Y0 + 300.5), sr14),
+                          arcpy.PointGeometry(arcpy.Point(XA + 420.5, Y0 + 380.5), sr14)])
+got = N.run(os.path.join(folder, "points.tif"), study_area_layer=pts, service=every, margin=50)
+check("points with a distance added around them: the rectangle that far beyond them, all of it",
+      (got["cols"], got["rows"]) == (221, 181) and got["with_imagery"] == 221 * 181 and got["clip"] is False,
+      (got["cols"], got["rows"]))
+one = fc("one", "POINT", [arcpy.PointGeometry(arcpy.Point(XA + 300.5, Y0 + 300.5), sr14)])
+raises("one point and no distance: an error that says what to give", N.NaipError,
+       lambda: N.run(os.path.join(folder, "one.tif"), study_area_layer=one, service=every), "distance to add")
+got = N.run(os.path.join(folder, "tri25.tif"), study_area_layer=tri_fc, service=every, margin=25)
+check("a polygon with a distance added: cut to the polygon grown by that distance",
+      abs(got["with_imagery"] - grown) < 0.005 * grown, (got["with_imagery"], grown))
+center = fc("center", "POINT", [arcpy.PointGeometry(arcpy.Point(XA + 350.0, Y0 + 300.0), sr14)])
+circle = arcpy.analysis.Buffer(center, os.path.join(gdb, "circle"), "150 Meters")[0]
+with arcpy.da.SearchCursor(circle, ["SHAPE@"]) as cur:
+    curved = [g.hasCurves for (g,) in cur]
+got = N.run(os.path.join(folder, "circle.tif"), study_area_layer=circle, service=every)
+check("a circle stored as a true curve: cut to the circle, not to its few stored points",
+      curved == [True] and abs(got["with_imagery"] - math.pi * 150 ** 2) < 0.005 * math.pi * 150 ** 2,
+      (curved, got["with_imagery"], math.pi * 150 ** 2))
+geo = fc("tri_degrees", "POLYGON", [poly([to(26914, 4269, x, y) for x, y in TRI], arcpy.SpatialReference(4269))],
+         arcpy.SpatialReference(4269))
+got = N.run(os.path.join(folder, "tri_degrees.tif"), study_area_layer=geo, year="2023", service=every)
+check("the same polygon in degrees: the same raster, to a cell",
+      abs(got["cols"] - 801) <= 1 and abs(got["rows"] - 421) <= 1 and abs(got["with_imagery"] - int(keep_t.sum())) < 0.004 * keep_t.sum(),
+      (got["cols"], got["rows"], got["with_imagery"], int(keep_t.sum())))
+empty = fc("empty", "POLYGON", [])
+raises("a study area with no features: an error", N.NaipError,
+       lambda: N.run(os.path.join(folder, "empty.tif"), study_area_layer=empty, service=every), "no features")
+raises("no study area at all: an error", N.NaipError, lambda: N.run(os.path.join(folder, "empty.tif"), service=every),
+       "Give a study area")
+
+# two zones, other cell sizes and the tile source, through a whole run
+zone_box = arcpy.Extent(PX - 250, PY - 100, PX + 250, PY + 100, spatial_reference=sr14)
+msgs = Msgs()
+got = N.run(os.path.join(folder, "zones.tif"), extent=zone_box, year="2023", service=every, messages=msgs)
+check("a study area on two UTM zones: written in the zone of its middle, with the reason the cells were resampled",
+      got["epsg"] == 26915 and got["zones"] == [26914, 26915] and got["with_imagery"] == got["wanted"]
+      and "two UTM zones" in msgs.all(), (got["epsg"], got["zones"], msgs.all()[-300:]))
+msgs = Msgs()
+got = N.run(os.path.join(folder, "coarse.tif"), study_area_layer=tri_fc, year="2023", service=every, cell_size=5, messages=msgs)
+check("a larger cell size: that size, and the messages say the cells were resampled and why",
+      got["cell"] == 5.0 and got["cols"] in (161, 162) and "a cell size other than the imagery's own" in msgs.all(),
+      (got["cell"], got["cols"]))
+msgs = Msgs()
+got = N.run(os.path.join(folder, "fine.tif"), extent=arcpy.Extent(XA + 100, Y0 + 100, XA + 160, Y0 + 150, spatial_reference=sr14),
+            year="2023", service=every, cell_size=0.5, messages=msgs)
+check("a cell size finer than the imagery's: done, with a warning that it adds no detail",
+      got["cols"] == 120 and "finer than the imagery's own" in msgs.all("warning"), msgs.all("warning"))
+for bad, has in ((0, "greater than zero"), (-2, "greater than zero")):
+    raises("a cell size of %s: an error" % bad, N.NaipError,
+           lambda: N.run(os.path.join(folder, "bad.tif"), study_area_layer=tri_fc, service=every, cell_size=bad), has)
+raises("a negative distance to add: an error", N.NaipError,
+       lambda: N.run(os.path.join(folder, "bad.tif"), study_area_layer=tri_fc, service=every, margin=-5), "cannot be negative")
+msgs = Msgs()
+got = N.run(os.path.join(folder, "tiles.tif"), study_area_layer=tri_fc, service=Tiles([A, B]), messages=msgs)
+arr = seen(os.path.join(folder, "tiles.tif"))
+nd_t = (arr == 255).all(axis=0)
+dark_t = np.zeros_like(keep_t)
+dark_t[zr:zr + 40, zc:zc + 60] = True
+check("the tile source through a whole run: the newest year it holds, the same cells as the files give",
+      got["year"] == 2023 and got["cell"] == 1.0 and np.array_equal(arr[:, keep_t & ~nd_t], want_t[:, keep_t & ~nd_t])
+      and int((nd_t == (keep_t & ~dark_t)).sum()) <= 3 and "2 images of 2023" in msgs.all(),
+      (int((nd_t == (keep_t & ~dark_t)).sum()), msgs.all()[:200]))
+check("... with the warning that cells of 0 in all bands were taken to have no imagery",
+      "taken to have no imagery" in msgs.all("warning"), msgs.all("warning"))
+raises("the tile source asked for an older year: an error that names the other source's use", N.NaipError,
+       lambda: N.run(os.path.join(folder, "tiles21.tif"), study_area_layer=tri_fc, year="2021", service=Tiles([A, B])),
+       "one year of imagery for each place, which here is 2023")
+kept = Tiles([A, B])
+N.run(os.path.join(folder, "tiles_kept.tif"), study_area_layer=tri_fc, service=kept)
+check("the tile source is told the one year the run keeps, before any tile is asked for",
+      kept.kept == [2023] and len(kept.asked) > 0, (kept.kept, len(kept.asked)))
+raises("the tile source whose newest year has three bands: an error, since there is no near infrared band", N.NaipError,
+       lambda: N.run(os.path.join(folder, "tiles3.tif"), study_area_layer=tri_fc,
+                     service=Tiles([A, B], rows=[(2024, "2024-05-01", 0.3, "KS", 3), (2023, "2023-07-20", 1.0, "KS", 4)])),
+       "has 3 bands")
+check("... and nothing was written", not os.path.exists(os.path.join(folder, "tiles3.tif")))
+raises("the tile source with no imagery there: an error", N.NaipError,
+       lambda: N.run(os.path.join(folder, "tiles0.tif"), study_area_layer=tri_fc, service=Tiles([A, B], rows=[])),
+       "no NAIP imagery")
+
+# where an output may go
+check("an output's place: a GeoTIFF in a folder, any name in a file geodatabase",
+      N.check_output(os.path.join(folder, "x.tif")) is None and N.check_output(os.path.join(folder, "x")) is None
+      and N.check_output(os.path.join(gdb2, "x")) is None)
+check("... not the memory workspace, not another format, not a folder that is not there, not nothing",
+      "memory workspace" in N.check_output("memory\\x") and "GeoTIFF" in N.check_output(os.path.join(folder, "x.img"))
+      and "does not exist" in N.check_output(os.path.join(folder, "nowhere", "x.tif")) and "Give the" in N.check_output(""))
+raises("the image and an index under one name: an error", N.NaipError,
+       lambda: N.run(os.path.join(folder, "same.tif"), study_area_layer=tri_fc, service=every,
+                     out_ndvi=os.path.join(folder, "same")), "names of their own")
+raises("an output in a GeoPackage: refused, as by every tool", N.NaipError,
+       lambda: N.run(os.path.join(work, "data.gpkg", "naip"), study_area_layer=tri_fc, service=every), "GeoPackage")
+check("none of the refused runs left a file", not any(n.startswith(("bad", "same", "empty", "one.", "tiles0", "tiles21"))
+                                                    for n in os.listdir(folder)), os.listdir(folder))
+
+# ---- the end --------------------------------------------------------------------------------------------------
+check("nothing in this suite reached, or tried to reach, another computer", guard.attempts == [], guard.attempts)
+guard.stop()
+try:
+    arcpy.management.ClearWorkspaceCache()
+except Exception:                                              # noqa: BLE001
+    pass
+if os.environ.get("KEEP_TEST_DATA") == "1":
+    print("test data kept in", work)
+else:
+    shutil.rmtree(work, ignore_errors=True)
+print("%d passed, %d failed" % (passed, failed))
+sys.exit(1 if failed else 0)

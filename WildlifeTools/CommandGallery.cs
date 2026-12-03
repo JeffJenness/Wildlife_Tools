@@ -220,6 +220,10 @@ namespace WildlifeTools
             {
                 "WildlifeTools_PRISMClimateData",
             }),
+            ("Imagery", new[]
+            {
+                "WildlifeTools_NAIPImagery",
+            }),
         })
         {
         }

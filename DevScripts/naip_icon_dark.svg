@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+<!-- NAIP Imagery: an aerial photograph of fields, a center pivot and a river on a map tile, and a download arrow, dark theme -->
+<defs><clipPath id="tile"><rect x="1.5" y="1.5" width="24" height="24" rx="3"/></clipPath></defs>
+<g clip-path="url(#tile)">
+<rect x="1" y="1" width="25" height="25" fill="#8CC75C"/>
+<rect x="1" y="1" width="11.5" height="9.5" fill="#479E42"/>
+<rect x="12.5" y="1" width="13.5" height="9.5" fill="#E6CF86"/>
+<rect x="1" y="10.5" width="8.5" height="15.5" fill="#D2E491"/>
+<circle cx="19.2" cy="5.8" r="3.3" fill="#479E42"/>
+<path d="M12.5 1 V10.5 M1 10.5 H26 M9.5 10.5 V26" fill="none" stroke="#1E2A36" stroke-opacity="0.55" stroke-width="0.8"/>
+<path d="M0 21.5 C5 16.5 9.5 20 13.5 15.5 C17 11.5 21 13.5 27 9.5" fill="none" stroke="#3C97EA" stroke-width="2.6" stroke-linecap="round"/>
+</g>
+<rect x="1.5" y="1.5" width="24" height="24" rx="3" fill="none" stroke="#9CC9EA" stroke-width="1.2"/>
+<circle cx="24" cy="24" r="7" fill="#1E2A36" stroke="#BFE0F2" stroke-width="1.2"/>
+<path d="M24 19.5 V27 M20.6 23.8 L24 27.4 L27.4 23.8" fill="none" stroke="#BFE0F2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -5,7 +5,7 @@
         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
         xsi:schemaLocation="http://schemas.esri.com/DADF/Registry file:///C:/Program%20Files/ArcGIS/Pro/bin/ArcGIS.Desktop.Framework.xsd">
 
-  <AddInInfo id="{9b04581c-dbfe-4025-8713-1cd30b3b1e47}" version="1.122.92.0" desktopVersion="3.8.0" product="ArcGISPro">
+  <AddInInfo id="{9b04581c-dbfe-4025-8713-1cd30b3b1e47}" version="1.123.93.0" desktopVersion="3.8.0" product="ArcGISPro">
     <Name>Wildlife and Forestry Tools</Name>
     <Description>Analytical, cartographic and data-management tools for wildlife research, landscape analysis and general GIS work, by Jenness Enterprises: home ranges, topographic analysis, corridor design, geometry, random samples, hillshades and more, at every ArcGIS Pro license level. Free software under the GNU GPL; it supports the Lois Engelman Memorial Award. Help: www.jennessent.com</Description>
     <Image>Images\JennessLogo32.png</Image>
@@ -1232,6 +1232,17 @@ Orders a set of points into a short travel route -- a survey route you can load 
             Makes a table of PRISM climate data for the points, lines or polygons of a layer: precipitation, temperature, dew point, vapor pressure deficit and solar radiation, for every date in a span or summarized by month, season, calendar year, water year or a season of your own, and optionally averaged across the years. Reads the netCDF file that PRISM Climate Data writes, and PRISM grids already on the computer as BIL or TIFF files or as rasters in file geodatabases. A point has the value of its cell or a value interpolated from the four nearest cells; a line is summarized by the cells it crosses, weighted by length; a polygon by the cells whose centers lie inside it, weighted by their true areas.<disabledText />
           </tooltip>
         </button>
+        <button id="WildlifeTools_NAIPImagery"
+                caption="NAIP Imagery"
+                className="OnlineData.Naip.NaipButton"
+                loadOnClick="true"
+                smallImage="Images\NAIPImagery_16.png"
+                largeImage="Images\NAIPImagery_32.png"
+                keytip="NI">
+          <tooltip heading="NAIP Imagery">
+            Gets aerial imagery of the National Agriculture Imagery Program (NAIP) for a study area and writes it to one raster of four bands (red, green, blue and near infrared), cut to the study area. The imagery is read from Microsoft's Planetary Computer, which holds the years from 2010 on: only the cells of the study area are read, at their own size of 1 m, 0.6 m or 0.3 m, and any of the years with imagery there can be chosen. NDVI and NDWI rasters can be written as well. Before anything is read the tool says how large the request is. No account is needed.<disabledText />
+          </tooltip>
+        </button>
         <button id="WildlifeTools_UnitConverter"
                 caption="Unit Converter"
                 className="UnitConverter.UnitConverterButton"
@@ -1527,7 +1538,7 @@ Orders a set of points into a short travel route -- a survey route you can load 
                  smallImage="Images\SpeciesOccurrences_16.png"
                  keytip="OD">
           <tooltip heading="Online Data">
-            Tools that find and load data from online sources into the active map: species occurrence records from the Global Biodiversity Information Facility (GBIF.org), observations straight from iNaturalist, animal tracking datasets published in the Movebank Data Repository, burn severity from the MTBS, RAVG and BAER programs of the United States Government, and climate grids from PRISM at Oregon State University.<disabledText />
+            Tools that find and load data from online sources into the active map: species occurrence records from the Global Biodiversity Information Facility (GBIF.org), observations straight from iNaturalist, animal tracking datasets published in the Movebank Data Repository, burn severity from the MTBS, RAVG and BAER programs of the United States Government, climate grids from PRISM at Oregon State University, and NAIP aerial imagery of the USDA Farm Service Agency.<disabledText />
           </tooltip>
         </gallery>
         <gallery id="WildlifeTools_EcologicalGallery"
