@@ -56,6 +56,7 @@ verifying against real, multi-projection data.
 import os
 import re
 import json
+import time
 from datetime import datetime
 
 import numpy as np
@@ -1645,6 +1646,107 @@ def folder_table_missing_folder(path, running=False):
                 "exist.".format(os.path.basename(got[0]), parent))
     return ("The folder {} does not exist. The table cannot be written "
             "unless the folder is there when the tool runs.".format(parent))
+
+
+# What ArcGIS leaves beside a table named with no extension (see
+# remove_new_empty_info_folder). Only what came AFTER the tool was asked is
+# ever taken away, and "after" means by more than this: the file system's
+# clock and Python's differ by a little (0.0013 s measured). A folder a
+# script made in the line before its call was stamped 0.001 to 0.002 s
+# before the tool was asked; ArcGIS made its own 0.109 to 0.157 s after
+# (the ninth reader, 3 December 2026: 15 and 40 calls of the two zonal tools).
+INFO_ASKED_MARGIN_SECONDS = 0.02
+# And, for a dialog that was opened long before: written no more than this
+# many seconds before the pass of the dialog code began. In a script's call
+# ArcGIS's arc.dir was 0.0024 s old then (the median of 820 calls), and
+# 0.11 s at the most with the processor shared (680 calls).
+NEW_INFO_FOLDER_SECONDS = 2.0
+
+
+def remove_new_empty_info_folder(path, asked, since=None):
+    """Takes away what ArcGIS has left beside the table ``path`` in a plain
+    folder SINCE THE TOOL WAS ASKED: the empty index ``info\\arc.dir``, and
+    the folder ``info`` with it when that too was made since. True when
+    something was removed.
+
+    ``asked``: the moment the tool was first asked for anything (as
+    time.time() gives it; the table tools note it when ArcGIS asks for their
+    parameters). Not known (None): nothing is removed. ``since``: the moment
+    the pass of the dialog code began (now when left out).
+
+    ArcGIS reads an output table given in a folder with no extension as an
+    INFO table, the format of workstation ArcInfo, and to look for it there
+    it makes the folder an ArcInfo workspace: a folder ``info`` holding an
+    empty index, ``arc.dir``. When a script leaves out an optional parameter
+    of a tool, ArcGIS looks BEFORE the toolbox's code has put .dbf on the
+    name, and the empty folder stays beside name.dbf (measured 3 December
+    2026 with a tool that does nothing; ArcGIS's own Table To Table leaves
+    the same folder beside its t.dbf). Jeff, that day: "if our action
+    created that empty info folder, we should remove it". And his standing
+    rule, which comes first: a tool never deletes or changes anything that
+    was there before it was asked to do something.
+
+    What is removed:
+    - ``arc.dir`` in a folder named info, when it is EMPTY (0 bytes: an
+      index with no table in it; the first INFO table makes it 380 bytes),
+      was last written after the tool was asked (by more than
+      INFO_ASKED_MARGIN_SECONDS), no more than NEW_INFO_FOLDER_SECONDS
+      before ``since`` and not in the future, and no file of an INFO table
+      (arc0000.dat and the like) is beside it;
+    - the folder itself, when it then holds nothing and was MADE after the
+      tool was asked (by more than the same margin).
+    What that leaves alone: an empty info folder that another tool left a
+    moment before (ArcGIS's own Table To Table does), a person's own empty
+    arc.dir, and a folder named info that a person made, even in the line
+    before the call and even empty: it stays, as empty as it was. (The
+    eighth and ninth readers of 3 December 2026 each found one of these
+    removed by an earlier form of this rule, which went by age alone.)
+
+    The index is judged by when it was WRITTEN, not made: Windows gives a
+    file made under a name that was deleted up to ten seconds before the old
+    file's time of making (measured; after twenty seconds a new one; a
+    folder always gets a new one). ArcGIS does not write to an index that is
+    already there, so one that was there before stays as old as it was
+    (measured).
+
+    A folder of coverages, grids or INFO tables has an ``arc.dir`` with
+    entries and more files beside it, and is never touched."""
+    got = _folder_table(path)
+    if got is None or asked is None:
+        return False
+    try:
+        after = float(asked) + INFO_ASKED_MARGIN_SECONDS
+        parent = os.path.dirname(got[0].replace("/", "\\").rstrip("\\"))
+        info = os.path.join(parent, "info")
+        if (not parent or not os.path.isdir(info) or os.path.islink(info)
+                or getattr(os.path, "isjunction", lambda p: False)(info)):
+            return False
+        names = os.listdir(info)
+        mine = [n for n in names if n.lower() == "arc.dir"]
+        others = [n for n in names if n.lower() != "arc.dir"]
+        if len(mine) != 1 or any(re.match(r"arc\d", n.lower()) for n in others):
+            return False
+        index = os.path.join(info, mine[0])
+        if (not os.path.isfile(index) or os.path.islink(index)
+                or os.path.getsize(index) != 0):
+            return False
+        now = time.time()
+        start = now if since is None else float(since)
+        written = os.stat(index).st_mtime
+        if not (max(after, start - NEW_INFO_FOLDER_SECONDS) <= written <= now + 1.0):
+            return False
+        made = os.stat(info)
+        made = getattr(made, "st_birthtime", made.st_ctime)
+        whole = not others and after <= made <= now + 1.0
+        os.remove(index)
+        if whole:
+            try:
+                os.rmdir(info)
+            except OSError:
+                pass        # something was put into it in that instant
+        return True
+    except Exception:
+        return False
 
 
 def container_table_name_problem(path):

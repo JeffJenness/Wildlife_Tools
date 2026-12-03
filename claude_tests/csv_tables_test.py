@@ -1318,6 +1318,380 @@ check("the other table tools into a GeoPackage and into a mobile geodatabase (As
       "written under its name with the columns and the rows of the geodatabase table, and nothing called dbf or "
       "main is left", not wrong_there, wrong_there)
 
+# ---- 6d. what ArcGIS leaves for a table named without an extension: folder\info\arc.dir ------------------
+# (3 December 2026. ArcGIS reads folder\t as an INFO table and, to look for it, makes folder\info with an empty
+# arc.dir in it. When a script leaves out an optional parameter it looks BEFORE the toolbox has put .dbf on the
+# name, and the empty folder stayed beside t.dbf. Jeff: "if our action created that empty info folder, we
+# should remove it." His standing rule comes first: a tool never deletes or changes anything that was there
+# before it was asked to do something. The eighth reader: a folder named info that a PERSON made a moment
+# before went with it. The ninth: so did a pair ArcGIS's own Table To Table had left two seconds before, and a
+# person's own empty arc.dir. Now the tool notes the moment it is asked, and touches nothing older.)
+import _winapi  # noqa: E402
+import ctypes  # noqa: E402
+import time  # noqa: E402
+from ctypes import wintypes  # noqa: E402
+
+
+def set_times(path_, when, made=None):
+    """Sets the times Windows keeps for a file or a folder: last read and last written at ``when``, made at
+    ``made`` (at ``when`` when left out)."""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k32.SetFileTime.restype = wintypes.BOOL
+    k32.SetFileTime.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME),
+                                ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME)]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    def stamp(t_):
+        ticks = int(round((t_ + 11644473600) * 10000000))
+        return wintypes.FILETIME(ticks & 0xFFFFFFFF, ticks >> 32)
+
+    handle = k32.CreateFileW(path_, 0x100, 7, None, 3, 0x02000000, None)     # write attributes; a folder too
+    if handle in (None, wintypes.HANDLE(-1).value):
+        raise OSError("cannot open %s: %d" % (path_, ctypes.get_last_error()))
+    try:
+        born_, other_ = stamp(when if made is None else made), stamp(when)
+        if not k32.SetFileTime(handle, ctypes.byref(born_), ctypes.byref(other_), ctypes.byref(other_)):
+            raise OSError("cannot set the times of %s: %d" % (path_, ctypes.get_last_error()))
+    finally:
+        k32.CloseHandle(handle)
+
+
+def info_folder(parent_, files=(("arc.dir", b""),), folder_age=0.0, index_age=0.0, index_made_age=None):
+    """A folder ``parent_\\info`` holding ``files``. Returns the time its arc.dir was last written (None when
+    it has none). The folder was made ``folder_age`` seconds ago; its arc.dir was last written ``index_age``
+    seconds ago and made ``index_made_age`` seconds ago (the same, when left out). Negative: in the future."""
+    info_ = os.path.join(parent_, "info")
+    os.makedirs(info_)
+    for n_, bytes_ in files:
+        with open(os.path.join(info_, n_), "wb") as fh_:
+            fh_.write(bytes_)
+    now_, written_ = time.time(), None
+    if any(n_ == "arc.dir" for n_, _b in files):
+        written_ = now_ - index_age
+        set_times(os.path.join(info_, "arc.dir"), written_,
+                  None if index_made_age is None else now_ - index_made_age)
+    set_times(info_, now_ - folder_age)
+    return written_
+
+
+def holds(parent_):
+    """What a folder's info folder holds: {name: bytes}, or None when there is none."""
+    info_ = os.path.join(parent_, "info")
+    if not os.path.isdir(info_):
+        return None
+    return {n_: open(os.path.join(info_, n_), "rb").read() for n_ in sorted(os.listdir(info_))
+            if os.path.isfile(os.path.join(info_, n_))}
+
+
+MONTH = 30 * 86400.0
+info_work = os.path.join(work, "info_folders")
+os.makedirs(info_work)
+junctions = []
+
+
+def junction_to_pair(d_):
+    """``d_\\info`` is a junction to another folder's info folder, which holds a new empty arc.dir."""
+    target_ = d_ + "_elsewhere"
+    os.makedirs(target_)
+    written_ = info_folder(target_)
+    _winapi.CreateJunction(os.path.join(target_, "info"), os.path.join(d_, "info"))
+    junctions.append(os.path.join(d_, "info"))
+    return written_
+
+
+def asked_before(seconds_, began_after=None):
+    """The tool was asked ``seconds_`` before the arc.dir was written (after it, when negative); the pass of
+    the dialog code began ``began_after`` seconds after it was written (now, when left out)."""
+    return lambda now_, written_: (written_ - seconds_, None if began_after is None else written_ + began_after)
+
+
+EMPTY, MINE = {"arc.dir": b""}, {"notes.txt": b"mine"}
+unit, wanted_unit = {}, {}
+for key_, make_, when_, wanted_ in (
+        # (what the helper says, whether info is still there, what it holds afterwards)
+        ("ArcGIS's pair, the folder and an empty arc.dir of one instant, 0.15 s after the tool was asked",
+         lambda d_: info_folder(d_), asked_before(0.15), (True, False, None)),
+        ("the same with the two 0.07 s apart, as on a busy processor",
+         lambda d_: info_folder(d_, folder_age=0.07), asked_before(0.15), (True, False, None)),
+        ("a pair 0.03 s after the tool was asked",
+         lambda d_: info_folder(d_), asked_before(0.03), (True, False, None)),
+        ("a pair 0.01 s after the tool was asked: too near to be told from before",
+         lambda d_: info_folder(d_), asked_before(0.01), (False, True, EMPTY)),
+        ("a pair that was there 0.15 s BEFORE the tool was asked, as another tool leaves one",
+         lambda d_: info_folder(d_), asked_before(-0.15), (False, True, EMPTY)),
+        ("a pair, and the moment the tool was asked is not known",
+         lambda d_: info_folder(d_), lambda now_, written_: (None, None), (False, True, EMPTY)),
+        ("a pair written a second and a half before the pass began",
+         lambda d_: info_folder(d_), asked_before(0.15, 1.5), (True, False, None)),
+        ("a pair written three seconds before the pass began",
+         lambda d_: info_folder(d_), asked_before(0.15, 3.0), (False, True, EMPTY)),
+        ("a pair stamped an hour in the future",
+         lambda d_: info_folder(d_, folder_age=-3600.0, index_age=-3600.0),
+         lambda now_, written_: (now_ - 0.15, None), (False, True, EMPTY)),
+        ("an index with a table in it",
+         lambda d_: info_folder(d_, (("arc.dir", b"x" * 380),)), asked_before(0.15),
+         (False, True, {"arc.dir": b"x" * 380})),
+        ("an empty index beside a table's file",
+         lambda d_: info_folder(d_, (("arc.dir", b""), ("arc0000.dat", b""))), asked_before(0.15),
+         (False, True, {"arc.dir": b"", "arc0000.dat": b""})),
+        ("a person's old folder holding archive.txt, and the arc.dir just put into it",
+         lambda d_: info_folder(d_, (("arc.dir", b""), ("archive.txt", b"mine")), folder_age=MONTH),
+         asked_before(0.15), (True, True, {"archive.txt": b"mine"})),
+        ("a person's own EMPTY folder made 0.1 s before the tool was asked, and the arc.dir put into it",
+         lambda d_: info_folder(d_, folder_age=0.2), asked_before(0.1), (True, True, {})),
+        ("an empty folder made 0.01 s after the tool was asked: too near to be told from before",
+         lambda d_: info_folder(d_, folder_age=0.09), asked_before(0.1), (True, True, {})),
+        ("a person's own empty arc.dir, written two seconds before the tool was asked, beside their notes.txt",
+         lambda d_: info_folder(d_, (("arc.dir", b""), ("notes.txt", b"mine")), folder_age=MONTH, index_age=2.0),
+         asked_before(-2.0), (False, True, {"arc.dir": b"", "notes.txt": b"mine"})),
+        ("an arc.dir written just now that Windows says was MADE thirty days ago, in a person's old folder",
+         lambda d_: info_folder(d_, folder_age=MONTH, index_made_age=MONTH), asked_before(0.15), (True, True, {})),
+        ("an arc.dir made just now and last WRITTEN thirty days ago, as a copy of an old one is",
+         lambda d_: info_folder(d_, folder_age=MONTH, index_age=MONTH, index_made_age=0.0),
+         lambda now_, written_: (now_ - 0.15, None), (False, True, EMPTY)),
+        ("a pair made thirty days ago",
+         lambda d_: info_folder(d_, folder_age=MONTH, index_age=MONTH),
+         lambda now_, written_: (now_ - 0.15, None), (False, True, EMPTY)),
+        ("a person's folder with a file of theirs only",
+         lambda d_: info_folder(d_, (("notes.txt", b"mine"),)), lambda now_, written_: (now_ - 0.15, None),
+         (False, True, MINE)),
+        ("nothing in it",
+         lambda d_: info_folder(d_, ()), lambda now_, written_: (now_ - 0.15, None), (False, True, {})),
+        ("a FILE named info",
+         lambda d_: open(os.path.join(d_, "info"), "wb").close(), lambda now_, written_: (now_ - 0.15, None),
+         (False, True, None)),
+        ("a junction named info that leads to another folder's new pair",
+         junction_to_pair, asked_before(0.15), (False, True, EMPTY))):
+    d_ = os.path.join(info_work, "u%02d" % len(unit))
+    os.makedirs(d_)
+    asked_, since_ = when_(time.time(), make_(d_))
+    said_ = MH.remove_new_empty_info_folder(os.path.join(d_, "t.dbf"), asked_, since_)
+    unit[key_] = (said_, os.path.exists(os.path.join(d_, "info")), holds(d_))
+    wanted_unit[key_] = wanted_
+for link_ in junctions:
+    try:
+        os.rmdir(link_)                                          # the junction itself, not what it leads to
+    except OSError:
+        pass
+wrong_unit = {k_: (unit[k_][0], unit[k_][1], None if unit[k_][2] is None else sorted(unit[k_][2]))
+              for k_ in unit if unit[k_] != wanted_unit[k_]}
+check("the helper that takes away what ArcGIS has left since the tool was asked: the folder info and its empty "
+      "arc.dir go when both came after that moment, be they of one instant or 0.07 s apart; a pair that was "
+      "there before the tool was asked, as another tool leaves one, stays, and so does everything when that "
+      "moment is not known, is too near (0.01 s), or the arc.dir was written three seconds before the pass, a "
+      "month ago or in the future; an index with a table in it and an empty index beside a table's file stay; "
+      "a person's own folder named info STAYS, old or new, empty or not, and loses only the arc.dir put into "
+      "it since; their own empty arc.dir stays; the arc.dir is judged by when it was written, not made; a "
+      "folder with nothing, a FILE named info and a junction named info are not touched (%d cases)" % len(unit),
+      not wrong_unit and len(unit) == 22, wrong_unit)
+in_gdb = os.path.join(work, "info_holder.gdb")
+arcpy.management.CreateFileGDB(work, "info_holder.gdb")
+nowhere = os.path.join(info_work, "cwd")
+os.makedirs(nowhere)
+asked_ = min(info_folder(place_) for place_ in (in_gdb, nowhere)) - 0.15    # pairs the helper WOULD remove
+was_cwd = os.getcwd()
+os.chdir(nowhere)
+try:
+    other_places = {
+        "a geodatabase's own folder": MH.remove_new_empty_info_folder(os.path.join(in_gdb, "t"), asked_),
+        "a bare name with no folder": MH.remove_new_empty_info_folder("t", asked_),
+        "no value": MH.remove_new_empty_info_folder("", asked_),
+    }
+finally:
+    os.chdir(was_cwd)
+still_there = {place_: holds(place_) == EMPTY for place_ in (in_gdb, nowhere)}
+would_go = MH.remove_new_empty_info_folder(os.path.join(nowhere, "t.dbf"), asked_)
+check("and it looks only beside a table in a plain folder: a pair it would remove there (and does, once the "
+      "table is named in that folder) is left alone in a geodatabase's own folder, and in the current folder "
+      "when the name is bare or empty", not any(other_places.values()) and all(still_there.values())
+      and would_go and holds(nowhere) is None, (other_places, still_there, would_go, holds(nowhere)))
+shutil.rmtree(os.path.join(in_gdb, "info"), ignore_errors=True)
+
+# ... and through the toolbox: a table named without an extension, the optional parameters left out
+info_runs = []
+for label_, call in (
+        ("Slope Zonal Statistics as Table", lambda o_: arcpy.jenness.SlopeZonalStatisticsAsTable(zones, "Zone", slope_tif, o_)),
+        ("Aspect Zonal Statistics as Table", lambda o_: arcpy.jenness.AspectZonalStatisticsAsTable(zones, "Zone", aspect_tif, o_))):
+    for case_, prepare, name_, same_as_before in (
+            ("a folder with nothing in it", lambda d_: None, "t", None),
+            ("a folder with an INFO table in it", lambda d_: arcpy.management.CreateTable(d_, "kept"), "t", True),
+            ("a folder with an empty INFO workspace made thirty days ago",
+             lambda d_: info_folder(d_, folder_age=MONTH, index_age=MONTH), "t", True),
+            ("a person's own empty folder named info, made in the line before the call",
+             lambda d_: os.makedirs(os.path.join(d_, "info")), "t", True),
+            ("a person's folder named info with a file of theirs",
+             lambda d_: info_folder(d_, (("notes.txt", b"mine"),), folder_age=MONTH), "t", True),
+            ("a pair something else left in the line before the call",
+             lambda d_: info_folder(d_), "t", True),
+            ("a pair ArcGIS's own Table To Table left in the line before the call",
+             lambda d_: arcpy.conversion.TableToTable(zones, d_, "other"), "t", True),
+            ("a person's own empty arc.dir, written in the line before the call, beside their notes.txt",
+             lambda d_: info_folder(d_, (("arc.dir", b""), ("notes.txt", b"mine")), folder_age=MONTH), "t", True),
+            ("a pair something else left in the line before, the table named t.dbf",
+             lambda d_: info_folder(d_), "t.dbf", True)):
+        d_ = os.path.join(info_work, "r%02d" % len(os.listdir(info_work)))
+        os.makedirs(d_)
+        prepare(d_)
+        before_ = holds(d_)
+        try:
+            call(os.path.join(d_, name_))
+        except Exception as e_:                                  # noqa: BLE001
+            info_runs.append((label_, case_, " ".join(("%s %s" % (e_, arcpy.GetMessages(2))).split())[:300]))
+            continue
+        if not os.path.isfile(os.path.join(d_, "t.dbf")):
+            info_runs.append((label_, case_, "no t.dbf", sorted(os.listdir(d_))))
+        after_ = holds(d_)
+        if same_as_before is None and after_ is not None:
+            info_runs.append((label_, case_, "an info folder was left", sorted(after_)))
+        if same_as_before and after_ != before_:
+            info_runs.append((label_, case_, "the info folder that was there is changed",
+                              None if before_ is None else {k_: len(v_) for k_, v_ in before_.items()},
+                              None if after_ is None else {k_: len(v_) for k_, v_ in after_.items()}))
+check("Slope and Aspect Zonal Statistics as Table, asked from a script for a table named without an extension "
+      "and with the optional parameters left out: the table is t.dbf and no info folder is left beside it; a "
+      "folder that already had an INFO table keeps its info folder byte for byte, as does an empty INFO "
+      "workspace made thirty days ago; a person's own folder named info, empty and made in the line before the "
+      "call, is still there and still empty, and one with a file of theirs holds that file and nothing more; "
+      "an empty info folder that something else left in the line before the call (ArcGIS's own Table To Table "
+      "among them) is still there with its arc.dir, and so is a person's own empty arc.dir",
+      not info_runs, info_runs)
+spaced = os.path.join(work, "info spaced")
+os.makedirs(spaced)
+try:
+    arcpy.jenness.SlopeZonalStatisticsAsTable(zones, "Zone", slope_tif, os.path.join(spaced, "t"))
+    said_spaced = "RAN %s" % sorted(os.listdir(spaced))
+except Exception as e_:                                          # noqa: BLE001
+    said_spaced = " ".join(("%s %s" % (e_, arcpy.GetMessages(2))).split())[:300]
+print("     (measured, not judged: the same call into a folder with a space in its name: %s)" % said_spaced)
+
+
+# ... and what the nine tools' wrapper hands to that helper
+@pyt._folder_tables
+class NotesItsTime(object):
+    """A table tool whose own dialog code takes a while and notes the time in the middle of it."""
+    inside = None
+
+    def getParameterInfo(self):
+        return []
+
+    def updateParameters(self, parameters):
+        time.sleep(0.05)
+        NotesItsTime.inside = time.time()
+        time.sleep(0.05)
+
+    def updateMessages(self, parameters):
+        return
+
+    def execute(self, parameters, messages):
+        return
+
+
+handed = []
+p_bare = arcpy.Parameter(displayName="Output table", name="out_table", datatype="DETable",
+                         parameterType="Required", direction="Output")
+p_named = arcpy.Parameter(displayName="Second table", name="out_table_2", datatype="DETable",
+                          parameterType="Optional", direction="Output")
+p_bare.value, p_named.value = os.path.join(info_work, "t"), os.path.join(info_work, "u.dbf")
+real_helper = MH.remove_new_empty_info_folder
+MH.remove_new_empty_info_folder = lambda *a_, **k_: handed.append((a_, k_)) or False
+try:
+    t_before = time.time()
+    time.sleep(0.02)
+    tool_ = NotesItsTime()
+    tool_.getParameterInfo()
+    time.sleep(0.02)
+    t_between = time.time()
+    time.sleep(0.02)
+    tool_.updateParameters([p_bare, p_named])
+finally:
+    MH.remove_new_empty_info_folder = real_helper
+one_ = handed[0][0] if len(handed) == 1 and len(handed[0][0]) == 3 and not handed[0][1] else (None, None, None)
+check("the wrapper of the table tools asks the helper once in a pass, about the table that came with no "
+      "extension and not about the one that came as u.dbf, and hands it two times: the moment the tool was "
+      "asked for its parameters, and the moment the pass began, which is BEFORE the tool's own dialog code "
+      "ran; the bare name has its .dbf afterwards",
+      one_[0] == os.path.join(info_work, "t")
+      and isinstance(one_[1], float) and isinstance(one_[2], float)
+      and t_before < one_[1] < t_between < one_[2] < NotesItsTime.inside
+      and (p_bare.valueAsText or "").endswith("t.dbf") and (p_named.valueAsText or "").endswith("u.dbf"),
+      (handed, t_before, t_between, NotesItsTime.inside, p_bare.valueAsText, p_named.valueAsText))
+
+# ---- 6e. a zone field named by a script ------------------------------------------------------------------
+# (the eighth reader: zone_field="zone" where the field is Zone, or a field that is not there, was silently
+# replaced by the first field, the ObjectID: every feature a zone of its own, and no word said)
+zone_values = {r_[0] for r_ in arcpy.da.SearchCursor(zones, ["Zone"])}
+given_field = []
+for label_, call in (
+        ("Slope, the optional parameters left out",
+         lambda zf_, o_: arcpy.jenness.SlopeZonalStatisticsAsTable(zones, zf_, slope_tif, o_)),
+        ("Slope, every parameter given",
+         lambda zf_, o_: arcpy.jenness.SlopeZonalStatisticsAsTable(
+             in_zone_data=zones, zone_field=zf_, in_raster=slope_tif, out_table=o_, ignore_nodata=True,
+             statistics_type="All statistics", slope_units="Degrees (-90 to 90)", use_absolute=True)),
+        ("Aspect, the optional parameters left out",
+         lambda zf_, o_: arcpy.jenness.AspectZonalStatisticsAsTable(zones, zf_, aspect_tif, o_))):
+    for zf_ in ("zone", "ZONE"):
+        out_ = arcpy.CreateUniqueName("zf_given", gdb)
+        try:
+            call(zf_, out_)
+            names_ = [f.name for f in arcpy.ListFields(out_) if f.type != "OID"]
+            if "Zone" not in names_ or "OBJECTID_1" in names_:
+                given_field.append((label_, zf_, "columns", names_[:5]))
+            elif {r_[0] for r_ in arcpy.da.SearchCursor(out_, ["Zone"])} != zone_values:
+                given_field.append((label_, zf_, "zones", sorted({r_[0] for r_ in arcpy.da.SearchCursor(out_, ["Zone"])})[:5]))
+        except Exception as e_:                                  # noqa: BLE001
+            given_field.append((label_, zf_, " ".join(("%s %s" % (e_, arcpy.GetMessages(2))).split())[:300]))
+    out_ = arcpy.CreateUniqueName("zf_nope", gdb)
+    try:
+        call("Nope", out_)
+        given_field.append((label_, "Nope", "RAN", [f.name for f in arcpy.ListFields(out_)][:4]))
+    except Exception as e_:                                      # noqa: BLE001
+        if "000800" not in str(e_) or arcpy.Exists(out_):
+            given_field.append((label_, "Nope", " ".join(str(e_).split())[:300], arcpy.Exists(out_)))
+check("a zone field named by a script: zone or ZONE where the field is Zone gives the zones of that field, in a "
+      "column named Zone; a field that is not there is refused by ArcGIS (ERROR 000800) and no table is "
+      "written; in neither case are the zones silently the features' object IDs. Both zonal tools, with the "
+      "optional parameters left out and with every parameter given", not given_field, given_field)
+
+
+class Flagged(object):
+    """A parameter as the dialog code meets it: a real arcpy.Parameter for the value, and the two flags that
+    only ArcGIS can set, held here."""
+
+    def __init__(self, value_, altered_, validated_):
+        self.p = arcpy.Parameter(displayName="p", name="p", datatype="GPString", parameterType="Optional",
+                                 direction="Input")
+        self.p.value = value_
+        self.altered, self.hasBeenValidated = altered_, validated_
+
+    valueAsText = property(lambda self: self.p.valueAsText)
+    value = property(lambda self: self.p.value, lambda self, v_: setattr(self.p, "value", v_))
+
+
+kept, wanted_kept = {}, {}
+for key_, value_, altered_, other_validated, names_, wanted_ in (
+        ("the field as it is named, first pass", "Zone", True, False, ["OBJECTID", "Zone"], "Zone"),
+        ("other letters, first pass", "zone", True, False, ["OBJECTID", "Zone"], "Zone"),
+        ("other letters, a later pass", "ZONE", True, True, ["OBJECTID", "Zone"], "Zone"),
+        ("no field of the data, first pass", "Nope", True, False, ["OBJECTID", "Zone"], "Nope"),
+        ("no field of the data, a later pass (other data were just chosen in the dialog)", "Nope", True, True,
+         ["OBJECTID", "Zone"], "OBJECTID"),
+        ("a value nobody gave, first pass", "Nope", False, False, ["OBJECTID", "Zone"], "OBJECTID"),
+        ("nothing yet, first pass", None, False, False, ["OBJECTID", "Zone"], "OBJECTID"),
+        ("no field of the data, and the data have no fields to offer", "Nope", True, True, [], "Nope")):
+    data_, field_ = Flagged("zones", True, other_validated), Flagged(value_, altered_, False)
+    pyt._keep_given_field([data_, field_], field_, names_)
+    kept[key_], wanted_kept[key_] = field_.valueAsText, wanted_
+wrong_kept = {k_: kept[k_] for k_ in kept if kept[k_] != wanted_kept[k_]}
+check("the rule for a field parameter whose list has just been filled (flags held by stand-ins around real "
+      "parameters): the field as named stays; other letters become the field's own name on any pass; a name "
+      "that is no field stays on the first pass, for ArcGIS to refuse, and gives way to the first name on a "
+      "later pass, when other data were just chosen in the dialog; a value nobody gave, or none, becomes the "
+      "first name; with no names to offer nothing is changed", not wrong_kept, wrong_kept)
+
 check("after all the runs no table a .csv was built in is left in the memory workspace, and no half-written file "
       "in the folder", in_memory() == [] and not [f for f in os.listdir(folder) if f.endswith(".writing")],
       (in_memory(), [f for f in os.listdir(folder) if f.endswith(".writing")]))

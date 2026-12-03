@@ -603,6 +603,55 @@ def _refuse_spaced_table_names(parameters):
             pass
 
 
+def _bare_folder_tables(parameters):
+    """For the start of a pass of a table tool's dialog code: the time, and
+    the output tables that come to this pass named in a folder with NO
+    extension. Those are the names ArcGIS reads as INFO tables (see
+    _drop_new_info_folders)."""
+    import time as _time
+    began, found = _time.time(), []
+    for p in _output_tables(parameters):
+        try:
+            v = p.valueAsText
+            bare = mahalanobis.without_trailing_separator(v) or v
+            if bare and mahalanobis.folder_table_default(bare):
+                found.append(bare)
+        except Exception:
+            pass
+    return began, found
+
+
+# The moment each table tool was last asked for its parameters: the first
+# thing ArcGIS asks of a tool, in a script's call and when a dialog opens.
+# By class name. See _drop_new_info_folders.
+_TABLE_TOOL_ASKED = {}
+
+
+def _drop_new_info_folders(tables, asked, since):
+    """Takes away what ArcGIS has left beside the ``tables`` (paths, as
+    _bare_folder_tables gives them) since the tool was ``asked`` for its
+    parameters. ArcGIS reads an output table given in a folder with no
+    extension as an INFO table, and to look for it makes the folder an
+    ArcInfo workspace: a folder named info with an empty arc.dir in it. When
+    a script leaves out an optional parameter, ArcGIS looks before
+    _dbf_for_folder_tables has put .dbf on the name, and the empty folder
+    stayed beside name.dbf (measured 3 December 2026; ArcGIS's own Table To
+    Table leaves the same). Jeff, that day: "if our action created that
+    empty info folder, we should remove it". Only an empty arc.dir written
+    since the tool was asked is removed, and the folder with it only when it
+    too was made since: mahalanobis.remove_new_empty_info_folder. What was
+    there before the tool was asked is never this tool's to remove, however
+    new it is (the ninth reader of that day: a folder ArcGIS's own Table To
+    Table had left two seconds before was taken away). Asked only in a pass
+    to which a table came with no extension: a table named t.dbf or t.csv
+    from the start brings no such folder."""
+    for v in tables:
+        try:
+            mahalanobis.remove_new_empty_info_folder(v, asked, since)
+        except Exception:
+            pass
+
+
 def _same_suggestion(value, suggested):
     """True when a table parameter still holds the name the tool suggested,
     with or without the .dbf that _dbf_for_folder_tables puts on a name in
@@ -631,10 +680,21 @@ def _folder_tables(cls):
     one that does not."""
     own_parameters, own_messages = cls.updateParameters, cls.updateMessages
     own_execute = cls.execute
+    own_info = getattr(cls, "getParameterInfo", None)
+
+    def getParameterInfo(self):
+        # The moment the tool is asked for anything. Nothing older than
+        # this is ever this tool's to remove (_drop_new_info_folders).
+        import time as _time
+        _TABLE_TOOL_ASKED[cls.__name__] = _time.time()
+        return own_info(self)
 
     def updateParameters(self, parameters):
+        began, bare = _bare_folder_tables(parameters)
         got = own_parameters(self, parameters)
         _dbf_for_folder_tables(parameters)
+        _drop_new_info_folders(bare, _TABLE_TOOL_ASKED.get(cls.__name__),
+                               began)
         return got
 
     def updateMessages(self, parameters):
@@ -665,6 +725,8 @@ def _folder_tables(cls):
             except Exception:
                 pass
 
+    if own_info is not None:
+        cls.getParameterInfo = getParameterInfo
     cls.updateParameters = updateParameters
     cls.updateMessages = updateMessages
     cls.execute = execute
@@ -742,6 +804,36 @@ def _given_on_first_pass(parameters, *params):
     raster gets its suggestion either way."""
     return (_first_validation_cycle(parameters)
             and any(p.altered for p in params))
+
+
+def _keep_given_field(parameters, p_field, names):
+    """Sets a field parameter once its list of ``names`` has been filled from
+    the data: the first name, unless a field was GIVEN.
+
+    A field given in other letters is that field (ArcGIS does not tell field
+    names apart by their case). A name that is NO field of the data, met on
+    the FIRST validation pass (a script's call, a model, a dialog opened
+    with its values filled in), is left as it is, and ArcGIS refuses it
+    (ERROR 000800, not a member of the list). It used to be replaced by the
+    first name, the ObjectID: Slope and Aspect Zonal Statistics as Table,
+    asked from a script for zone_field="zone" where the field is Zone, or
+    for a field that is not there, summarized every feature as a zone of its
+    own and said no word (the reader of 3 December 2026).
+
+    On a LATER pass, when other data have just been chosen in the dialog, a
+    field chosen before that the new data do not have still gives way to
+    the first name, as it always did. The same holds for anything else that
+    validates again with only the data changed (a model that looks at a
+    step a second time, perhaps: simulated outside Pro only, not seen in
+    Pro)."""
+    given = (p_field.valueAsText or "") if p_field.altered else ""
+    if given and given in names:
+        return
+    same = [n for n in names if given and n.lower() == given.lower()]
+    if same:
+        p_field.value = same[0]
+    elif names and not (given and _given_on_first_pass(parameters, p_field)):
+        p_field.value = names[0]
 
 
 def _keep_suggested_output(parameters, p_in, p_out, workspace, proposed, ours, pros,
@@ -7276,9 +7368,7 @@ class AspectZonalStatisticsAsTable(object):
                     except Exception:
                         names = []
                     zf.filter.list = names
-                    if names and (not zf.altered or
-                                  zf.valueAsText not in names):
-                        zf.value = names[0]
+                    _keep_given_field(parameters, zf, names)
         inr = P["in_raster"]
         if (inr.valueAsText and not inr.hasBeenValidated
                 and not _given_on_first_pass(parameters, P["input_convention"])):
@@ -7515,9 +7605,7 @@ class SlopeZonalStatisticsAsTable(object):
                     except Exception:
                         names = []
                     zf.filter.list = names
-                    if names and (not zf.altered or
-                                  zf.valueAsText not in names):
-                        zf.value = names[0]
+                    _keep_given_field(parameters, zf, names)
         inr = P["in_raster"]
         if (inr.valueAsText and not inr.hasBeenValidated
                 and not _given_on_first_pass(parameters, P["slope_units"])):
@@ -19546,7 +19634,8 @@ class LoadBurnSeverityBundle(object):
             name="out_perimeters", datatype="DEFeatureClass",
             parameterType="Optional", direction="Output")
         summary = arcpy.Parameter(
-            displayName="Output summary table (in a file geodatabase)",
+            displayName="Output summary table (in a file geodatabase, "
+                        "or a .csv file in a folder)",
             name="out_summary", datatype="DETable",
             parameterType="Optional", direction="Output")
         found = arcpy.Parameter(
