@@ -155,10 +155,25 @@ def _write_layer_file(out_fc, name, messages, transp_field="Transparency"):
     ws = os.path.dirname(out_fc)
     # Normalized before the suffix test (trailing separators / forward slashes
     # defeat a bare endswith), and .sde counts as a geodatabase too -- this
-    # mirrors mahalanobis.is_gdb_workspace inline (no mahalanobis import here).
+    # mirrors mahalanobis.is_gdb_workspace inline.
     ws_norm = ws.lower().replace("/", "\\").rstrip("\\")
     in_memory = ws_norm.split("\\", 1)[0] in ("memory", "in_memory")
     is_gdb = ws_norm.endswith((".gdb", ".sde"))
+    # An output in a FEATURE DATASET (x.gdb\maps\shadow): the workspace of
+    # the layer's data is the geodatabase, the dataset is named beside it,
+    # and the layer file goes in the folder that holds the geodatabase. The
+    # dataset's own path was taken for a folder (and the data for a
+    # shapefile): the layer file could not be written, and the output came
+    # without its fade (2 December 2026; see mahalanobis.lyrx_dir_for).
+    feature_dataset = None
+    if not in_memory and not is_gdb:
+        # (the cut is made in the path as written: mahalanobis.container_end)
+        whole = ws.replace("/", "\\").rstrip("\\")
+        _end = _mh.container_end(whole)
+        if _end >= 0:
+            feature_dataset = whole[_end:].strip("\\")
+            ws = whole[:_end]
+            is_gdb = True
     if in_memory:
         # The memory workspace has no folder, so the layer file goes to the
         # scratch folder: the map layer still gets its fade, and a memory
@@ -218,6 +233,12 @@ def _write_layer_file(out_fc, name, messages, transp_field="Transparency"):
             },
         }],
     }
+    if feature_dataset:
+        # as Save To Layer File writes such a layer (measured 2 December
+        # 2026): a connection of its own type, with the dataset's name
+        conn = doc["layerDefinitions"][0]["featureTable"]["dataConnection"]
+        conn["type"] = "CIMFeatureDatasetDataConnection"
+        conn["featureDataset"] = feature_dataset
     try:
         with open(lyrx, "w") as f:
             json.dump(doc, f, indent=2)

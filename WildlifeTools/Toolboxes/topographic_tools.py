@@ -3079,9 +3079,10 @@ def _write_slope_zonal_table(out_table, in_zone_data, zone_field,
     import arcpy
     uw = _slope_unit_word(unit)
     # A table in a plain folder is a dBASE table: it needs the .dbf extension
-    # and field names of at most 10 characters.
-    out_table = _mh.dbf_table_path(out_table)
-    dbf = _mh.is_shapefile_target(out_table)
+    # and field names of at most 10 characters. A .csv there is built in
+    # memory, with its names at full length, and written when its rows are in.
+    target = _mh.TableTarget(out_table)
+    out_table, dbf = target.build, target.is_dbf
     ws, name = os.path.split(str(out_table))
     arcpy.management.CreateTable(ws, name)
 
@@ -3101,20 +3102,6 @@ def _write_slope_zonal_table(out_table, in_zone_data, zone_field,
             zf_name = arcpy.ValidateFieldName(zf_name, ws)
         except Exception:
             pass
-    taken = {fld.name.lower() for fld in arcpy.ListFields(out_table)}
-    base_zf, k2 = zf_name, 0
-    while zf_name.lower() in taken:
-        k2 += 1
-        zf_name = "{}_{}".format(base_zf, k2)
-    # one AddFields call for the whole schema (standing rule: a per-field
-    # AddField loop is a full GP launch per field)
-    fdesc = [[zf_name, zf_type,
-              zone_field if not zone_is_raster else "Zone Value",
-              zf_len or "", "", ""],
-             ["COUNT", "LONG", "Count of Cells Used", "", "", ""],
-             ["NEG_COUNT", "LONG", "Values Negative in the Source",
-              "", "", ""]]
-
     fields_for = {
         "MEAN":   [("MEAN", "Mean Slope ({})".format(uw))],
         "MEDIAN": [("MEDIAN", "Median Slope ({})".format(uw))],
@@ -3129,13 +3116,46 @@ def _write_slope_zonal_table(out_table, in_zone_data, zone_field,
                    ("CI95_LO", "95% CI Lower Bound ({})".format(uw)),
                    ("CI95_HI", "95% CI Upper Bound ({})".format(uw))],
     }
-    stat_fields, stat_keys = [], []
+    stat_fields, stat_keys, stat_desc = [], [], []
     for k in keys:
         for fkey, alias in fields_for[k]:
             fname = "CI95_HALF" if (dbf and fkey == "CI95_HALF_DEG") else fkey
-            fdesc.append([fname, "DOUBLE", alias, "", "", ""])
+            stat_desc.append([fname, "DOUBLE", alias, "", "", ""])
             stat_fields.append(fname)
             stat_keys.append(fkey)
+    # The zone field's name gives way to the fields the table already has
+    # (OBJECTID) AND to the tool's own columns. It gave way to the first
+    # only: a whole-number zone field named COUNT was added, the tool's
+    # COUNT was taken for the same field, and the table came out with the
+    # cell counts and NO zone column, with no word said; a text zone field
+    # named RANGE or MEAN stopped the run at its end (ERROR 000012 / 000852;
+    # the reader of 3 December 2026). Only the columns this run writes
+    # count, so a zone field named RANGE keeps its name when the range is
+    # not among the statistics asked for.
+    taken = {fld.name.lower() for fld in arcpy.ListFields(out_table)}
+    taken |= {"count", "neg_count"} | {n.lower() for n in stat_fields}
+    # ... and those columns as THIS workspace will name them: a GeoPackage
+    # or a mobile geodatabase turns RANGE into RANGE_, and it had already
+    # turned a zone field Range into Range_ (ValidateFieldName above), so
+    # the two met in the table after all (ERROR 000013 at the end).
+    for own in ["COUNT", "NEG_COUNT"] + stat_fields:
+        try:
+            taken.add(arcpy.ValidateFieldName(own, ws).lower())
+        except Exception:
+            pass
+    base_zf, k2 = zf_name, 0
+    while zf_name.lower() in taken:
+        k2 += 1
+        tail = "_{}".format(k2)
+        zf_name = (base_zf[:10 - len(tail)] if dbf else base_zf) + tail
+    # one AddFields call for the whole schema (standing rule: a per-field
+    # AddField loop is a full GP launch per field)
+    fdesc = [[zf_name, zf_type,
+              zone_field if not zone_is_raster else "Zone Value",
+              zf_len or "", "", ""],
+             ["COUNT", "LONG", "Count of Cells Used", "", "", ""],
+             ["NEG_COUNT", "LONG", "Values Negative in the Source",
+              "", "", ""]] + stat_desc
     arcpy.management.AddFields(out_table, fdesc)
 
     try:
@@ -3146,8 +3166,13 @@ def _write_slope_zonal_table(out_table, in_zone_data, zone_field,
     # A dBASE table cannot hold NULL: statistics that cannot be computed
     # for a zone are written as -999 there (the toolbox's convention).
     nul = -999.0 if dbf else None
+    # (the names the table really has: a GeoPackage and a mobile
+    # geodatabase rename RANGE, one of their own words, and the rows could
+    # not be written: "Cannot find field 'RANGE'", 3 December 2026)
     with arcpy.da.InsertCursor(
-            out_table, [zf_name, "COUNT", "NEG_COUNT"] + stat_fields) as cur:
+            out_table, _mh.real_field_names(
+                out_table,
+                [zf_name, "COUNT", "NEG_COUNT"] + stat_fields)) as cur:
         for key in ordered:
             z = acc.zones[key]
             row_stats = _slope_zone_row(z, unit, ignore_nodata)
@@ -3155,6 +3180,7 @@ def _write_slope_zonal_table(out_table, in_zone_data, zone_field,
                            min(z["neg"], 2147483647)]
                           + [nul if row_stats[f] is None else row_stats[f]
                              for f in stat_keys])
+    out_table = target.finish(messages)
     _say(messages, "Wrote {:,} zone row(s) to {}.{}".format(
         len(ordered), out_table,
         " Statistics that could not be computed are -999 (a dBASE table "

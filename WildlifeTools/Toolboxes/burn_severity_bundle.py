@@ -104,6 +104,9 @@ SUMMARY_FIELDS = [
     ("maximum", "Maximum", "DOUBLE", None, "For a continuous raster, its largest value."),
     ("raster", "Raster path", "TEXT", 255, "The copy of the raster this tool wrote."),
 ]
+# where the summary table may be written: said by the dialog and by the running tool
+SUMMARY_PLACE = ("Put the summary table in a file geodatabase, or give it a name that ends in .csv in a folder "
+                 "(comma-separated text).")
 
 
 def unpack(source, home):
@@ -568,9 +571,12 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
     ws = str(out_workspace).strip().replace("/", "\\").rstrip("\\")
     in_gdb = _mh.is_gdb_workspace(ws)
     home = os.path.dirname(ws) if in_gdb else ws
-    for label, p in (("perimeters", out_perimeters), ("summary table", out_summary)):
-        if p and not _mh.in_gdb_container(p):
-            raise BundleError("Put the output {} in a file geodatabase.".format(label))
+    if out_perimeters and not _mh.in_gdb_container(out_perimeters):
+        raise BundleError("Put the output perimeters in a file geodatabase.")
+    # (the summary's column names and its empty values do not fit a dBASE table; comma-separated text holds
+    # them as a geodatabase table does: Jeff, 2 December 2026)
+    if out_summary and not (_mh.in_gdb_container(out_summary) or _mh.is_csv_table(out_summary)):
+        raise BundleError(SUMMARY_PLACE)
 
     step(1, "Reading the bundle...")
     folder, unpacked = unpack(source, home)
@@ -820,17 +826,26 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
 
     # ---- the summary ------------------------------------------------------
     if out_summary:
-        gdb, t_name = os.path.split(out_summary)
-        if arcpy.Exists(out_summary):
-            arcpy.management.Delete(out_summary)
+        # a .csv in a folder is built in memory and written when its rows are in
+        target = _mh.TableTarget(out_summary)
+        build = target.build
+        gdb, t_name = os.path.split(build)
+        if arcpy.Exists(build):
+            arcpy.management.Delete(build)
         arcpy.management.CreateTable(gdb, t_name)
-        arcpy.management.AddFields(out_summary, [[nm, kind, alias, length if kind == "TEXT" else None]
-                                                 for nm, alias, kind, length, _d in SUMMARY_FIELDS])
-        with arcpy.da.InsertCursor(out_summary, [f[0] for f in SUMMARY_FIELDS]) as cur:
-            for row in rows:
-                row = list(row)
-                row[-1] = str(row[-1])[:255]
-                cur.insertRow(row)
+        try:
+            arcpy.management.AddFields(build, [[nm, kind, alias, length if kind == "TEXT" else None]
+                                               for nm, alias, kind, length, _d in SUMMARY_FIELDS])
+            with arcpy.da.InsertCursor(build, [f[0] for f in SUMMARY_FIELDS]) as cur:
+                for row in rows:
+                    row = list(row)
+                    row[-1] = str(row[-1])[:255]
+                    cur.insertRow(row)
+        except Exception:
+            target.discard()
+            raise
+        out_summary = target.finish(messages)
+        t_name = os.path.basename(out_summary)
         say("Wrote the summary of {} to {}: the area in each class of each classified raster, and the mean, "
             "standard deviation and range of each continuous raster inside the burned area. Areas are from "
             "the rasters' true cells.".format("the fire" if len(fires) == 1 else "the {} fires".format(n0(len(fires))),

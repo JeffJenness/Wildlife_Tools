@@ -1276,11 +1276,82 @@ def split_gdb_dataset(path):
     GDAL's ``OpenFileGDB:"gdb":name`` subdataset string.
     """
     p = str(path or "").replace("/", "\\").rstrip("\\")
-    i = p.lower().rfind(".gdb\\")
-    if i < 0:
+    end = container_end(p, (".gdb",))
+    if end < 0:
         return None
-    gdb, name = p[:i + 4], p[i + 5:].strip("\\")
+    gdb, name = p[:end], p[end:].strip("\\")
     return (gdb, name) if name else None
+
+
+def container_end(path, exts=(".gdb", ".sde")):
+    """The position, in ``path`` AS IT IS WRITTEN, just past the last
+    ``.gdb`` or ``.sde`` (or another of ``exts``) that a separator follows
+    or that ends the path; -1 when there is none. ``path[:end]`` is the
+    geodatabase, ``path[end:]`` what is in it.
+
+    STANDING RULE: never find the position in a LOWER-CASED copy and cut
+    the path as written with it. A lower-cased copy can be LONGER than the
+    path: the capital dotted I of Turkish (a folder İzmir, a user profile
+    İbrahim) is two characters in lower case, so every such letter before
+    the geodatabase moved the cut one letter on, and a layer file was
+    written INSIDE the geodatabase's folder (the reader of 3 December
+    2026). The search here is blind to case and leaves the path alone.
+    Testing a lower-cased copy (endswith, in) is fine; cutting with a
+    position from it is not."""
+    s = str(path or "")
+    found = -1
+    for m in re.finditer("(?:{})(?=[\\\\/]|\\Z)".format(
+            "|".join(re.escape(e) for e in exts)), s,
+            re.IGNORECASE | re.ASCII):
+        found = m.end()
+    return found
+
+
+def real_field_names(table, planned):
+    """The names the fields just added to ``table`` REALLY have, for a
+    cursor: ``planned`` itself when the table has them, else the table's
+    last ``len(planned)`` fields (they were added last, in this order).
+
+    A database may rename a field whose name is one of its own words: in a
+    GeoPackage and in a mobile geodatabase RANGE became RANGE_, and the
+    rows could not be written ("Cannot find field 'RANGE'", 2 December
+    2026). A file geodatabase, a dBASE table and the memory workspace keep
+    the names as given.
+
+    For TABLES only. A polygon feature class of a mobile geodatabase lists
+    st_area(Shape) and st_perimeter(Shape) LAST, after any field added
+    later, so "the last fields" would be the wrong ones there."""
+    planned = list(planned)
+    try:
+        real = [f.name for f in arcpy.ListFields(table) if f.type != "OID"]
+    except Exception:
+        return planned
+    have = set(r.lower() for r in real)
+    if all(p.lower() in have for p in planned) or len(real) < len(planned):
+        return planned
+    return real[-len(planned):]
+
+
+def one_file_database_table(path):
+    """``path`` with a leading ``main.`` taken off the table's name, when
+    the table is in a database kept in one file (GeoPackage, SQLite,
+    mobile geodatabase); any other path as it is.
+
+    ArcGIS lists the tables of such a database as ``main.name`` and takes
+    that form for a table that EXISTS, so a user copies it. But Create
+    Table, given ``main.name``, makes a table called ``main``, and the
+    rows then had nowhere to go (the reader of 3 December 2026)."""
+    s = str(path or "")
+    bare = s.replace("/", "\\").rstrip("\\")
+    folder, name = os.path.split(bare)
+    if (len(name) > 5 and name.lower().startswith("main.")
+            and folder.lower().endswith(ONE_FILE_DATABASES)
+            and not _plain_folder_so_named(bare)):
+        return os.path.join(folder, name[5:])
+    return s
+
+
+ONE_FILE_DATABASES = (".gpkg", ".sqlite", ".geodatabase")
 
 
 def is_shapefile_target(path):
@@ -1299,10 +1370,37 @@ def is_shapefile_target(path):
         return True
     if low.split("\\", 1)[0] in ("memory", "in_memory"):
         return False
-    for ext in (".gdb", ".sde", ".gpkg", ".sqlite"):
+    # (a mobile geodatabase was not in this list: its tables got .dbf, the
+    # run ended in ERROR 000732 and a table named "dbf" was left in it)
+    for ext in (".gdb", ".sde") + ONE_FILE_DATABASES:
         if low.endswith(ext) or (ext + "\\") in low:
+            if ext in FOLDER_MAY_BE_NAMED and _plain_folder_so_named(s):
+                continue
             return False
     return "\\" in s      # a path in a plain folder -> dBASE naming rules
+
+
+# A GeoPackage and an SQLite database are FILES. A plain FOLDER may carry
+# such a name (exports.gpkg), and ArcGIS writes a dBASE table and reads a
+# .csv in it as in any folder. Going by the text alone, a .csv there was
+# handed to ArcGIS as a table's name (ERROR 000499, three files left) and a
+# .dbf was filled as a geodatabase table is (the reader of 3 December 2026).
+# Not a folder named x.geodatabase: ArcGIS itself refuses to make a table
+# in one (ERROR 000354), so nothing is gained by calling it a folder.
+FOLDER_MAY_BE_NAMED = (".gpkg", ".sqlite")
+
+
+def _plain_folder_so_named(path):
+    """True when the part of ``path`` that looks like a GeoPackage or an
+    SQLite database is a FOLDER on the disk with something named inside it
+    (never the path's own end: ``D:\\x.gpkg`` is asked about as a database
+    whatever it is). The cut is made in the path as written."""
+    s = str(path or "").replace("/", "\\").rstrip("\\")
+    end = container_end(s, FOLDER_MAY_BE_NAMED)
+    try:
+        return 0 <= end < len(s) and os.path.isdir(s[:end])
+    except Exception:
+        return False
 
 
 SHP_NULL = -999.0       # the house stand-in for an undefined number on a shapefile
@@ -1330,14 +1428,591 @@ def shp_safe_attrs(values, ftypes):
     return out
 
 
+def is_csv_table(path):
+    """True when ``path`` names a table to be written as comma-separated
+    text: a name that ends ``.csv`` in a plain FOLDER (Jeff, 2 December
+    2026: "I want tools that output tables to create .CSV files if the user
+    types that and if they specify a folder"). In a geodatabase or the
+    memory workspace a name is a table's name, whatever it ends in. See
+    TableTarget and table_to_csv."""
+    s = str(path or "").strip().replace("/", "\\").rstrip("\\")
+    return s.lower().endswith(".csv") and is_shapefile_target(s)
+
+
 def dbf_table_path(path):
     """A table written to a plain FOLDER must carry the ``.dbf`` extension
     (standing rule); inside a geodatabase or the memory workspace the name
-    stays extensionless. Returns the path to create."""
+    stays extensionless. A ``.csv`` in a folder keeps its name: it is
+    written as comma-separated text (is_csv_table). Returns the path the
+    table will have.
+
+    A separator typed after the table's name is taken off first (standing
+    rule for every dataset path): ``tables\\t\\`` used to come back as
+    ``tables\\t\\.dbf``, a table named ``.dbf`` in a folder ``t`` that is
+    not there (the reader of 2 December 2026)."""
     s = str(path or "")
-    if is_shapefile_target(s) and not s.lower().endswith(".dbf"):
+    bare = s.rstrip("\\/")
+    if bare and not bare.endswith(":"):
+        s = bare
+    if (is_shapefile_target(s) and not s.lower().endswith(".dbf")
+            and not is_csv_table(s)):
         return s + ".dbf"
     return s
+
+
+def is_dbf_table(path):
+    """True when the table asked for as ``path`` will be a dBASE file: a
+    table in a plain folder that is not a ``.csv``. A dBASE table cannot
+    hold NULL and keeps ten letters of a column's name; a geodatabase
+    table, a memory table and a .csv have neither limit."""
+    s = dbf_table_path(path)
+    return is_shapefile_target(s) and not is_csv_table(s)
+
+
+_MODEL_VARIABLE = re.compile(r"%[^%\\/]+%")
+
+
+def has_model_variable(path):
+    """True when ``path`` holds a model's inline variable: a name between
+    two percent signs with no separator between them, ``%scratchFolder%\\t``
+    or ``%Name of thing%_PRISM``. ModelBuilder hands such a path to a
+    tool's validation as written, and puts the value in when the model
+    runs, so DIALOG code leaves it alone; the code that runs the tool does
+    not ask, since by then the value is in.
+
+    ONE percent sign is no variable: ``D:\\50% done\\t`` is a table in a
+    folder like any other. (The first form of this rule looked for any
+    percent sign, and was asked by the running tool as well: a table under
+    a folder ``100%`` lost its checks. The second reader of 2 December
+    2026.) And two percent signs in the name of something that IS on disk
+    are its own: a folder ``My%20Project%20Files`` (the third reader)."""
+    s = str(path or "")
+    for m in _MODEL_VARIABLE.finditer(s):
+        # the path as far as the end of the folder or name the match is in
+        cut = len(s)
+        for sep in ("\\", "/"):
+            at = s.find(sep, m.end())
+            if at != -1:
+                cut = min(cut, at)
+        if not os.path.exists(s[:cut]):
+            return True
+    return False
+
+
+def _folder_table(path):
+    """``(the path, the table's name)`` when ``path`` names a table to be
+    written in a plain FOLDER; else None: a table of a geodatabase, a
+    GeoPackage, a database kept in one file or the memory workspace, a bare
+    name with no folder, a path that ends in a separator, or a path with a
+    model's variable in it (see has_model_variable), which cannot be
+    judged until the model has put the value in.
+
+    A name that an existing FOLDER also carries is still a table's name
+    (``My Project\\out`` beside a folder ``out``): left alone, ArcGIS
+    refused it as an INFO table (the reader of 2 December 2026)."""
+    s = str(path or "").strip().strip("'\"")
+    if (not s or has_model_variable(s) or s.endswith(("\\", "/"))
+            or not is_shapefile_target(s)):
+        return None
+    low = s.lower().replace("/", "\\")
+    if low.endswith(".shp") or ".geodatabase\\" in low:
+        return None
+    parent, name = os.path.dirname(s), os.path.basename(s)
+    if not parent or not name:
+        return None          # a bare name, or a share with no folder in it
+    if os.path.exists(parent) and not os.path.isdir(parent):
+        return None          # a database kept in one file, not a folder
+    return s, name
+
+
+def folder_table_default(path):
+    """A table in a plain FOLDER is a dBASE table, and its name says so:
+    ``path`` with ``.dbf`` put on it when it names such a table and was given
+    with no extension, else None (nothing to change).
+
+    For a tool's ``updateParameters``, which runs BEFORE ArcGIS checks the
+    name. ArcGIS reads an output table ``folder\\name`` with no extension as
+    an INFO table, the format of workstation ArcInfo, and refuses it when the
+    path has a space ANYWHERE, the folder's name included: ``ERROR 000734:
+    ... spaces in the path or file name are not supported for INFO tables or
+    coverages``. Jeff met it on 2 December 2026 with Summarize PRISM Data for
+    Features; a folder such as ``My Project\\tables`` met it with every tool
+    that writes a table. No tool of this toolbox writes an INFO table or a
+    coverage (Jeff, the same day). With ``.dbf`` the same path is taken."""
+    got = _folder_table(path)
+    if got is None or os.path.splitext(got[1])[1]:
+        return None
+    return got[0] + ".dbf"
+
+
+def folder_table_name_problem(path):
+    """A sentence when ``path`` names a table in a plain folder and the
+    table's OWN name has a space, else None. For a tool's ``updateMessages``.
+
+    ArcGIS writes and reads ``my table.dbf``, but its own check of a name
+    (``arcpy.ValidateTableName``) turns the space into an underscore, and on
+    a layer joined to such a table a query that writes the joined column's
+    name bare (``my table.ppt > 830``) fails with ERROR 000358. Jeff's
+    decision, 2 December 2026: such a name is refused, in a folder as in a
+    geodatabase, with the name that would do. A space in the FOLDER's name
+    is no fault.
+
+    A PERIOD inside the name is refused in the same words (``a.b.dbf``,
+    ``v1.2.csv``). ArcGIS cannot make ``a.b.dbf`` at all (ERROR 000354, at
+    the end of the run), and its own check of the name gives ``a_b``. It
+    does read ``a.b.csv``; that one is refused so that the nine tools give
+    one answer, the answer Summarize PRISM Data for Features already gave
+    (the reader of 2 December 2026)."""
+    got = _folder_table(path)
+    if got is None:
+        return None
+    name = got[1]
+    known = name.lower().endswith(FOLDER_TABLE_ENDINGS)
+    stem = name[:-4] if known else name
+    if " " not in stem and not (known and "." in stem):
+        return None
+    good = stem.replace(" ", "_")
+    if known:
+        good = good.replace(".", "_")
+    return "{} is not a name a table can have there. {} would do.".format(
+        stem, good)
+
+
+def without_trailing_separator(path):
+    """``path`` with the separator typed after a table's name taken off, or
+    None when there is nothing to take off or the path is not a table's:
+    a workspace or a drive given by itself, a folder that is there, or a
+    path with a model's variable. For a tool's ``updateParameters``:
+    ``tables\\t\\`` was written as ``tables\\t.dbf`` while the tool went on
+    naming ``tables\\t\\`` as its output, which ArcGIS then could not find
+    (measured 2 December 2026)."""
+    s = str(path or "").strip()
+    bare = s.rstrip("\\/")
+    low = bare.lower()
+    if (not bare or bare == s or bare.endswith(":") or has_model_variable(s)
+            or low in ("memory", "in_memory")
+            or low.endswith((".gdb", ".sde", ".gpkg", ".sqlite",
+                             ".geodatabase"))
+            or os.path.isdir(bare)):
+        return None
+    return bare
+
+
+# The two forms a table has in a plain folder, by the ending of its name.
+FOLDER_TABLE_ENDINGS = (".dbf", ".csv")
+
+
+def folder_table_ending_problem(path):
+    """A sentence when ``path`` names a table in a plain folder under an
+    ending that is neither ``.dbf`` nor ``.csv``, else None. For a tool's
+    ``updateMessages``, and for the running tool.
+
+    A table in a folder is a dBASE table or comma-separated text. ArcGIS
+    takes ``name.txt`` for an output table and then cannot write to it
+    (ERROR 000499, the table is not editable), and under any other ending
+    it cannot make the table at all (ERROR 000354, measured 2 December
+    2026). Jeff's decision of that day: .csv is written, .txt and the rest
+    are refused with a sentence, in every tool that writes a table."""
+    got = _folder_table(path)
+    if got is None:
+        return None
+    ending = os.path.splitext(got[1])[1].lower()
+    if ending in ("",) + FOLDER_TABLE_ENDINGS:
+        return None
+    return ("A table in a folder is written as a dBASE table (.dbf) or as "
+            "comma-separated text (.csv). Give {} one of those endings, or "
+            "write the table to a geodatabase.".format(got[1]))
+
+
+def folder_table_missing_folder(path, running=False):
+    """A sentence when ``path`` names a table in a FOLDER THAT IS NOT THERE,
+    else None. For a tool's ``updateMessages``, as a WARNING: a model may
+    make the folder before the tool runs. ArcGIS's own check says nothing,
+    and the table then cannot be written at the end of the run (ERROR 000732
+    for a dBASE table; measured 2 December 2026).
+
+    With ``running`` the sentence is the one for a run that is about to
+    begin: by then the folder has to be there, and the tool stops before
+    its work rather than after it (the toolbox's _folder_tables)."""
+    got = _folder_table(path)
+    if got is None:
+        return None
+    parent = os.path.dirname(got[0].replace("/", "\\").rstrip("\\"))
+    if not parent or os.path.isdir(parent):
+        return None
+    if running:
+        return ("{} cannot be written: the folder {} does not "
+                "exist.".format(os.path.basename(got[0]), parent))
+    return ("The folder {} does not exist. The table cannot be written "
+            "unless the folder is there when the tool runs.".format(parent))
+
+
+def container_table_name_problem(path):
+    """A sentence when ``path`` names a table in a FILE GEODATABASE or in
+    the MEMORY workspace under a name with a period in it, else None. For a
+    tool's ``updateMessages``.
+
+    The suggested table of most of these tools is in a geodatabase, and the
+    plain way to ask for comma-separated text is to type .csv after the
+    suggested name. ArcGIS's own check lets ``x.gdb\\name.csv`` and
+    ``memory\\name.csv`` through, and the table then cannot be made, at the
+    END of the run, after all the work (ERROR 000354, the name contains
+    invalid characters; ERROR 160331 in memory; measured 2 December 2026,
+    as the reader of that day found). So the dialog says it beforehand.
+    An enterprise geodatabase is left alone: its tables are named with
+    periods (database.owner.table). So is a path with a model's variable."""
+    s = str(path or "").strip().strip("'\"")
+    if not s or has_model_variable(s):
+        return None
+    whole = s.replace("/", "\\").rstrip("\\")
+    if "\\" not in whole:
+        return None
+    parent, name = whole.rsplit("\\", 1)
+    if "." not in name:
+        return None
+    low = parent.lower()
+    if is_memory_workspace(low):
+        where = "the memory workspace"
+    elif low.endswith(".gdb") or ".gdb\\" in low:
+        where = "a geodatabase"
+    elif low.endswith(ONE_FILE_DATABASES) and not os.path.isdir(parent):
+        # A database kept in one file: ArcGIS lists its tables as
+        # main.name, so a period is no fault there. A name that ends as a
+        # FILE does is: the table could not be made, on the page for an
+        # error nobody foresaw, and tables were left behind (the reader of
+        # 3 December 2026). Not a plain FOLDER that is merely named like
+        # such a database (t.dbf is written there as in any folder), and
+        # not a table called csv or dbf asked for as ArcGIS lists it
+        # (main.csv).
+        inner = name[5:] if (len(name) > 5
+                             and name.lower().startswith("main.")) else name
+        if "." not in inner or not inner.lower().endswith((".csv", ".dbf")):
+            return None
+        where = ("a GeoPackage" if low.endswith(".gpkg")
+                 else "an SQLite database" if low.endswith(".sqlite")
+                 else "a mobile geodatabase")
+        if name.lower().endswith(".dbf"):
+            return ("A dBASE table (.dbf) is written to a folder, and {} "
+                    "is in {}. Give the table a folder, or take .dbf off "
+                    "its name.".format(name, where))
+    else:
+        return None
+    if name.lower().endswith(".csv"):
+        return ("Comma-separated text (.csv) is written to a folder, and {} "
+                "is in {}. Give the table a folder, or take .csv off its "
+                "name.".format(name, where))
+    return ("{} is not a name a table can have in {}: a name there cannot "
+            "have a period.".format(name, where))
+
+
+# ---------------------------------------------------------------------------
+#  A table written as comma-separated text (.csv)
+# ---------------------------------------------------------------------------
+# Jeff, 2 December 2026: every tool that writes a table writes a .csv when
+# the table is given that ending in a folder, and the tool's output is the
+# file, so that ArcGIS Pro loads it as a table. His four decisions: a value
+# that could not be worked out is an EMPTY CELL (not the -999 of a dBASE
+# table); the columns keep their names at FULL LENGTH; the types of the
+# columns are recorded in the folder's schema.ini, in a section of the
+# table's own, every other section left as it is; only .csv is written.
+#
+# What was measured for it in ArcGIS Pro 3.8.1 that day (scratch csv_probe):
+# - ArcGIS cannot edit a text table (Create Table makes name.csv and then
+#   Add Field fails, ERROR 000499), so the file is written here, by Python.
+# - UTF-8 WITH a byte order mark: ArcGIS reads the accents right, and so
+#   does a spreadsheet opened by double-click, which without the mark takes
+#   the file for the computer's own code page.
+# - With no schema.ini ArcGIS guesses each column from its values: the text
+#   00123 came back as the number 123, text columns 8000 letters wide. With
+#   a section in schema.ini the types are as written. The words are those
+#   of ArcGIS's own Export Table: Short, Long, LongLong, Single, Double,
+#   Text Width n; DateTime reads 2026-12-02 18:30:05.
+# - NEVER a CharacterSet line in schema.ini: with CharacterSet=65001 ArcGIS
+#   could not open the table at all.
+# - An empty cell reads back as NULL, in a number column and in a text
+#   column. Numbers may be written 1e-05 or 1.5e+20: they are read right.
+# - No limit of 255 columns: 3,000 were read. A file written again with
+#   other columns in the same session is read as it now is.
+# - ArcGIS keeps a text table's metadata beside it (name.csv.xml), and
+#   arcpy.metadata and tool_metadata write it as for any table. Its Delete
+#   removes the file and that metadata and leaves the schema.ini section.
+# - A text table has no ObjectID.
+_CSV_COLUMN_WORDS = {"SmallInteger": "Short", "Integer": "Long",
+                     "BigInteger": "LongLong", "Single": "Single",
+                     "Double": "Double", "Date": "DateTime"}
+
+
+def _csv_cell(value, kind):
+    """One cell of a .csv, as text. None, and a number that is not a
+    number, are an empty cell."""
+    if value is None:
+        return ""
+    if kind in ("Double", "Single"):
+        try:
+            x = float(value)
+        except (TypeError, ValueError):
+            return ""
+        if not np.isfinite(x):
+            return ""
+        # the shortest text that reads back as the same number
+        return str(np.float32(x)) if kind == "Single" else repr(x)
+    if kind in ("SmallInteger", "Integer", "BigInteger"):
+        try:
+            return str(int(value))
+        except (TypeError, ValueError):
+            return ""
+    if kind == "Date":
+        try:
+            return value.isoformat(sep=" ", timespec="seconds")
+        except Exception:
+            return str(value)
+    if hasattr(value, "isoformat"):                 # a date or a time alone
+        return value.isoformat()
+    # one row to a line: a line break inside a cell is not read by ArcGIS
+    return (str(value).replace("\r\n", " ").replace("\r", " ")
+            .replace("\n", " "))
+
+
+def _schema_ini_put(folder, name, lines):
+    """Puts the section of the file ``name`` into the folder's schema.ini:
+    the section the file had there is replaced, EVERY OTHER SECTION IS LEFT
+    AS IT IS (a schema.ini serves the whole folder, a section for each text
+    file in it), and the file keeps the encoding it had."""
+    path = os.path.join(folder, "schema.ini")
+    raw = b""
+    if os.path.isfile(path):
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    # A schema.ini saved as "Unicode" is UTF-16 with its mark, and ArcGIS
+    # reads it (measured by the reader of 2 December 2026). A section put
+    # after it in single bytes was not read: the table's types were lost
+    # with no word said. A file that cannot be read as what its mark says
+    # is left as it is (the error becomes the caller's warning).
+    mark, encoding = b"", None
+    for sign, named in ((b"\xef\xbb\xbf", "utf-8"), (b"\xff\xfe", "utf-16-le"),
+                        (b"\xfe\xff", "utf-16-be")):
+        if raw.startswith(sign):
+            mark, encoding = sign, named
+            break
+    body = raw[len(mark):]
+    if encoding in ("utf-16-le", "utf-16-be"):
+        text = body.decode(encoding)
+    else:
+        try:
+            text, encoding = body.decode("utf-8"), "utf-8"
+        except UnicodeDecodeError:
+            text, encoding = body.decode("mbcs", "replace"), "mbcs"
+    kept, mine = [], False
+    for line in text.splitlines(True):
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            mine = s[1:-1].strip().lower() == name.lower()
+        if not mine:
+            kept.append(line)
+    text = "".join(kept)
+    if text and not text.endswith(("\r", "\n")):
+        text += "\r\n"
+    text += "[{}]\r\n{}\r\n".format(name, "\r\n".join(lines))
+    being_written = path + ".writing"
+    try:
+        with open(being_written, "wb") as fh:
+            fh.write(mark + text.encode(encoding, "replace"))
+        os.replace(being_written, path)
+    finally:
+        # a schema.ini that cannot be replaced (read-only, or open in
+        # another program) must not leave the copy beside it
+        try:
+            if os.path.exists(being_written):
+                os.remove(being_written)
+        except OSError:
+            pass
+
+
+def table_to_csv(table, csv_path, messages=None):
+    """Writes every row of ``table`` to ``csv_path`` as comma-separated
+    text that ArcGIS, a spreadsheet and R all read: UTF-8 with a byte order
+    mark, a first line of column names at full length, a line for each row,
+    an empty cell for a value that is not there. The types of the columns
+    go into the folder's schema.ini (see _schema_ini_put). The ObjectID is
+    not written: the file's rows are in the table's order.
+
+    The file is written under another name and then put in place, so that a
+    file is never left half written. Called directly, a run that fails
+    leaves the table that was there. A tool run through the toolbox does
+    NOT: ArcGIS deletes an output that exists before the tool's code
+    begins, whatever the format, and says so itself when it cannot (ERROR
+    000601, for a file open in a spreadsheet; measured by the reader of
+    2 December 2026). Raises arcpy.ExecuteError, with a sentence, when the
+    folder is not there or the file cannot be written or replaced."""
+    import csv
+
+    fields = [f for f in arcpy.ListFields(table)
+              if f.type not in ("OID", "Geometry", "Blob", "Raster")]
+    names = [f.name for f in fields]
+    kinds = [f.type for f in fields]
+    import hashlib
+
+    folder, name = os.path.split(csv_path)
+    if not os.path.isdir(folder):
+        # (ArcGIS does not ask this of a table in a folder: a dBASE table
+        # asked for in a folder that is not there fails as late, with its
+        # ERROR 000732. Left to itself this was a FileNotFoundError and the
+        # page for errors nobody foresaw.)
+        raise arcpy.ExecuteError(
+            "{} could not be written: the folder {} does not exist.".format(
+                csv_path, folder))
+    # a short name of its own: the table's name with more letters after it
+    # was too long for Windows when the table's name nearly was. (A short
+    # table name keeps the old form, which is then the shorter of the two.)
+    way = "~{}.writing".format(
+        hashlib.md5(name.lower().encode("utf-8")).hexdigest()[:12])
+    if len(name) + 9 < len(way):
+        way = "~" + name + ".writing"
+    being_written = os.path.join(folder, way)
+    rows = 0
+    try:
+        try:
+            with open(being_written, "w", encoding="utf-8-sig",
+                      newline="") as fh:
+                out = csv.writer(fh, lineterminator="\r\n")
+                out.writerow(names)
+                with arcpy.da.SearchCursor(table, names) as cur:
+                    for row in cur:
+                        out.writerow([_csv_cell(v, k)
+                                      for v, k in zip(row, kinds)])
+                        rows += 1
+        except OSError as e:
+            raise arcpy.ExecuteError(
+                "{} could not be written: {}.".format(
+                    csv_path, e.strerror or e))
+        try:
+            os.replace(being_written, csv_path)
+        except OSError as e:
+            if not os.path.exists(csv_path):
+                raise arcpy.ExecuteError(
+                    "{} could not be written: {}.".format(
+                        csv_path, e.strerror or e))
+            raise arcpy.ExecuteError(
+                "{} could not be written: a file of that name is there and "
+                "cannot be replaced. It is probably open in another "
+                "program. Close it there and run the tool again, or give "
+                "the table another name.".format(csv_path))
+    finally:
+        try:
+            if os.path.exists(being_written):
+                os.remove(being_written)
+        except OSError:
+            pass
+    # what ArcGIS kept of the table that was there: its metadata
+    try:
+        if os.path.isfile(csv_path + ".xml"):
+            os.remove(csv_path + ".xml")
+    except OSError:
+        pass
+    lines = ["Format=CSVDelimited", "ColNameHeader=True"]
+    for i, f in enumerate(fields):
+        word = _CSV_COLUMN_WORDS.get(f.type)
+        if word is None:
+            width = int(f.length or 0) if f.type == "String" else 40
+            word = "Text Width {}".format(width if width > 0 else 255)
+        lines.append("Col{}={} {}".format(i + 1, f.name, word))
+    try:
+        _schema_ini_put(folder, name, lines)
+    except Exception as e:
+        if messages is not None:
+            messages.addWarningMessage(
+                "{} was written, but the types of its columns could not be "
+                "recorded in the folder's schema.ini ({}). ArcGIS will "
+                "work them out from the values, and may then read a text "
+                "of digits as a number.".format(name, e))
+    return rows
+
+
+# The memory tables of the .csv files being built and not yet written (see
+# discard_unfinished_tables). The tools RELOAD this module as a run begins:
+# the list is the one that was there before, so that a reload in the middle
+# of a run does not lose sight of a table.
+_UNFINISHED_TABLES = globals().get("_UNFINISHED_TABLES", [])
+
+
+class TableTarget(object):
+    """Where a tool BUILDS the table it was asked for, and what the table
+    then is. Every tool that writes a table goes through it::
+
+        target = TableTarget(out_table)
+        table = target.build          # create this one and fill it
+        if target.is_dbf: ...         # -999 for no value, short names
+        ...
+        out_table = target.finish(messages)    # the table asked for
+
+    For a geodatabase table, a memory table or a dBASE table (a table in a
+    folder, which gets its .dbf here), ``build`` is the table itself and
+    finish() has nothing to do.
+
+    For a .csv in a folder ``build`` is a table in the memory workspace.
+    The tool makes it as it makes a geodatabase table (NULL where there is
+    no value, columns named at full length), and finish() writes the file
+    from it (table_to_csv) and removes it. Metadata is stamped AFTER
+    finish(), on the file. A run that fails before finish() should call
+    discard(). One that does not is caught twice over: every tool that
+    writes a table calls discard_unfinished_tables() as its run ends,
+    however it ends (the class decorator in the toolbox), and a table left
+    behind all the same is removed by the next run that writes the same
+    file."""
+
+    def __init__(self, out_table):
+        self.final = one_file_database_table(
+            dbf_table_path(str(out_table).strip()))
+        self.is_csv = is_csv_table(self.final)
+        self.is_dbf = not self.is_csv and is_shapefile_target(self.final)
+        self.build = self.final
+        if self.is_csv:
+            import hashlib
+            self.final = self.final.replace("/", "\\").rstrip("\\")
+            where = os.path.normcase(os.path.abspath(self.final))
+            self.build = "memory\\csv_" + hashlib.md5(
+                where.encode("utf-8")).hexdigest()[:16]
+            self.discard()
+            _UNFINISHED_TABLES.append(self.build)
+
+    def finish(self, messages=None):
+        """The table that was asked for, written. Call it when the rows
+        are in, and before anything is said or stamped of the table."""
+        if self.is_csv:
+            try:
+                table_to_csv(self.build, self.final, messages)
+            finally:
+                self.discard()
+        return self.final
+
+    def discard(self):
+        """Removes the memory table a .csv is built in."""
+        if self.is_csv:
+            try:
+                if arcpy.Exists(self.build):
+                    arcpy.management.Delete(self.build)
+            except Exception:
+                pass
+            while self.build in _UNFINISHED_TABLES:
+                _UNFINISHED_TABLES.remove(self.build)
+
+
+def discard_unfinished_tables():
+    """Removes the memory table of every .csv that was being built and was
+    never written: the leavings of a run that failed between making its
+    table and finish(). Called as each table tool's run ends (the toolbox's
+    _folder_tables), so a failed run does not leave a table in the memory
+    workspace for as long as ArcGIS Pro stays open (the reader of
+    2 December 2026). Returns how many it removed."""
+    left = list(_UNFINISHED_TABLES)
+    del _UNFINISHED_TABLES[:]
+    for build in left:
+        try:
+            if arcpy.Exists(build):
+                arcpy.management.Delete(build)
+        except Exception:
+            pass
+    return len(left)
 
 
 def lyrx_dir_for(ws):
@@ -1345,10 +2020,24 @@ def lyrx_dir_for(ws):
     next to the geodatabase for gdb datasets, the folder itself otherwise,
     and ``None`` for the in-memory workspace, which has no on-disk home --
     callers skip the side file and the tool's output still works, just
-    without default symbology (2026-08-26, memory-output sweep)."""
+    without default symbology (2026-08-26, memory-output sweep).
+
+    ``ws`` may be a FEATURE DATASET (``x.gdb\\animals``): the directory is
+    still the one that holds the geodatabase. It was the dataset's own
+    path: Save To Layer File then made a plain folder ``animals`` inside
+    the geodatabase's folder, and from then on the feature dataset listed
+    nothing and nothing could be made in it, in every program, until that
+    folder was taken out again (found by the reader of 2 December 2026;
+    locoh.write_layer_file had the same test). A database kept in one file
+    (GeoPackage, SQLite, mobile geodatabase) is treated alike."""
     if is_memory_workspace(ws):
         return None
-    return os.path.dirname(ws) if is_gdb_workspace(ws) else ws
+    s = str(ws or "").replace("/", "\\").rstrip("\\")
+    for exts in ((".gdb", ".sde"), ONE_FILE_DATABASES):
+        end = container_end(s, exts)     # in the path as written
+        if end >= 0:
+            return os.path.dirname(s[:end])
+    return ws
 
 
 def ensure_label_class(lyrx, messages=None):
@@ -2237,8 +2926,10 @@ def _matrix_to_table(matrix, out_table, variables, is_vector, source_extra, mess
     can round-trip it.
     """
     # A table in a plain folder is a dBASE table and needs the .dbf extension
-    # (its field names, Variable / Mean / Col0.., already fit dBASE's limit).
-    out_table = dbf_table_path(out_table)
+    # (its field names, Variable / Mean / Col0.., already fit dBASE's limit),
+    # unless it is a .csv, which is built in memory and written at the end.
+    target = TableTarget(out_table)
+    out_table = target.build
     out_ws, out_name = os.path.split(out_table)
     if arcpy.Exists(out_table):
         arcpy.management.Delete(out_table)
@@ -2262,6 +2953,8 @@ def _matrix_to_table(matrix, out_table, variables, is_vector, source_extra, mess
         with arcpy.da.InsertCursor(out_table, ["Variable"] + value_cols) as ins:
             for i, v in enumerate(variables):
                 ins.insertRow([v["name"]] + [float(x) for x in matrix[i]])
+    out_table = target.finish(messages)
+    out_name = os.path.basename(out_table)
     # Field-level metadata first (it synchronizes), then the dataset summary/description.
     _apply_table_field_metadata(out_table, is_vector, kind, messages)
 

@@ -278,11 +278,13 @@ def run_weighted_stats(in_features, fields, out_table, case_field=None,
 
     # ---- output table -------------------------------------------------
     out_table = str(out_table).replace("/", "\\").rstrip("\\")
+    # a .csv in a folder is built in memory and written when its rows are in
+    # (a table in a folder gets its .dbf there too. The .dbf was put on here
+    # for anything not in a geodatabase, a table of a GeoPackage among
+    # them: pack.gpkg\w.dbf, and the page for an error nobody foresaw.)
+    target = _mh.TableTarget(out_table)
+    out_table = target.build
     ws, name = os.path.split(out_table)
-    if not _mh.in_gdb_container(out_table) and \
-            not name.lower().endswith(".dbf"):
-        name += ".dbf"                       # folder tables need .dbf
-        out_table = os.path.join(ws, name)
     arcpy.management.CreateTable(ws, name)
     _say(messages, "Created the output table in {:.1f} s."
          .format(time.perf_counter() - _t0))
@@ -336,6 +338,11 @@ def run_weighted_stats(in_features, fields, out_table, case_field=None,
     ins_fields = ((["CASE_VAL"] if case_field else [])
                   + ["FIELD_NAME", "N", "N_NULL"]
                   + [f for f, _ in dbl])
+    # The names the table really has, in the order they were added. A
+    # database may rename a field whose name is one of its own words: in a
+    # GeoPackage RANGE became another name, and the rows could not be
+    # written ("Cannot find field 'RANGE'", 2 December 2026).
+    ins_fields = _mh.real_field_names(out_table, ins_fields)
     rows_written = 0
     total_rows = max(len(ordered_cases) * len(fields), 1)
     # a dBASE table cannot store NULL: the house -999 stand-in for a
@@ -361,6 +368,8 @@ def run_weighted_stats(in_features, fields, out_table, case_field=None,
                 rows_written += 1
                 _mh.phase_step(rows_written, total_rows)
 
+    if target.is_csv:
+        out_table = target.finish(messages)
     _mh.end_phases()
     _say(messages, "Wrote {:,} statistics row(s) to {} in {:.1f} s.".format(
         rows_written, out_table, time.perf_counter() - _t0))

@@ -2964,9 +2964,10 @@ def _write_zonal_table(out_table, in_zone_data, zone_field, zone_is_raster,
     """Create the output table, write one row per zone, and stamp metadata."""
     import arcpy
     # A table in a plain folder is a dBASE table and needs the .dbf extension
-    # (its field names already fit dBASE's 10-character limit).
-    out_table = _mh.dbf_table_path(out_table)
-    dbf = _mh.is_shapefile_target(out_table)
+    # (its field names already fit dBASE's 10-character limit), unless it
+    # is a .csv, which is built in memory and written when its rows are in.
+    target = _mh.TableTarget(out_table)
+    out_table, dbf = target.build, target.is_dbf
     ws, name = os.path.split(str(out_table))
     arcpy.management.CreateTable(ws, name)
 
@@ -2990,11 +2991,27 @@ def _write_zonal_table(out_table, in_zone_data, zone_field, zone_is_raster,
     # The new table already owns OBJECTID (and friends): uniquify the zone
     # field name against the freshly created schema so an ObjectID zone
     # field becomes e.g. OBJECTID_1 instead of failing.
+    # ... AND against the tool's own columns. It gave way to the table's
+    # fields only: a whole-number zone field named COUNT was added, the
+    # tool's COUNT was taken for the same field, and the table came out
+    # with the cell counts and NO zone column, with no word said (the
+    # reader of 3 December 2026). Only the columns this run writes count.
     taken = {fld.name.lower() for fld in arcpy.ListFields(out_table)}
+    own_names = ["COUNT", "FLAT_COUNT", "FLAT_PCT"] + [
+        fname for kk in keys for fname, _a, _t in _ZFIELDS[kk]]
+    taken |= {n.lower() for n in own_names}
+    # ... and those columns as THIS workspace will name them (a database
+    # kept in one file renames a column that is one of its own words)
+    for own in own_names:
+        try:
+            taken.add(arcpy.ValidateFieldName(own, ws).lower())
+        except Exception:
+            pass
     base_zf, k = zf_name, 0
     while zf_name.lower() in taken:
         k += 1
-        zf_name = "{}_{}".format(base_zf, k)
+        tail = "_{}".format(k)
+        zf_name = (base_zf[:10 - len(tail)] if dbf else base_zf) + tail
     # one AddFields call for the whole schema (standing rule: a per-field
     # AddField loop is a full GP launch per field)
     fdesc = [[zf_name, zf_type,
@@ -3040,6 +3057,7 @@ def _write_zonal_table(out_table, in_zone_data, zone_field, zone_is_raster,
                    min(n, 2147483647), min(flat, 2147483647), fpct]
             row += [nul if stats[f] is None else stats[f] for f in stat_fields]
             cur.insertRow(row)
+    out_table = target.finish(messages)
     if dbf:
         _say(messages, "Statistics that could not be computed are -999 (a "
                        "dBASE table cannot hold NULL).")

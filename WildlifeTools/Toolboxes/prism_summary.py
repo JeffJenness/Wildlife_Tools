@@ -1045,6 +1045,26 @@ def scan_geodatabase(gdb):
     return entries, strange
 
 
+_ONE_FILE = ("{} is one file. Give the folder that holds the PRISM grids, or the netCDF file that PRISM Climate "
+             "Data wrote.")
+
+
+def path_fault(p):
+    """A sentence when ``p`` is nothing that PRISM grids can be listed from, else None: it is a folder, or a
+    file geodatabase that is there. Asked of every path as a Catalog is made, and by ``to_come`` of the paths
+    that are there while others are yet to be written."""
+    if is_geodatabase(p):
+        return None if os.path.isdir(p) else "There is no geodatabase at {}.".format(p)
+    if os.path.isdir(p):
+        return None
+    if os.path.isfile(p):
+        return _ONE_FILE.format(p)
+    if is_geodatabase(os.path.dirname(p.rstrip("\\/"))):
+        return ("{} is one raster of a geodatabase. Give the geodatabase that holds the PRISM grids: {}."
+                .format(p, os.path.dirname(p.rstrip("\\/"))))
+    return "{} is not a folder or a file geodatabase.".format(p)
+
+
 class Catalog(object):
     """The PRISM grids found in some folders and geodatabases: ``kinds`` maps (time step, resolution) to
     {code: {date: Entry}}. Where the same grid is found more than once, a file under PRISM's newer names is
@@ -1060,20 +1080,10 @@ class Catalog(object):
         self.repeats = 0
         self.found = 0
         for p in self.paths:
-            if is_geodatabase(p):
-                if not os.path.isdir(p):
-                    raise PrismError("There is no geodatabase at {}.".format(p))
-                got, odd = scan_geodatabase(p)
-            elif os.path.isdir(p):
-                got, odd = scan_folder(p)
-            elif os.path.isfile(p):
-                raise PrismError("{} is one file. Give the folder that holds the PRISM grids, or the netCDF "
-                                 "file that PRISM Climate Data wrote.".format(p))
-            elif is_geodatabase(os.path.dirname(p.rstrip("\\/"))):
-                raise PrismError("{} is one raster of a geodatabase. Give the geodatabase that holds the "
-                                 "PRISM grids: {}.".format(p, os.path.dirname(p.rstrip("\\/"))))
-            else:
-                raise PrismError("{} is not a folder or a file geodatabase.".format(p))
+            why = path_fault(p)
+            if why:
+                raise PrismError(why)
+            got, odd = scan_geodatabase(p) if is_geodatabase(p) else scan_folder(p)
             self.strange += odd
             for e in got:
                 self.found += 1
@@ -1456,6 +1466,80 @@ def data_paths(items, lookup=None):
     return paths, notes
 
 
+def absent(paths):
+    """Those of ``paths`` that are not on disk. In a model the PRISM data may be the output of a tool that
+    has not run yet: PRISM Climate Data's netCDF file, joined to the tool that summarizes it. The dialog
+    then holds its checks of the data until the tool runs (see the tool's updateMessages).
+
+    Only a file, a folder or a geodatabase ITSELF can be such an output. A path INSIDE a geodatabase or the
+    memory workspace is never counted, and neither is anything ArcGIS can find: one raster of a geodatabase
+    is no file on disk, yet it is there, and the tool's sentence about it ("... is one raster of a
+    geodatabase. Give the geodatabase ...") must stay an error (the reader of 2 December 2026: it had
+    become the warning of a file to come, and the run failed later with the same sentence)."""
+    import mahalanobis as _mh
+
+    try:
+        import arcpy
+
+        there = arcpy.Exists
+    except Exception:                                            # noqa: BLE001
+        there = os.path.exists
+    gone = []
+    for p in clean_paths(paths):
+        if os.path.exists(p) or _mh.is_memory_workspace(p):
+            continue
+        if _mh.in_gdb_container(p) and not _mh.is_gdb_workspace(p):
+            continue
+        try:
+            if there(p):
+                continue
+        except Exception:                                        # noqa: BLE001
+            pass
+        gone.append(p)
+    return gone
+
+
+_NOT_BOTH = ("Give one netCDF file, or folders and geodatabases of PRISM grids, not both. (To summarize several "
+             "netCDF files, run the tool once for each.)")
+
+
+_FILES_TO_COME = tuple(e for e in _GRID_FILES if e != ".nc") + (".zip",)
+
+
+def to_come(paths):
+    """``(the paths that are not there yet, a fault that waiting cannot cure or None)``, for a dialog that
+    finds PRISM data it cannot look at. With paths to come and no fault the dialog warns and lets the tool
+    run; with a fault it says the fault, as an error.
+
+    A path to come excuses only itself (the second reader of 2 December 2026: one path to come had turned
+    EVERY error of the list into the warning, and the run then failed on a fault that was plain beforehand).
+    But only what is wrong with a path BY ITSELF is a fault here; what the data HOLD is a matter for the
+    whole list, which cannot be judged until the rest is written. (The third reader: with the data that are
+    there outlined alone, a folder that held no grid yet, or no grid of the time step asked for, was an
+    error beside a folder to come, and the run would have succeeded.) So:
+      - a netCDF file together with anything else is refused, by the names alone;
+      - a path that is there must be a folder or a file geodatabase (``path_fault``): one raster of a
+        geodatabase and one file that is no netCDF file are said;
+      - a path to come whose name is that of one grid file or of a zip file is "one file" already."""
+    paths = clean_paths(paths)
+    gone = absent(paths)
+    if not gone:
+        return [], None
+    if len(paths) > 1 and any(p.lower().endswith(".nc") and not os.path.isdir(p) for p in paths):
+        return gone, _NOT_BOTH
+    for p in paths:
+        if p in gone:
+            if os.path.splitext(p.rstrip("\\/"))[1].lower() in _FILES_TO_COME:
+                return gone, _ONE_FILE.format(p)
+            continue
+        if p.lower().endswith(".nc") and not os.path.isdir(p):
+            continue
+        why = path_fault(p)
+        if why:
+            return gone, why
+    return gone, None
+
+
 _OUTLINES = {}                       # a netCDF file's outline, by its path, size and time of writing
 
 
@@ -1468,8 +1552,7 @@ def outline(paths, time_step=None, resolution=None, max_age=600.0):
     files = [p for p in paths if p.lower().endswith(".nc") and not os.path.isdir(p)]
     if files:
         if len(paths) > 1:
-            raise PrismError("Give one netCDF file, or folders and geodatabases of PRISM grids, not both. "
-                             "(To summarize several netCDF files, run the tool once for each.)")
+            raise PrismError(_NOT_BOTH)
         path = files[0]
         try:
             st = os.stat(path)
@@ -1656,8 +1739,7 @@ def open_source(paths, time_step=None, resolution=None, max_age=600.0):
     files = [p for p in paths if p.lower().endswith(".nc") and not os.path.isdir(p)]
     if files:
         if len(paths) > 1:
-            raise PrismError("Give one netCDF file, or folders and geodatabases of PRISM grids, not both. "
-                             "(To summarize several netCDF files, run the tool once for each.)")
+            raise PrismError(_NOT_BOTH)
         return NetcdfSource(files[0])
     return CatalogSource(scan(paths, max_age), time_step or None, resolution or None)
 
@@ -2237,7 +2319,11 @@ def _id_plan(layer, id_field, out_table, dbf):
 
 def output_problem(out_table):
     """A sentence when the table cannot be written where it is asked for, else None. Asked before any grid
-    is read (review of 1 December 2026: these surfaced as ArcGIS errors after the whole run)."""
+    is read (review of 1 December 2026: these surfaced as ArcGIS errors after the whole run).
+
+    The DIALOG does not ask about a path that holds a model's variable (%scratchGDB%\\t: see
+    mahalanobis.has_model_variable and the tool's updateMessages). The running tool always asks: by then the
+    value is in, and a percent sign in the path is a folder's own."""
     import mahalanobis as _mh
 
     text = str(out_table or "").strip().strip("'\"")
@@ -2271,23 +2357,34 @@ def output_problem(out_table):
                     "the geodatabase itself.".format(text))
         if ".sde\\" in low:
             return None              # an enterprise geodatabase names its tables with their owner
+        if name.lower().endswith(".csv"):
+            # name.csv in a geodatabase: the sentence every tool that writes a table gives (comma-separated
+            # text goes in a folder), not "name_csv would do"
+            why = _mh.container_table_name_problem(text)
+            if why:
+                return why
         return _name_problem(name, os.path.dirname(text))
     ext = os.path.splitext(low)[1]
-    if ext not in ("", ".dbf"):
-        return ("A table in a folder is written as a dBASE table (.dbf). Take {} off the name {}, or write the "
-                "table to a geodatabase.".format(ext, name))
+    if ext not in ("",) + _mh.FOLDER_TABLE_ENDINGS:
+        # .csv is written (Jeff, 2 December 2026); .txt and the rest are refused, in the words every tool
+        # that writes a table uses
+        return ("A table in a folder is written as a dBASE table (.dbf) or as comma-separated text (.csv). "
+                "Give {} one of those endings, or write the table to a geodatabase.".format(name))
     if ".gdb" in parent:
         # ArcGIS itself cannot make a table in a folder that is named like a geodatabase (ERROR 161025)
         return ("ArcGIS cannot write a table to {}, a folder whose name has .gdb in it. Choose another "
                 "folder.".format(os.path.dirname(text)))
-    return _name_problem(name[:-4] if name.lower().endswith(".dbf") else name, os.path.dirname(text), True)
+    return _name_problem(name[:-4] if name.lower().endswith(_mh.FOLDER_TABLE_ENDINGS) else name,
+                         os.path.dirname(text))
 
 
-def _name_problem(name, workspace, folder=False):
-    """A sentence when ArcGIS would not take this name for a table of this workspace, else None. In a
-    ``folder`` a space is let through: ArcGIS's own check turns it into an underscore, but a dBASE table
-    named with spaces is made, written and read without trouble (third review: "my table.dbf" was turned
-    away)."""
+def _name_problem(name, workspace):
+    """A sentence when ArcGIS's own check of a name would change this one for a table of this workspace,
+    else None. A space in a dBASE table's name is one such: ArcGIS writes and reads "my table.dbf", and the
+    third review of 1 December 2026 let it through for that reason, but a query on a layer joined to such a
+    table fails when it writes the joined column's name bare (ERROR 000358, measured 2 December 2026). Jeff's
+    decision of that day: a table's name with a space is refused in a folder as in a geodatabase, with the
+    name that would do. A space in the folder's name is no fault."""
     try:
         import arcpy
 
@@ -2296,8 +2393,6 @@ def _name_problem(name, workspace, folder=False):
         return None
     if not good or good.lower() == name.lower():
         return None
-    if folder and len(good) == len(name) and all(a.lower() == b.lower() or a == " " for a, b in zip(name, good)):
-        return None
     return "{} is not a name a table can have there. {} would do.".format(name, good)
 
 
@@ -2305,12 +2400,13 @@ def write_table(result, features, out_table, layout=L_LONG, layer=None, id_field
                 cancelled=None):
     """Creates the table and writes its rows. Returns (path, rows written, True when the table is a dBASE
     file). A value that could not be worked out is NULL in a geodatabase and -999 in a dBASE table, which
-    cannot hold NULL."""
+    cannot hold NULL. A .csv in a folder is made as a geodatabase table is, in the memory workspace, and
+    written as comma-separated text when its rows are in: such a value is an empty cell there."""
     import arcpy
     import mahalanobis as _mh
 
-    out_table = _mh.dbf_table_path(str(out_table))
-    dbf = _mh.is_shapefile_target(out_table)
+    target = _mh.TableTarget(str(out_table))
+    out_table, dbf = target.build, target.is_dbf
     idp = _id_plan(layer, id_field, out_table, dbf) if (id_field and layer is not None) else None
     fields, make, lead = table_plan(result, layout, idp, dbf)
     why = too_wide(len(fields), dbf, result["across_years"])
@@ -2398,7 +2494,7 @@ def write_table(result, features, out_table, layout=L_LONG, layer=None, id_field
         except Exception:                                        # noqa: BLE001
             pass
         raise
-    return out_table, written, dbf
+    return target.finish(messages), written, dbf
 
 
 def how_words(result, kind):
@@ -2643,7 +2739,8 @@ def stamp_metadata(table, result, source, kind, layer_words, settings, messages=
                    + (" " + SEASON_WORDS + ("" if result["across_years"] else " " + SEASON_YEAR)
                       if result["summary"] == S_SEASON else ""))
             + para("Values that could not be worked out.", "A feature outside the PRISM data, or on cells with "
-                   "no data, has no value: NULL in a geodatabase table, -999 in a dBASE table.")
+                   "no data, has no value: NULL in a geodatabase table, an empty cell in comma-separated text "
+                   "(.csv), -999 in a dBASE table.")
             + "<p>" + G.html_text(C.CAUTION) + "</p>"
             + para("How to cite.", "PRISM asks that any description of the use of its data state its name, its "
                    "web address and the date of access. " + (source.citation or
@@ -2759,7 +2856,7 @@ def _run(in_features, prism_data, out_table, id_field=None, variables=None, date
             warn("The statistics of a feature's cells are for lines and polygons, in the table format with a "
                  "row for each feature and period. They were left out.")
             stats = []
-        dbf = _mh.is_shapefile_target(_mh.dbf_table_path(str(out_table)))
+        dbf = _mh.is_dbf_table(str(out_table))
         if id_field:
             _id_plan(in_features, id_field, out_table, dbf)      # a field that cannot name a feature: said now
         rows_each, grids, seconds, _left = estimate(

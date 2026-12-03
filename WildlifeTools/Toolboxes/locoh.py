@@ -1053,7 +1053,24 @@ def write_layer_file(out_fc, messages=None):
     ws_norm = ws.lower().replace("/", "\\").rstrip("\\")
     if ws_norm.split("\\", 1)[0] in ("memory", "in_memory"):
         return None                    # no on-disk home for a side .lyrx
-    lyr_dir = os.path.dirname(ws) if ws_norm.endswith((".gdb", ".sde")) else ws
+    # The folder that HOLDS the geodatabase, wherever in the geodatabase the
+    # output is. For an output in a FEATURE DATASET (x.gdb\animals) this was
+    # the dataset's own path: Save To Layer File then made a plain folder
+    # "animals" inside the geodatabase's folder, and from then on the feature
+    # dataset listed nothing and nothing could be made in it, until that
+    # folder was taken out again (found 2 December 2026). The tools suggest
+    # the dataset whenever the input points are in one.
+    # (The geodatabase is looked for in the path AS WRITTEN, blind to case.
+    # A position found in the lower-cased path cut it one letter late for
+    # every capital dotted I before the geodatabase, a folder İzmir, since
+    # that letter is two characters in lower case: 3 December 2026.)
+    import re
+    lyr_dir = ws
+    ws_whole = ws.replace("/", "\\").rstrip("\\")
+    _ends = [m.end() for m in re.finditer(r"\.(?:gdb|sde)(?=\\|\Z)", ws_whole,
+                                          re.IGNORECASE | re.ASCII)]
+    if _ends:
+        lyr_dir = os.path.dirname(ws_whole[:_ends[-1]])
     out_lyrx = os.path.join(lyr_dir, name + ".lyrx")
     prop_field = "Point_Prop" if _is_shapefile(out_fc) else "Point_Proportion"
     tmp = "loc_locoh_tmp_layer"            # unique name; renamed in the .lyrx below

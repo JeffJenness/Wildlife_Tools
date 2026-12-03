@@ -1044,12 +1044,17 @@ class Filter(object):
 class Box(object):
     """A parameter of the dialog: what the tool's validation reads and writes, and the flags ArcGIS Pro keeps."""
 
-    def __init__(self, name, value=None):
+    def __init__(self, name, value=None, real=None):
         self.name, self.value = name, value
         self.hasBeenValidated, self.altered, self.enabled = True, False, True
-        self.derived = False         # True: a model hands the value over from another tool's output
+        self.derived = False         # True: ArcGIS SAYS a model hands the value over from another tool's output
+        self.in_model = False        # True: a model does hand it over (ArcGIS did not say so in Jeff's model)
         self.filter = Filter()
         self.error = self.warning = None
+        # what the real parameter says of itself, in the real class's own words
+        self.direction = getattr(real, "direction", "Input")
+        self.parameterType = getattr(real, "parameterType", "Optional")
+        self.datatype = getattr(real, "datatype", "String")
 
     @property
     def values(self):
@@ -1070,16 +1075,23 @@ class Box(object):
         return self.derived
 
     def setErrorMessage(self, text):
-        self.error = text
+        self.error, self.warning = text, None
 
     def setWarningMessage(self, text):
-        self.warning = text
+        self.error, self.warning = None, text
+
+    def hasError(self):
+        """A METHOD too, as on arcpy.Parameter."""
+        return self.error is not None
+
+    def hasWarning(self):
+        return self.warning is not None
 
 
 class Dialog(object):
     def __init__(self):
         self.tool = pyt.SummarizePRISMData()
-        self.boxes = [Box(p.name, p.value) for p in self.tool.getParameterInfo()]
+        self.boxes = [Box(p.name, p.value, p) for p in self.tool.getParameterInfo()]
         self.b = {b.name: b for b in self.boxes}
 
     def opened(self, **given):
@@ -1102,6 +1114,14 @@ class Dialog(object):
     def messages(self):
         for b in self.boxes:
             b.error = b.warning = None
+        # ArcGIS's own check comes first. Outside a model it refuses PRISM data that it cannot find (measured
+        # 2 December 2026: ERROR 000732 for a file, a folder and a geodatabase that are not on disk; one raster
+        # of a geodatabase is no file on disk and yet is found, and passes); in a model it lets through what
+        # an earlier step will write.
+        data = self.b["prism_data"]
+        gone = [p_ for p_ in (data.values or []) if isinstance(p_, str) and not arcpy.Exists(p_)]
+        if gone and not (data.in_model or data.derived):
+            data.error = "ERROR 000732: PRISM data: Dataset %s does not exist or is not supported" % gone[0]
         self.tool.updateMessages(self.boxes)
         return {b.name: b.error for b in self.boxes if b.error}, {b.name: b.warning for b in self.boxes if b.warning}
 
@@ -1536,7 +1556,7 @@ for name, has, second, kw in (
 # where the table goes, and the field that names the features, are looked at before any grid is read
 check("a place the table cannot go is known beforehand: a feature dataset, another extension, a mobile geodatabase",
       "feature dataset" in (S.output_problem(os.path.join(gdb, "some_dataset", "t")) or "")
-      and ".csv" in (S.output_problem(os.path.join(work, "t.csv")) or "")
+      and "t.txt" in (S.output_problem(os.path.join(work, "t.txt")) or "")
       and "mobile geodatabase" in (S.output_problem(r"C:\data\field.geodatabase\main.t") or "")
       and S.output_problem(os.path.join(gdb, "t")) is None and S.output_problem(os.path.join(work, "t.dbf")) is None
       and S.output_problem(os.path.join(work, "t")) is None and S.output_problem(r"memory\t") is None
@@ -1553,7 +1573,7 @@ opened = S.open_source
 S.open_source = lambda *a, **k: NoGrids()
 try:
     raises("a table with another extension is refused before the PRISM data are opened", S.PrismError,
-           lambda: S.run(pts, [nc], os.path.join(work, "t.csv")), "dBASE")
+           lambda: S.run(pts, [nc], os.path.join(work, "t.txt")), "dBASE")
 finally:
     S.open_source = opened
 raises("the shape field cannot name the features, and is refused before any grid is read", S.PrismError,
@@ -1600,10 +1620,21 @@ d.b["prism_data"].derived = True
 errs, warns = d.messages()
 check("a netCDF file that is not there is an error, unless a model is to hand it over from another tool",
       first and "prism_data" not in errs, errs)
-d.sets("out_table", os.path.join(work, "t.csv"))
+d.b["prism_data"].derived = False
+errs, warns = d.messages()
+check("and outside a model the error is the tool's own sentence, not ArcGIS's number",
+      (errs.get("prism_data") or "").startswith("There is no file at"), errs)
+d.b["prism_data"].in_model = True
+errs, warns = d.messages()
+check("in a model where ArcGIS does NOT say the file comes from another tool (Jeff's model, 2 December 2026: the "
+      "error stood, the tool was grey and the model stopped): a warning that it is read when the model runs, and "
+      "no error", "prism_data" not in errs and "not_written_yet.nc yet" in (warns.get("prism_data") or "")
+      and "as the model runs" in warns["prism_data"], (errs, warns))
+d.b["prism_data"].in_model = False
+d.sets("out_table", os.path.join(work, "t.txt"))
 errs, warns = d.messages()
 check("the dialog says at once when the table cannot be written where it is asked for",
-      ".csv" in (errs.get("out_table") or ""), errs)
+      "t.txt" in (errs.get("out_table") or "") and ".csv" in (errs.get("out_table") or ""), errs)
 
 # a naming field of one of the newer date and time types is written as text
 try:
@@ -1891,14 +1922,23 @@ print("\nK. the third review")
 
 # where the table goes
 spaced = os.path.join(work, "my table.dbf")
-check("a dBASE table whose name has a space is not turned away (it was, by the second round), while a table of a "
-      "geodatabase named so still is",
-      S.output_problem(spaced) is None and S.output_problem(os.path.join(work, "prism summary")) is None
-      and "not a name a table can have" in (S.output_problem(os.path.join(gdb, "my table")) or ""),
-      (S.output_problem(spaced), S.output_problem(os.path.join(gdb, "my table"))))
-res = S.run(pts, [nc], spaced, summary=S.S_ALL)
-names, rows = table_rows(spaced)
-check("and it is written and read back", res["written"] == 4 and len(rows) == 4, len(rows))
+spaced_folder = os.path.join(work, "my tables")
+os.makedirs(spaced_folder)
+check("a table whose own name has a space is turned away with the name that would do, in a folder as in a "
+      "geodatabase (Jeff, 2 December 2026; the third review had let it through in a folder), and a space in "
+      "the FOLDER's name is no fault",
+      all("my_table would do" in (S.output_problem(t_) or "") for t_ in (spaced, os.path.join(work, "my table"),
+                                                                         os.path.join(gdb, "my table")))
+      and S.output_problem(os.path.join(spaced_folder, "plain")) is None
+      and S.output_problem(os.path.join(spaced_folder, "plain.dbf")) is None,
+      (S.output_problem(spaced), S.output_problem(os.path.join(gdb, "my table")),
+       S.output_problem(os.path.join(spaced_folder, "plain"))))
+raises("and the engine does not write it", S.PrismError, lambda: S.run(pts, [nc], spaced, summary=S.S_ALL),
+       "my_table would do")
+res = S.run(pts, [nc], os.path.join(spaced_folder, "plain"), summary=S.S_ALL)
+names, rows = table_rows(os.path.join(spaced_folder, "plain.dbf"))
+check("a table in a folder whose name has a space is written and read back",
+      res["written"] == 4 and len(rows) == 4 and not os.path.exists(spaced), len(rows))
 check("a geodatabase kept under a folder named like a geodatabase is turned away before any grid is read",
       ".gdb in it" in (S.output_problem(os.path.join(work, "My.gdb_exports", "inner.gdb", "t")) or "")
       and S.output_problem(os.path.join(gdb, "t")) is None,
@@ -2036,6 +2076,676 @@ res = S.run(pts, [nc], os.path.join(gdb, "third_chart"))
 check("a line chart's axis is named for the period alone: Month, not First day of the month",
       [c_["x_title"] for c_ in res["charts"]] == ["Month", "Month"] and res["charts"][0]["kind"] == "line",
       [c_["x_title"] for c_ in res["charts"]])
+
+# ==========================================================================================================
+#  L. 2 December 2026, from Jeff's three checks in ArcGIS Pro: a table in a folder, and the tool in a model
+# ==========================================================================================================
+print("\nL. a table in a folder, and the tool in a model")
+import mahalanobis as MH  # noqa: E402
+
+plain_folder = os.path.join(work, "tables_L")
+os.makedirs(plain_folder)
+a_file = os.path.join(work, "one_file.geodatabase")
+open(a_file, "w").close()
+one_mdb = os.path.join(work, "one_file.mdb")                    # a database kept in one file, known only by being one
+open(one_mdb, "w").close()
+os.makedirs(os.path.join(spaced_folder, "out"))                 # a folder, and a table that is to carry its name
+want = {
+    os.path.join(plain_folder, "a"): os.path.join(plain_folder, "a.dbf"),
+    os.path.join(spaced_folder, "plain3"): os.path.join(spaced_folder, "plain3.dbf"),
+    os.path.join(work, "a_folder_to_come", "a"): os.path.join(work, "a_folder_to_come", "a.dbf"),
+    os.path.join(spaced_folder, "out"): os.path.join(spaced_folder, "out.dbf"),
+    plain_folder.replace("\\", "/") + "/a": plain_folder.replace("\\", "/") + "/a.dbf",
+    "\\\\server\\share\\tables\\a": "\\\\server\\share\\tables\\a.dbf",
+    os.path.join(plain_folder, "a.dbf"): None, os.path.join(plain_folder, "a.DBF"): None,
+    os.path.join(plain_folder, "a.txt"): None, os.path.join(gdb, "a"): None, "memory\\a": None, "a": None,
+    plain_folder + "\\": None, os.path.join(work, "x.gpkg", "a"): None, "\\\\server\\share": None,
+    os.path.join(a_file, "a"): None, os.path.join(one_mdb, "a"): None, "%scratchFolder%\\a": None,
+    os.path.join(plain_folder, "%Name of thing%"): None,
+    os.path.join(work, "50% done", "a"): os.path.join(work, "50% done", "a.dbf"),
+    "D:\\out\\%Name%_PRISM": None,
+    os.path.join(work, "inner.gdb", "fds", "a"): None, "": None, None: None}
+got_ = {k_: MH.folder_table_default(k_) for k_ in want}
+check("a table given in a folder with no extension gets .dbf (ArcGIS takes it for an INFO table otherwise, and "
+      "refuses a space anywhere in its path), also when a folder carries the same name; a geodatabase, the "
+      "memory workspace, a database in one file, a bare name, a share with no folder, a path with a model's "
+      "variable in it and a name that has an extension are left alone", got_ == want,
+      {k_: v_ for k_, v_ in got_.items() if v_ != want[k_]})
+check("a space in a folder table's own name is a fault with or without .dbf, and nowhere else",
+      all("my_table would do" in (MH.folder_table_name_problem(os.path.join(plain_folder, n_)) or "")
+          for n_ in ("my table", "my table.dbf"))
+      and all(MH.folder_table_name_problem(t_) is None for t_ in (
+          os.path.join(spaced_folder, "plain"), os.path.join(spaced_folder, "plain.dbf"),
+          os.path.join(gdb, "my table"), "memory\\my table", "my table", os.path.join(plain_folder, "a"), "", None)))
+
+# through ArcGIS, which makes its own check of the name between the tool's two
+got = arcpy.jenness.SummarizePRISMData(in_features=pts, prism_data=nc, summarize_by=S.S_YEAR,
+                                       out_table=os.path.join(spaced_folder, "from_arcpy"))
+check("through arcpy, a table with no extension in a folder whose name has a space: written as a dBASE table "
+      "(ArcGIS refused it with ERROR 000734, of INFO tables and coverages)",
+      got.getOutput(0).lower().endswith("my tables\\from_arcpy.dbf") and arcpy.Exists(got.getOutput(0))
+      and int(got.getOutput(1)) == 12, got.getOutput(0))
+for given in ("my table", "my table.dbf"):
+    try:
+        arcpy.jenness.SummarizePRISMData(in_features=pts, prism_data=nc, out_table=os.path.join(plain_folder, given))
+        check("through arcpy, a table named %r in a folder: refused" % given, False, "it ran")
+    except arcpy.ExecuteError:
+        # "Parameters are not valid": turned away by the dialog's check, before the tool ran (the engine
+        # refuses with the same sentence, so the sentence alone would not tell the two apart)
+        check("through arcpy, a table named %r in a folder: refused with the name that would do" % given,
+              "my_table would do" in arcpy.GetMessages(2) and "000734" not in arcpy.GetMessages(2)
+              and "Parameters are not valid" in arcpy.GetMessages(2)
+              and not os.path.exists(os.path.join(plain_folder, "my table.dbf")), arcpy.GetMessages(2)[:300])
+try:
+    got = arcpy.management.CopyRows(os.path.join(spaced_folder, "from_arcpy.dbf"), os.path.join(spaced_folder, "out"))
+    info_refused = False
+except arcpy.ExecuteError:
+    info_refused = "000734" in arcpy.GetMessages(2)
+got = arcpy.jenness.SummarizePRISMData(in_features=pts, prism_data=nc, summarize_by=S.S_ALL,
+                                       out_table=os.path.join(spaced_folder, "out"))
+check("through arcpy, a table named as a folder beside it is named: written as out.dbf (Esri's Copy Rows shows "
+      "what ArcGIS makes of the bare name: ERROR 000734)",
+      info_refused and got.getOutput(0).lower().endswith("my tables\\out.dbf") and arcpy.Exists(got.getOutput(0)),
+      (info_refused, got.getOutput(0)))
+
+# every tool of the toolbox that writes a table
+marked, unmarked, broke = [], [], []
+for cls in pyt.Toolbox().tools:
+    try:
+        tables = pyt._output_tables(cls().getParameterInfo())
+    except Exception as e_:                                      # noqa: BLE001
+        broke.append((cls.__name__, str(e_)[:80]))
+        continue
+    if tables:
+        (marked if getattr(cls, "folder_tables", False) else unmarked).append(cls.__name__)
+    elif getattr(cls, "folder_tables", False):
+        unmarked.append(cls.__name__ + " (marked, and writes no table)")
+check("every tool of the toolbox that writes a table carries the rule: nine of them",
+      not unmarked and not broke and sorted(marked) == sorted([
+          "MahalanobisRaster", "MahalanobisPoints", "MahalanobisCovariance", "AspectZonalStatisticsAsTable",
+          "SlopeZonalStatisticsAsTable", "WeightedSummaryStatistics", "ClassificationAccuracy",
+          "LoadBurnSeverityBundle", "SummarizePRISMData"]), (unmarked, broke, marked))
+wrong = []
+n_tables = 0
+
+
+def ticked(params):
+    """The Mahalanobis tools empty a table's box until its "Generate ..." box is ticked."""
+    for p_ in params:
+        if p_.name.startswith("gen_"):
+            p_.value = True
+
+
+for name_ in marked:
+    tool_ = getattr(pyt, name_)()
+    for which in range(len(pyt._output_tables(tool_.getParameterInfo()))):
+        n_tables += 1
+        # REAL parameters, and the tool's own two functions: the name with no extension, then a name with a space
+        params_ = tool_.getParameterInfo()
+        tp = pyt._output_tables(params_)[which]
+        ticked(params_)
+        tp.value = os.path.join(spaced_folder, "t_%s" % tp.name)
+        try:
+            tool_.updateParameters(params_)
+        except Exception as e_:                                  # noqa: BLE001
+            wrong.append((name_, tp.name, "updateParameters: %s" % e_))
+            continue
+        if not str(tp.valueAsText or "").lower().endswith("t_%s.dbf" % tp.name.lower()):
+            wrong.append((name_, tp.name, "no .dbf: %s" % tp.valueAsText))
+        params_ = tool_.getParameterInfo()
+        tp = pyt._output_tables(params_)[which]
+        ticked(params_)
+        tp.value = os.path.join(plain_folder, "my table")
+        try:
+            tool_.updateParameters(params_)
+            tool_.updateMessages(params_)
+        except Exception as e_:                                  # noqa: BLE001
+            wrong.append((name_, tp.name, "updateMessages: %s" % e_))
+            continue
+        # the rule's own sentence, except where the tool has a reason of its own that comes first
+        said = "file geodatabase" if name_ == "LoadBurnSeverityBundle" else "my_table would do"
+        if not (tp.hasError() and said in (tp.message or "")):
+            wrong.append((name_, tp.name, "a name with a space: %s | %s" % (tp.valueAsText, tp.message)))
+check("each of their table parameters, as REAL ArcGIS parameters through the tool's own updateParameters and "
+      "updateMessages: .dbf is put on a name in a folder, and a name with a space is an error (%d parameters)"
+      % n_tables, not wrong and n_tables >= 17, wrong)
+
+# the tool in a model, with real parameters: ArcGIS's own check has not spoken, and the file is not there
+real_params = tool.getParameterInfo()
+RP = {p_.name: p_ for p_ in real_params}
+RP["in_features"].value = pts
+RP["out_table"].value = os.path.join(gdb, "model_out")
+RP["prism_data"].values = [grow]                 # a folder that holds precipitation only
+tool.updateParameters(real_params)
+only_ppt = list(RP["variables"].filter.list)
+RP["prism_data"].values = [os.path.join(work, "a_model_writes_this.nc")]
+tool.updateParameters(real_params)
+tool.updateMessages(real_params)
+check("real parameters, PRISM data that are not on disk and no word from ArcGIS's own check, as in a model: a "
+      "warning and no error",
+      RP["prism_data"].hasWarning() and not RP["prism_data"].hasError()
+      and "a_model_writes_this.nc yet" in RP["prism_data"].message and not RP["out_table"].hasError(),
+      (RP["prism_data"].message, RP["out_table"].message))
+check("and the list of variables, cut to precipitation by the data chosen before, is PRISM's nine again, so "
+      "that a variable of the file to come can be chosen (it stayed cut)",
+      only_ppt == [ppt_label] and list(RP["variables"].filter.list) == list(P.LABELS),
+      (only_ppt, list(RP["variables"].filter.list)))
+
+# what is there for ArcGIS without being a file on disk is no "file to come": one raster of a geodatabase
+one_raster = os.path.join(rasters, "PRISM_ppt_stable_4kmM3_201901_bil")
+real_params = tool.getParameterInfo()
+RP = {p_.name: p_ for p_ in real_params}
+RP["in_features"].value = pts
+RP["out_table"].value = os.path.join(gdb, "model_out2")
+RP["prism_data"].values = [one_raster]
+tool.updateParameters(real_params)
+tool.updateMessages(real_params)
+d = Dialog().opened()
+d.sets("in_features", pts).sets("prism_data", [one_raster])
+errs, warns = d.messages()
+check("one raster of a geodatabase, which ArcGIS finds and its own check passes: still the tool's ERROR that "
+      "says to give the geodatabase, with real parameters and in the dialog (it had become the warning of a "
+      "file to come, and the run failed later)",
+      arcpy.Exists(one_raster) and not os.path.exists(one_raster)
+      and RP["prism_data"].hasError() and "one raster of a geodatabase" in RP["prism_data"].message
+      and "one raster of a geodatabase" in (errs.get("prism_data") or "") and "prism_data" not in warns,
+      (RP["prism_data"].message, errs, warns))
+check("absent() names a file, a folder or a geodatabase that is not there, and nothing that is there or that "
+      "lies inside a geodatabase or the memory workspace",
+      S.absent([nc, plain_folder, gdb, one_raster, os.path.join(rasters, "no_such_raster"), "memory\\ras"]) == []
+      and S.absent(os.path.join(work, "no.nc") + ";" + nc) == [os.path.join(work, "no.nc")]
+      and S.absent([os.path.join(work, "no_such.gdb"), os.path.join(work, "no_folder")])
+      == [os.path.join(work, "no_such.gdb"), os.path.join(work, "no_folder")])
+
+# a tool's own suggestion must pass the rule
+mr = pyt.MahalanobisRaster()
+params_ = mr.getParameterInfo()
+MP = {p_.name: p_ for p_ in params_}
+MP["out_raster"].value = os.path.join(plain_folder, "my maha.tif")
+MP["gen_mean"].value = True
+mr.updateParameters(params_)
+mr.updateMessages(params_)
+check("Mahalanobis Distance Raster beside a raster whose name has a space: the table it suggests has "
+      "underscores, and is not refused (it suggested my maha_Means and then refused it)",
+      os.path.basename(MP["save_mean"].valueAsText or "") == "my_maha_Means.dbf"
+      and "would do" not in (MP["save_mean"].message or ""), (MP["save_mean"].valueAsText, MP["save_mean"].message))
+check("a suggested name is known again once .dbf is on it",
+      pyt._same_suggestion(os.path.join(plain_folder, "x.dbf"), os.path.join(plain_folder, "x"))
+      and pyt._same_suggestion(os.path.join(gdb, "x"), os.path.join(gdb, "x")) and pyt._same_suggestion(None, None)
+      and not pyt._same_suggestion(os.path.join(plain_folder, "y.dbf"), os.path.join(plain_folder, "x"))
+      and not pyt._same_suggestion(os.path.join(plain_folder, "x"), None)
+      and not pyt._same_suggestion(os.path.join(gdb, "x.dbf"), os.path.join(gdb, "x")))
+
+# ---- after the second reader of 2 December 2026 ----------------------------------------------------------
+# a model's variable is a NAME BETWEEN TWO percent signs; the dialog leaves such a path alone, the running
+# tool judges every path, and one percent sign is a folder's own
+pct = os.path.join(work, "100%")
+os.makedirs(pct)
+half = os.path.join(work, "50% done")
+os.makedirs(half)
+check("a model's variable is a name between two percent signs, and one percent sign is none",
+      all(MH.has_model_variable(t_) for t_ in ("%scratchGDB%\\t", "%scratchFolder%/t", "D:\\out\\%Name of thing%_PRISM"))
+      and not any(MH.has_model_variable(t_) for t_ in (os.path.join(pct, "t"), os.path.join(half, "t"), "D:\\50%\\60%\\t",
+                                                         "D:\\plain\\t", "", None)))
+real_params = tool.getParameterInfo()
+RP = {p_.name: p_ for p_ in real_params}
+RP["in_features"].value = pts
+RP["prism_data"].values = [nc]
+RP["out_table"].value = "%scratchGDB%\\%Name.of thing%"
+tool.updateParameters(real_params)
+tool.updateMessages(real_params)
+check("the dialog leaves a table whose path holds a model's variable as it is: no .dbf, no complaint of the "
+      "space or the dot in the variable's name (the model puts the value in when it runs)",
+      RP["out_table"].valueAsText == "%scratchGDB%\\%Name.of thing%" and not RP["out_table"].hasError(),
+      (RP["out_table"].valueAsText, RP["out_table"].message))
+check("the running tool judges every path: under a folder named 100% the checks are all made (they were "
+      "skipped for any percent sign), and a name with a space is refused there as anywhere",
+      "my_table would do" in (S.output_problem(os.path.join(pct, "my table")) or "")
+      and ".txt" in (S.output_problem(os.path.join(pct, "t.txt")) or "")
+      and S.output_problem(os.path.join(pct, "g.gdb", "fds", "t")) is not None
+      and S.output_problem(os.path.join(pct, "t.dbf")) is None,
+      (S.output_problem(os.path.join(pct, "t.txt")), S.output_problem(os.path.join(pct, "g.gdb", "fds", "t"))))
+real_params = tool.getParameterInfo()
+RP = {p_.name: p_ for p_ in real_params}
+RP["in_features"].value = pts
+RP["prism_data"].values = [nc]
+RP["out_table"].value = os.path.join(pct, "t.txt")
+tool.updateParameters(real_params)
+tool.updateMessages(real_params)
+check("and so does the dialog, for a table under a folder named 100%",
+      RP["out_table"].hasError() and ".txt" in (RP["out_table"].message or ""), RP["out_table"].message)
+got = arcpy.jenness.SummarizePRISMData(in_features=pts, prism_data=nc, summarize_by=S.S_ALL,
+                                       out_table=os.path.join(half, "t"))
+check("through arcpy, a table with no extension under a folder named '50% done': written as t.dbf (the first "
+      "form of the rule left it to ArcGIS, which refused it for the space: ERROR 000734)",
+      got.getOutput(0).lower().endswith("50% done\\t.dbf") and arcpy.Exists(got.getOutput(0)), got.getOutput(0))
+
+
+# a file to come excuses only itself
+def in_a_model(data):
+    """What the dialog says of the PRISM data when ArcGIS's own check has said nothing, as in a model: real
+    parameters, the tool's own two functions."""
+    ps_ = tool.getParameterInfo()
+    R_ = {p_.name: p_ for p_ in ps_}
+    R_["in_features"].value = pts
+    R_["out_table"].value = os.path.join(gdb, "model_out3")
+    R_["prism_data"].values = list(data)
+    tool.updateParameters(ps_)
+    tool.updateMessages(ps_)
+    q_ = R_["prism_data"]
+    return ("error" if q_.hasError() else "warning" if q_.hasWarning() else "nothing"), (q_.message or "")
+
+
+nc_later, nc_later2 = os.path.join(work, "written_later.nc"), os.path.join(work, "written_later_2.nc")
+folder_later = os.path.join(work, "grids_to_come")
+said = {
+    "a raster of a geodatabase, then a folder to come": in_a_model([one_raster, folder_later]),
+    "a folder to come, then a raster of a geodatabase": in_a_model([folder_later, one_raster]),
+    "one file that is no netCDF file, with a folder to come": in_a_model([one_tif, folder_later]),
+    "a netCDF file that is there, with one to come": in_a_model([nc, nc_later]),
+    "a folder that is there, with a netCDF file to come": in_a_model([grow, nc_later]),
+    "two netCDF files to come": in_a_model([nc_later, nc_later2]),
+}
+wanted = {
+    "a raster of a geodatabase, then a folder to come": "one raster of a geodatabase",
+    "a folder to come, then a raster of a geodatabase": "one raster of a geodatabase",
+    "one file that is no netCDF file, with a folder to come": "is one file",
+    "a netCDF file that is there, with one to come": "not both",
+    "a folder that is there, with a netCDF file to come": "not both",
+    "two netCDF files to come": "not both",
+}
+check("in a model, PRISM data to come do not excuse what is wrong with the rest of the list: each of these "
+      "is the ERROR it would be at the run (one path to come had turned them all into the warning)",
+      all(said[k_][0] == "error" and wanted[k_] in said[k_][1] for k_ in wanted),
+      {k_: v_ for k_, v_ in said.items() if not (v_[0] == "error" and wanted[k_] in v_[1])})
+kind_, text_ = in_a_model([grow, folder_later])
+check("a folder that is there and holds PRISM grids, with a folder to come: the warning, and it names the "
+      "folder to come alone",
+      kind_ == "warning" and "grids_to_come yet" in text_ and "growing" not in text_, (kind_, text_))
+check("to_come(): nothing to come and no fault when all the data are there; the paths to come and no fault "
+      "for a file or a folder alone",
+      S.to_come([nc]) == ([], None) and S.to_come([grow, rasters]) == ([], None)
+      and S.to_come([nc_later]) == ([nc_later], None) and S.to_come([folder_later, grow]) == ([folder_later], None))
+
+# what arcpy.Exists alone finds: one band of a raster file is no file on disk, and no file to come
+band = one_tif + "\\Band_1"
+check("one band of a raster file, which only ArcGIS finds, is not counted as a file to come",
+      arcpy.Exists(band) and not os.path.exists(band) and S.absent([band]) == []
+      and S.absent([band + "_no"]) == [band + "_no"], (arcpy.Exists(band), S.absent([band]), S.absent([band + "_no"])))
+
+# what earlier data left behind in the dialog, when the data chosen next are yet to be written
+later = os.path.join(work, "to_come.nc")
+d = Dialog().opened()
+d.sets("in_features", pts).sets("prism_data", [ann])
+cut = list(d.b["summarize_by"].filter.list)
+filled = (d.b["date_from"].value, d.b["date_to"].value, list(d.b["variables"].value or []))
+d.b["prism_data"].in_model = True
+d.sets("prism_data", [later])
+errs, warns = d.messages()
+check("annual data chosen, then a file to come: every way to summarize is offered again, the first and last "
+      "day the tool had filled in are emptied and so are the variables it had checked (the file arrived "
+      "holding other years, and the run found no time step in the span of dates)",
+      len(cut) < len(S.SUMMARIES) and None not in filled[:2] and filled[2]
+      and d.b["summarize_by"].filter.list == list(S.SUMMARIES)
+      and d.b["date_from"].value is None and d.b["date_to"].value is None and not d.b["variables"].value
+      and d.b["variables"].filter.list == list(P.LABELS) and errs == {} and "to_come.nc yet" in (warns.get("prism_data") or ""),
+      (cut, filled, d.b["summarize_by"].filter.list, d.b["date_from"].value, d.b["variables"].value, errs, warns))
+d = Dialog().opened()
+d.sets("in_features", pts).sets("prism_data", [nc]).sets("date_from", datetime.datetime(2020, 1, 1))
+d.b["prism_data"].in_model = True
+d.sets("prism_data", [later])
+check("a first day the user gave is kept; the last day, which the tool had filled in, is emptied",
+      d.b["date_from"].value == datetime.datetime(2020, 1, 1) and d.b["date_to"].value is None,
+      (d.b["date_from"].value, d.b["date_to"].value))
+d.b["prism_data"].in_model = False
+d.sets("prism_data", [nc])
+check("and when data that are there are chosen again, their variables and days are filled in as before",
+      d.b["variables"].value == [ppt_label, tmean_label] and d.b["date_to"].value == datetime.datetime(2021, 12, 31),
+      (d.b["variables"].value, d.b["date_to"].value))
+
+# a variable the data lack: ArcGIS says so on the list; the tool adds nothing about dates
+lacking = [l_ for l_ in P.LABELS if l_ not in (ppt_label, tmean_label)][0]
+d = Dialog().opened(in_features=pts, prism_data=[nc], variables=[lacking])
+errs, warns = d.messages()
+check("a script asks for a variable the data lack: the tool no longer adds that no time step lies in the span "
+      "of dates (none was given)", d.b["variables"].value == [lacking] and "summarize_by" not in errs, errs)
+
+# the three tools that recognize their own suggested table name, with real parameters: a second layer gets
+# its own name once .dbf is on the first suggestion
+arcpy.env.workspace = plain_folder
+stuck = []
+for cls_name, in_name, tail in (("AspectZonalStatisticsAsTable", "in_zone_data", "_AspectZonal"),
+                                ("SlopeZonalStatisticsAsTable", "in_zone_data", "_SlopeZonal"),
+                                ("WeightedSummaryStatistics", "in_features", "_WeightedStats")):
+    t_ = getattr(pyt, cls_name)()
+    ps_ = t_.getParameterInfo()
+    R_ = {p_.name: p_ for p_ in ps_}
+    R_[in_name].value = polys
+    t_.updateParameters(ps_)
+    one_ = os.path.basename(R_["out_table"].valueAsText or "")
+    was_altered = R_["out_table"].altered
+    R_[in_name].value = lines
+    t_.updateParameters(ps_)
+    two_ = os.path.basename(R_["out_table"].valueAsText or "")
+    if not (one_ == "polys" + tail + ".dbf" and was_altered and two_ == "lines_utm" + tail + ".dbf"):
+        stuck.append((cls_name, one_, was_altered, two_))
+arcpy.env.workspace = gdb
+check("Aspect and Slope Zonal Statistics and Weighted Summary Statistics, in a folder: the table suggested "
+      "for one layer gets .dbf, and is still known as the tool's own suggestion when another layer is chosen "
+      "(a real parameter that holds a value says it was altered)", not stuck, stuck)
+
+# ---- after the third reader of 2 December 2026 -----------------------------------------------------------
+# beside data to come, only what is wrong with a path BY ITSELF is an error; what the data hold is a matter
+# for the whole list, which cannot be judged until the rest is written
+def in_a_model(data, time_step=None):                           # noqa: F811
+    """As above, with a time step asked for."""
+    ps_ = tool.getParameterInfo()
+    R_ = {p_.name: p_ for p_ in ps_}
+    R_["in_features"].value = pts
+    R_["out_table"].value = os.path.join(gdb, "model_out4")
+    R_["prism_data"].values = list(data)
+    if time_step:
+        R_["time_step"].value = time_step
+    tool.updateParameters(ps_)
+    tool.updateMessages(ps_)
+    q_ = R_["prism_data"]
+    return ("error" if q_.hasError() else "warning" if q_.hasWarning() else "nothing"), (q_.message or "")
+
+
+empty_there = os.path.join(work, "empty_there")
+os.makedirs(empty_there)
+said = {
+    "a folder that is there and holds no grid yet, with a folder to come": in_a_model([empty_there, folder_later]),
+    "an empty folder, with a folder to come inside it": in_a_model([empty_there, os.path.join(empty_there, "sub")]),
+    "a folder of monthly grids with a folder to come, daily grids asked for":
+        in_a_model([grow, folder_later], time_step=P.STEP_DAILY),
+}
+alone = {}
+for what_, data_, step_ in (("empty", [empty_there], None), ("monthly", [grow], P.STEP_DAILY)):
+    try:
+        S.outline(data_, step_)
+        alone[what_] = None
+    except S.PrismError as e_:
+        alone[what_] = str(e_)
+check("in a model, what the data that are there HOLD is not judged beside data to come: each of these is the "
+      "WARNING, for the run can succeed once the rest is written (looked at alone they are faults, and for a "
+      "while they were errors here)",
+      all(v_[0] == "warning" and " yet" in v_[1] for v_ in said.values())
+      and "No PRISM grid was found" in (alone["empty"] or "") and "no daily grids" in (alone["monthly"] or "").lower(),
+      ({k_: v_ for k_, v_ in said.items() if v_[0] != "warning"}, alone))
+said = {ext_: in_a_model([os.path.join(work, "to_come" + ext_)]) for ext_ in (".tif", ".bil", ".zip", ".TIF")}
+check("a path to come whose name is one grid file's or a zip file's is an error already: whatever is written "
+      "there, the tool reads no single file but its netCDF file",
+      all(v_[0] == "error" and "is one file" in v_[1] for v_ in said.values())
+      and in_a_model([os.path.join(work, "to_come.gdb")])[0] == "warning"
+      and in_a_model([os.path.join(work, "grids.v2")])[0] == "warning", said)
+
+# the lists of time steps and resolutions go back to PRISM's own as well
+d = Dialog().opened()
+d.sets("in_features", pts).sets("prism_data", [nc])
+cut = (list(d.b["time_step"].filter.list), list(d.b["resolution"].filter.list))
+d.b["prism_data"].in_model = True
+d.sets("prism_data", [later])
+check("data chosen, then a file to come: the lists of time steps and resolutions, cut to the earlier data's, "
+      "are PRISM's own again",
+      len(cut[0]) == 1 and len(cut[1]) == 1 and d.b["time_step"].filter.list == list(P.TIME_STEPS)
+      and d.b["resolution"].filter.list == list(P.RESOLUTIONS),
+      (cut, d.b["time_step"].filter.list, d.b["resolution"].filter.list))
+
+# two percent signs in the name of a folder that is on disk are the folder's own
+encoded = os.path.join(work, "My%20Project%20Files")
+os.makedirs(encoded)
+check("a folder on disk whose own name holds two percent signs is no model's variable: a table in it gets "
+      ".dbf and its name is judged; a name that is not on disk still passes for a variable",
+      not MH.has_model_variable(os.path.join(encoded, "t")) and not MH.has_model_variable(os.path.join(encoded, "my table"))
+      and MH.folder_table_default(os.path.join(encoded, "t")) == os.path.join(encoded, "t.dbf")
+      and "my_table would do" in (MH.folder_table_name_problem(os.path.join(encoded, "my table")) or "")
+      and MH.has_model_variable(os.path.join(encoded, "%Name%_PRISM"))
+      and MH.has_model_variable(os.path.join(work, "%Folder of the run%", "t"))
+      and MH.has_model_variable("%scratchGDB%\\t"))
+
+# a variable the user checked is the user's: it stays while the data are to come, and when they arrive
+def model_validates_again(d_):
+    """The pass a model makes on a step whose dialog the user has closed, and may make again when the step
+    before hands its output over: the tool's validation with the box of the PRISM data unvalidated, though the
+    user changed nothing in it. (Inferred from Jeff's Model10 of 2 December 2026, which stored no variable
+    after he had checked one: only such a pass emptied them. A model stores every value it holds as altered,
+    as the model's own file shows.)"""
+    for b_ in d_.boxes:
+        if b_.value not in (None, "", []):
+            b_.altered = True
+    d_.b["prism_data"].hasBeenValidated = False
+    d_.tool.updateParameters(d_.boxes)
+    d_.b["prism_data"].hasBeenValidated = True
+
+
+tmax_label = P.BY_CODE["tmax"].label
+three = os.path.join(work, "three_variables.nc")
+make_nc(three, months, M, {"ppt": PPT, "tmean": TMEAN, "tmax": TMEAN})
+arrives = os.path.join(work, "model_run.nc")
+d = Dialog().opened()
+d.sets("in_features", pts)
+d.b["prism_data"].in_model = True
+d.sets("prism_data", [arrives]).sets("variables", [tmean_label])
+model_validates_again(d)
+errs, warns = d.messages()
+check("in a model, a variable checked for a file to come stays checked when the model validates the step "
+      "again (it was emptied, the model stored none, and the run summarized every variable of the file)",
+      d.b["variables"].value == [tmean_label] and errs == {} and "model_run.nc yet" in (warns.get("prism_data") or ""),
+      (d.b["variables"].value, errs, warns))
+shutil.copyfile(three, arrives)
+model_validates_again(d)
+errs, warns = d.messages()
+check("and when the earlier step has written the file, which holds that variable and two more, it is still "
+      "the only one checked (every variable of the data was checked again whenever the data changed)",
+      d.b["variables"].value == [tmean_label] and len(d.b["variables"].filter.list) == 3
+      and tmax_label in d.b["variables"].filter.list and errs == {} and warns.get("prism_data") is None,
+      (d.b["variables"].value, d.b["variables"].filter.list, errs, warns))
+d = Dialog().opened()
+d.sets("in_features", pts).sets("prism_data", [nc]).sets("variables", [tmean_label]).sets("prism_data", [three])
+held = list(d.b["variables"].value or [])
+d.sets("prism_data", [ann])
+check("in the dialog too: a variable the user checked stays checked when other data that hold it are chosen, "
+      "and gives way to every variable of data that do not hold it",
+      held == [tmean_label] and d.b["variables"].value == [ppt_label], (held, d.b["variables"].value))
+d = Dialog().opened()
+d.sets("in_features", pts).sets("prism_data", [nc])
+own = list(d.b["variables"].value or [])
+d.sets("prism_data", [three])
+check("variables the tool itself had checked give way to every variable of the data chosen next, as before: "
+      "a third variable of the new data is checked with the two",
+      own == [ppt_label, tmean_label] and not d.b["variables"].altered
+      and sorted(d.b["variables"].value or []) == sorted([ppt_label, tmean_label, tmax_label]),
+      (own, d.b["variables"].altered, d.b["variables"].value))
+d.sets("variables", [ppt_label]).sets("variables", None).sets("prism_data", [nc])
+check("and a list the user checked and then emptied is the tool's again: every variable of the data chosen next",
+      d.b["variables"].value == [ppt_label, tmean_label], d.b["variables"].value)
+
+# a suggested name is a free name: in a folder too, where a table is name.dbf, a feature class name.shp and a
+# raster name.tif, and ArcGIS, asked whether folder\name exists, finds none of them
+import re  # noqa: E402
+
+free_dir = os.path.join(work, "free names")
+os.makedirs(os.path.join(free_dir, "grid_folder"))
+for f_ in ("tbl.dbf", "fc.shp", "ras.tif", "ras.tif.aux.xml", "two.dbf", "two_2.DBF", "notes.txt"):
+    open(os.path.join(free_dir, f_), "w").close()
+asked = ("tbl", "fc", "ras", "two", "TBL", "new", "grid_folder", "notes", "ras.tif")
+names = {b_: os.path.basename(pyt._unique_name(b_, free_dir)) for b_ in asked}
+check("in a folder a suggested name is free of every file and folder of that name, whatever the extension: "
+      "beside tbl.dbf it is tbl_2, beside two.dbf and two_2.DBF it is two_3 (the same name was suggested again "
+      "after every run)",
+      names == {"tbl": "tbl_2", "fc": "fc_2", "ras": "ras_2", "two": "two_3", "TBL": "TBL_2", "new": "new",
+                "grid_folder": "grid_folder_2", "notes": "notes_2", "ras.tif": "ras.tif_2"}, names)
+check("in a geodatabase, in a folder that is not there and with no workspace, a name is chosen as before",
+      pyt._unique_name("pts_utm", gdb) == os.path.join(gdb, "pts_utm_2")
+      and pyt._unique_name("not_there_yet", gdb) == os.path.join(gdb, "not_there_yet")
+      and pyt._unique_name("a", os.path.join(work, "no such folder")) == os.path.join(work, "no such folder", "a")
+      and pyt._unique_name("a", None) == "a",
+      (pyt._unique_name("pts_utm", gdb), pyt._unique_name("a", os.path.join(work, "no such folder")), pyt._unique_name("a", None)))
+
+# Summarize PRISM Data: the table it suggests is free after a run has written the one it suggested before
+d = Dialog().opened()
+d.sets("in_features", pts)
+first_ = d.b["out_table"].value
+arcpy.management.CreateTable(os.path.dirname(first_), os.path.basename(first_))      # the run writes it
+d.sets("summarize_by", S.S_YEAR)                                                      # any later pass
+second_ = d.b["out_table"].value
+check("when a run has written the table the tool suggested, the next pass suggests a free name in the same "
+      "place (the name stayed, and the next run replaced the table or was refused)",
+      second_ != first_ and os.path.dirname(second_) == os.path.dirname(first_) == gdb and not arcpy.Exists(second_)
+      and re.match(r"^pts_utm_PRISM(_\d+)?$", os.path.basename(first_)) is not None
+      and re.match(r"^pts_utm_PRISM_\d+$", os.path.basename(second_)) is not None and not d.b["out_table"].altered,
+      (first_, second_, d.b["out_table"].altered))
+arcpy.management.Delete(first_)
+d.sets("summarize_by", S.S_EACH)
+check("and when that table is gone again, so is the number on the name", d.b["out_table"].value == first_,
+      (first_, d.b["out_table"].value))
+arcpy.env.workspace = free_dir
+d = Dialog().opened()
+d.sets("in_features", pts)
+first_ = d.b["out_table"].value
+arcpy.management.CreateTable(free_dir, os.path.basename(first_))
+d.sets("summarize_by", S.S_YEAR)
+second_ = d.b["out_table"].value
+arcpy.env.workspace = gdb
+check("the same in a folder, where the table is a dBASE file: pts_utm_PRISM.dbf, then pts_utm_PRISM_2.dbf",
+      first_ == os.path.join(free_dir, "pts_utm_PRISM.dbf") and second_ == os.path.join(free_dir, "pts_utm_PRISM_2.dbf"),
+      (first_, second_))
+# a table the user placed stays where it is, under the name it has, though a table of that name is there
+placed = os.path.join(free_dir, "pts_utm_PRISM.dbf")
+d = Dialog().opened()
+d.sets("in_features", pts).sets("out_table", placed)
+d.sets("summarize_by", S.S_YEAR).sets("in_features", polys)
+check("a table the user placed is the user's: neither renamed nor moved on a later pass or when other features "
+      "are chosen, though a table of that name is already there (the fault of 30 November 2026 must not return)",
+      d.b["out_table"].value == placed and arcpy.Exists(placed), (d.b["out_table"].value, arcpy.Exists(placed)))
+d = Dialog().opened(in_features=pts, prism_data=[nc], out_table=placed)
+d.sets("summarize_by", S.S_YEAR)
+check("and so is a table given by a script, a model or a dialog opened from History",
+      d.b["out_table"].value == placed, d.b["out_table"].value)
+
+# ---- the table as comma-separated text (Jeff, 2 December 2026) -----------------------------------------------
+# "I want tools that output tables to create .CSV files if the user types that and if they specify a folder."
+# A value that could not be worked out is an empty cell, the columns keep their names at full length, and the
+# types of the columns are in the folder's schema.ini. The shared routine has its own suite (csv_tables_test).
+csv_dir = os.path.join(work, "csv tables")
+os.makedirs(csv_dir)
+
+
+def same_tables(a, b):
+    """True when two tables have the same columns, in name and type, and the same rows."""
+    na, ra = table_rows(a)
+    nb, rb = table_rows(b)
+    ta = [f.type for f in arcpy.ListFields(a) if f.type != "OID"]
+    tb = [f.type for f in arcpy.ListFields(b) if f.type != "OID"]
+    if (na, ta) != (nb, tb) or len(ra) != len(rb):
+        return False
+    for x, y in zip(ra, rb):
+        for u, v in zip(x, y):
+            if isinstance(u, float) and isinstance(v, float):
+                if abs(u - v) > 1e-12 * max(1.0, abs(v)):
+                    return False
+            elif u != v:
+                return False
+    return True
+
+
+m = Msgs()
+by_year = os.path.join(csv_dir, "by_year.csv")
+res = S.run(pts, [nc], by_year, id_field="Name", summary=S.S_YEAR, messages=m, layer_name="pts_utm")
+S.run(pts, [nc], os.path.join(gdb, "csv_twin_long"), id_field="Name", summary=S.S_YEAR, messages=Msgs())
+check("a table asked for as .csv in a folder is written as that file, and the run says so, with no word of -999",
+      res["table"] == by_year and os.path.isfile(by_year) and res["written"] == 12
+      and any("Wrote " + by_year in t for t in m.info) and not any("-999" in t for t in m.info) and not m.warn,
+      (res["table"], m.warn))
+check("the .csv has the columns of the geodatabase table, in name and type (the dates as dates), and the same rows",
+      same_tables(by_year, os.path.join(gdb, "csv_twin_long"))
+      and table_rows(by_year)[0] == ["Feat_OID", "Name", "Period", "Start_Date", "End_Date", "Year", "N_Steps",
+                                     "N_Expected", "N_Provis", "ppt", "tmean"],
+      (table_rows(by_year)[0], [f.type for f in arcpy.ListFields(by_year)]))
+md = arcpy.metadata.Metadata(by_year)
+check("and its metadata, kept beside the file, says how it was made and that no value is an empty cell there",
+      os.path.isfile(by_year + ".xml") and S.TOOL in (md.summary or "")
+      and "an empty cell in comma-separated text" in (md.description or ""), (md.summary or "")[:200])
+m = Msgs()
+res = S.run(far_fc, [nc], os.path.join(csv_dir, "far.csv"), summary=S.S_ALL, messages=m)
+names, rows = table_rows(res["table"])
+raw_ = open(res["table"], encoding="utf-8-sig").read()
+check("a point outside the data and a point on a cell with no data: EMPTY CELLS in the .csv, which ArcGIS reads as "
+      "NULL, where a dBASE table has -999",
+      len(rows) == 3 and rows[0][-1] is None and rows[2][-1] is None and rows[1][-1] > 0 and "-999" not in raw_
+      and raw_.splitlines()[1].endswith(",") and any("outside the PRISM data" in t for t in m.warn), (rows, raw_[:300]))
+S.run(pts, [nc], os.path.join(gdb, "csv_twin_wide"), layout=S.L_WIDE, summary=S.S_YEAR, messages=Msgs())
+res = S.run(pts, [nc], os.path.join(csv_dir, "wide.csv"), layout=S.L_WIDE, summary=S.S_YEAR, messages=Msgs())
+check("with a row for each feature the .csv has the column names of the geodatabase table at full length "
+      "(ppt_2019, where the dBASE table has PP_2019)",
+      same_tables(res["table"], os.path.join(gdb, "csv_twin_wide"))
+      and table_rows(res["table"])[0] == ["Feat_OID", "ppt_2019", "ppt_2020", "ppt_2021", "tmean_2019", "tmean_2020",
+                                          "tmean_2021"], table_rows(res["table"])[0])
+res = S.run(pts, [ncd], os.path.join(csv_dir, "very_wide.csv"), layout=S.L_WIDE, messages=Msgs())
+n_cols = len(arcpy.ListFields(res["table"]))
+check("and holds more columns than a dBASE table can (the same run to a .dbf is refused): ArcGIS reads them all",
+      n_cols > 255 and n_cols == len(open(res["table"], encoding="utf-8-sig").readline().split(",")), n_cols)
+res = S.run(pts, [nc], os.path.join(csv_dir, "chart.csv"), id_field="Name", messages=Msgs())
+charts = S.build_charts(res["charts"], res["table"])
+charts[0].exportToPNG(os.path.join(pictures, "line_csv.png"), 900, 500)
+check("a run to a .csv says what charts its table can have, as for a geodatabase table, and ArcGIS draws the line "
+      "chart from the file (a picture of more than a few thousand bytes)",
+      [(s_["kind"], s_["y"], s_["split"]) for s_ in res["charts"]] == [("line", ["ppt"], "Name"), ("line", ["tmean"], "Name")]
+      and res["no_charts"] is None and os.path.getsize(os.path.join(pictures, "line_csv.png")) > 8000,
+      (res["charts"], os.path.getsize(os.path.join(pictures, "line_csv.png"))))
+check("the table of a map is found by the .csv's path, capitals aside",
+      S.find_table([FakeTable(by_year)], by_year.upper()) is not None
+      and S.find_table([FakeTable(by_year)], os.path.join(csv_dir, "other.csv")) is None)
+check("a place the table cannot go: .txt and any ending but .dbf and .csv are refused with a sentence that names "
+      "both; .csv is not",
+      S.output_problem(os.path.join(csv_dir, "t.csv")) is None and S.output_problem(os.path.join(csv_dir, "T.CSV")) is None
+      and all(".dbf" in (S.output_problem(os.path.join(csv_dir, n_)) or "")
+              and ".csv" in (S.output_problem(os.path.join(csv_dir, n_)) or "") for n_ in ("t.txt", "t.xlsx", "v1.2"))
+      and "my_table would do" in (S.output_problem(os.path.join(csv_dir, "my table.csv")) or ""),
+      [S.output_problem(os.path.join(csv_dir, n_)) for n_ in ("t.csv", "t.txt", "my table.csv")])
+check("name.csv in a geodatabase, where the table could not be made at the end of the run: refused in the words "
+      "every tool that writes a table uses (comma-separated text is written to a folder), not with \"t_csv would "
+      "do\"; another name with a period there keeps the answer it had",
+      "written to a folder" in (S.output_problem(os.path.join(gdb, "t.csv")) or "")
+      and "t_csv" not in (S.output_problem(os.path.join(gdb, "T.CSV")) or "t_csv").lower()
+      and "written to a folder" in (S.output_problem(os.path.join(gdb, "T.CSV")) or "")
+      and "would do" in (S.output_problem(os.path.join(gdb, "a.b")) or ""),
+      (S.output_problem(os.path.join(gdb, "t.csv")), S.output_problem(os.path.join(gdb, "a.b"))))
+
+# the dialog, and a run through ArcGIS
+d = Dialog().opened()
+d.sets("in_features", pts).sets("prism_data", [ncd]).sets("layout", S.L_WIDE)
+d.sets("out_table", os.path.join(csv_dir, "from_dialog.dbf"))
+errs_dbf, _w = d.messages()
+d.sets("out_table", os.path.join(csv_dir, "from_dialog.csv"))
+errs_csv, _w = d.messages()
+check("in the dialog a .csv is kept as typed and is no error; and the table with a row for each feature, too wide "
+      "for a dBASE table, is not too wide for a .csv",
+      d.b["out_table"].value == os.path.join(csv_dir, "from_dialog.csv") and "out_table" not in errs_csv
+      and "layout" not in errs_csv and "dBASE table holds 255" in (errs_dbf.get("layout") or ""), (errs_dbf, errs_csv))
+got = arcpy.jenness.SummarizePRISMData(in_features=pts, id_field="Name", prism_data=nc, summarize_by=S.S_YEAR,
+                                       out_table=os.path.join(csv_dir, "from_arcpy.csv"))
+check("through arcpy: the tool's output is the .csv file itself, for ArcGIS Pro to load as a table",
+      os.path.normcase(got.getOutput(0)) == os.path.normcase(os.path.join(csv_dir, "from_arcpy.csv"))
+      and os.path.isfile(got.getOutput(0)) and int(got.getOutput(1)) == 12
+      and same_tables(got.getOutput(0), os.path.join(gdb, "csv_twin_long")), got.getOutput(0))
+try:
+    arcpy.jenness.SummarizePRISMData(in_features=pts, prism_data=nc, out_table=os.path.join(csv_dir, "from_arcpy.txt"))
+    check("through arcpy, a table named .txt in a folder: refused", False, "it ran")
+except arcpy.ExecuteError:
+    check("through arcpy, a table named .txt in a folder: refused by the dialog's check, with the sentence",
+          "comma-separated text (.csv)" in arcpy.GetMessages(2) and "Parameters are not valid" in arcpy.GetMessages(2)
+          and not os.path.exists(os.path.join(csv_dir, "from_arcpy.txt")), arcpy.GetMessages(2)[:300])
+was_ws_ = arcpy.env.workspace
+arcpy.env.workspace = "memory"
+left_ = list(arcpy.ListTables("csv_*") or [])
+arcpy.env.workspace = was_ws_
+check("no table a .csv was built in is left in the memory workspace, no half-written file in the folder, and the "
+      "folder's schema.ini has one section for each .csv",
+      not left_ and not [f_ for f_ in os.listdir(csv_dir) if f_.endswith(".writing")]
+      and all(open(os.path.join(csv_dir, "schema.ini"), encoding="utf-8").read().count("[%s]" % f_) == 1
+              for f_ in os.listdir(csv_dir) if f_.endswith(".csv")), (left_, os.listdir(csv_dir)))
 
 del lyr, md, got, d, md_layer, nc_layer, tif_layer
 print("\n%d passed, %d failed" % (passed, failed))

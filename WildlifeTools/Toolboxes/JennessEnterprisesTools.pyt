@@ -240,10 +240,55 @@ def _unique_name(base, ws):
 
     Matches the requested convention (no "_1"; the first duplicate becomes "_2"),
     unlike arcpy.CreateUniqueName which appends "0".
+
+    In a plain FOLDER a name is also taken when the folder holds a file or a
+    folder of that name with any extension. A table there is ``base.dbf``, a
+    feature class ``base.shp``, a raster ``base.tif``, and ArcGIS, asked
+    whether ``folder\\base`` exists, finds none of them: the same name was
+    suggested again after every run. (Jeff, 2 December 2026: "I would prefer
+    the pane suggest a name that does not already exist.")
+
+    Only the NAME is chosen here, never the place, and no caller is told
+    WHEN to suggest: a suggestion still never moves or renames an output
+    the user has placed (see _keep_suggested_output, and the fault of
+    30 November 2026 that it cured).
     """
+    files = stems = None
+    try:
+        if (ws and os.path.isdir(ws)
+                and mahalanobis.is_shapefile_target(os.path.join(ws, "x"))):
+            files = {f.lower() for f in os.listdir(ws)}
+            stems = {f.split(".")[0] for f in files}
+    except Exception:
+        files = stems = None
+    # A FEATURE DATASET shares its names with the whole geodatabase: a name
+    # in use at the geodatabase's root, or in another feature dataset, cannot
+    # be made in this one (ERROR 002851), and ArcGIS, asked whether
+    # gdb\dataset\name exists, says no. Asked about gdb\name it says yes
+    # wherever in the geodatabase the name is (measured 2 December 2026).
+    root = None
+    try:
+        parent = os.path.dirname(str(ws or "").replace("/", "\\").rstrip("\\"))
+        if parent.lower().endswith((".gdb", ".sde")):
+            root = parent
+    except Exception:
+        root = None
+
     def taken(name):
+        low = name.lower()
+        # (a name with a dot in it is asked about as it stands, so that
+        # base.tif_2, base.tif_3 ... come to an end)
+        if files is not None and (low in stems or low in files):
+            return True
         try:
-            return bool(ws) and arcpy.Exists(os.path.join(ws, name))
+            # (in a file geodatabase the root answers for the dataset too,
+            # so one question is asked, as before; elsewhere both are)
+            if root is not None and root.lower().endswith(".gdb"):
+                return arcpy.Exists(os.path.join(root, name))
+            return bool(ws) and (
+                arcpy.Exists(os.path.join(ws, name))
+                or (root is not None
+                    and arcpy.Exists(os.path.join(root, name))))
         except Exception:
             return False
     name = base
@@ -481,7 +526,8 @@ def _detrend_check(P):
 def _writeback_dbf_tables(P, names):
     """A table output typed as a bare name in a FOLDER is created as a dBASE
     table with the .dbf extension: point the parameter at that real path, so
-    Pro adds the table that exists rather than the extensionless name."""
+    Pro adds the table that exists rather than the extensionless name. (A
+    .csv in a folder keeps its name: mahalanobis.dbf_table_path.)"""
     for n in names:
         p = P.get(n)
         if p is not None and p.valueAsText:
@@ -489,6 +535,141 @@ def _writeback_dbf_tables(P, names):
                 p.value = mahalanobis.dbf_table_path(p.valueAsText)
             except Exception:
                 pass
+
+
+def _output_tables(parameters):
+    """The parameters of a tool that are tables to be written."""
+    found = []
+    for p in parameters:
+        try:
+            if (p.direction == "Output" and p.parameterType != "Derived"
+                    and str(p.datatype) in ("Table", "DETable")):
+                found.append(p)
+        except Exception:
+            pass
+    return found
+
+
+def _dbf_for_folder_tables(parameters):
+    """For updateParameters. A table in a plain FOLDER is a dBASE table, and
+    a name given there with no extension gets .dbf here, before ArcGIS
+    checks the name. ArcGIS reads such a name as an INFO table, the format
+    of workstation ArcInfo, and refuses it when the path has a space
+    anywhere, the folder's name included (ERROR 000734: "spaces in the path
+    or file name are not supported for INFO tables or coverages"). Jeff met
+    it on 2 December 2026; no tool here writes an INFO table or a coverage.
+    See mahalanobis.folder_table_default."""
+    for p in _output_tables(parameters):
+        try:
+            # (a separator typed after the table's name is taken off: the
+            # table was made without it, and the tool went on naming a
+            # path that ArcGIS could not find)
+            bare = mahalanobis.without_trailing_separator(p.valueAsText)
+            better = (mahalanobis.folder_table_default(
+                bare or p.valueAsText) or bare)
+            if better:
+                p.value = better
+        except Exception:
+            pass
+
+
+def _refuse_spaced_table_names(parameters):
+    """For updateMessages. A table in a folder whose OWN name has a space is
+    refused, with the name that would do, as ArcGIS refuses it in a
+    geodatabase (Jeff, 2 December 2026). A space in the folder's name is no
+    fault. So is a table in a folder under an ending other than .dbf and
+    .csv: a .csv is written as comma-separated text, name.txt and the rest
+    are refused (Jeff, the same day). And so is name.csv, or any name with a
+    period, in a file geodatabase or in the memory workspace, where the
+    table could not be made at the end of the run. A parameter that already
+    carries an error keeps it. See mahalanobis.folder_table_name_problem,
+    folder_table_ending_problem and container_table_name_problem."""
+    for p in _output_tables(parameters):
+        try:
+            if p.hasError():
+                continue
+            why = (mahalanobis.folder_table_ending_problem(p.valueAsText)
+                   or mahalanobis.folder_table_name_problem(p.valueAsText)
+                   or mahalanobis.container_table_name_problem(p.valueAsText))
+            if why:
+                p.setErrorMessage(why)
+                continue
+            # a folder that is not there: a warning, since a model may
+            # make the folder before the tool runs
+            where = mahalanobis.folder_table_missing_folder(p.valueAsText)
+            if where and not p.hasWarning():
+                p.setWarningMessage(where)
+        except Exception:
+            pass
+
+
+def _same_suggestion(value, suggested):
+    """True when a table parameter still holds the name the tool suggested,
+    with or without the .dbf that _dbf_for_folder_tables puts on a name in
+    a folder. Without this a suggestion in a folder was never recognized
+    again (the reader of 2 December 2026)."""
+    if value == suggested:
+        return True
+    if not value or not suggested:
+        return False
+    try:
+        def same(a, b):
+            return (bool(a) and bool(b) and os.path.normcase(os.path.normpath(a))
+                    == os.path.normcase(os.path.normpath(b)))
+        return (same(value, suggested)
+                or same(value, mahalanobis.folder_table_default(suggested)))
+    except Exception:
+        return False
+
+
+def _folder_tables(cls):
+    """Marks a tool that writes a table: after its own updateParameters the
+    table's name gets .dbf when it is in a folder with no extension, and
+    after its own updateMessages a space in the table's own name is refused
+    (the two functions above). EVERY tool with a table among its outputs
+    carries this mark; a test in claude_tests looks through the toolbox for
+    one that does not."""
+    own_parameters, own_messages = cls.updateParameters, cls.updateMessages
+    own_execute = cls.execute
+
+    def updateParameters(self, parameters):
+        got = own_parameters(self, parameters)
+        _dbf_for_folder_tables(parameters)
+        return got
+
+    def updateMessages(self, parameters):
+        got = own_messages(self, parameters)
+        _refuse_spaced_table_names(parameters)
+        return got
+
+    def execute(self, parameters, messages):
+        # A table asked for in a folder that is not there cannot be written,
+        # and the run said so only after all its work (the dialog's warning
+        # does not reach a script). Now it is said before the work.
+        try:
+            for p in _output_tables(parameters):
+                why = mahalanobis.folder_table_missing_folder(
+                    p.valueAsText, running=True)
+                if why:
+                    messages.addErrorMessage(why)
+                    return None
+        except Exception:
+            pass
+        # However the run ends, the memory table a .csv was being built in
+        # does not outlive it (mahalanobis.discard_unfinished_tables).
+        try:
+            return own_execute(self, parameters, messages)
+        finally:
+            try:
+                mahalanobis.discard_unfinished_tables()
+            except Exception:
+                pass
+
+    cls.updateParameters = updateParameters
+    cls.updateMessages = updateMessages
+    cls.execute = execute
+    cls.folder_tables = True
+    return cls
 
 
 def _add_tables_to_map(P, names, messages=None):
@@ -563,9 +744,10 @@ def _given_on_first_pass(parameters, *params):
             and any(p.altered for p in params))
 
 
-def _keep_suggested_output(parameters, p_in, p_out, workspace, proposed, ours, pros):
-    """Keeps a suggested output name in step with the input WITHOUT moving
-    the output out of the place the user put it.
+def _keep_suggested_output(parameters, p_in, p_out, workspace, proposed, ours, pros,
+                           drivers=(), stem=None):
+    """Keeps a suggested output name in step with the input, and FREE,
+    WITHOUT moving the output out of the place the user put it.
 
     The LoCoH tools suggest an output named after the input (and, for the
     Standard tool, after k), in the input's own workspace, and keep the name
@@ -578,19 +760,55 @@ def _keep_suggested_output(parameters, p_in, p_out, workspace, proposed, ours, p
     and a script that gave an output in another geodatabase under such a
     name had it made beside the input instead.
 
-    ``proposed`` is the name the tool would suggest now; ``ours`` are the
-    patterns of the names it suggests, ``pros`` those of the names ArcGIS
-    Pro makes up by itself for an output. The rules:
+    A suggested name is also a FREE name (Jeff, 2 December 2026): where a
+    dataset of that name is there already, the suggestion is the name with
+    _2, _3 ... (_unique_name). Before that the box went on holding the name
+    of the output a run had just written, under ArcGIS Pro's warning that
+    it exists.
+
+    ``proposed`` is the name the tool would suggest now, before any number;
+    ``ours`` are the patterns of the names it suggests, each WITHOUT a
+    closing ``$`` (the number is allowed for here); ``pros`` those of the
+    names ArcGIS Pro makes up by itself for an output; ``drivers`` the
+    parameters, other than the input, that the suggested name is made from
+    (k and its rule, for the Standard tool), and ``stem`` the part of the
+    suggested name that comes from the input (its legal name). The rules:
+
+    - A box the user has JUST set (it is ``altered`` and is itself not yet
+      validated) is left exactly as it is on that pass, whatever else is
+      unvalidated with it: a model, or a script's first pass.
 
     - A value given on the first pass (a script, a model, a dialog opened
       with its values filled in) is kept as it is.
-    - An empty box, a name with no folder, a name ArcGIS Pro made up, or a
-      suggested name when the INPUT has just been chosen or changed: the
-      whole suggestion, in the input's workspace.
-    - Otherwise a suggested name that is no longer the right one (k was
-      changed): the new name, in the folder the box already holds, with a
-      shapefile's extension if it has one.
+    - An empty box, or a suggested name when the INPUT has just been
+      chosen or changed: the whole suggestion, the free name in the input's
+      workspace. So is a name ArcGIS Pro made up, in a box the user has not
+      set or when the input has just changed.
+    - A suggested-looking name with NO FOLDER that the user or a script
+      gave is the user's like any other: it is left for ArcGIS, which gives
+      a bare name the current workspace, or refuses it when there is none
+      (ERROR 000735), as it does with every other bare name. It used to be
+      replaced by the tool's own name beside the input: a script with no
+      workspace that asked for Herd_Cumulative_10k got
+      <input>_Cumulative_10k (the reader of 3 December 2026).
+    - Otherwise a suggested name in a box the user has NOT set (``altered``
+      is off: the name is the tool's own): the free name for the input and
+      k as they are now, in the folder the box already holds, with a
+      shapefile's extension if it has one. So the name follows k, and goes
+      on to the next number once a run has written it.
+    - A box the user HAS set (typed, placed with Browse, given by a script
+      or by a dialog opened from History) is the user's. It is renamed in
+      ONE case: it holds this input's suggested name for another k, and k
+      or its rule has JUST been changed. Then it follows k, to the free
+      name in the user's folder.
     - Anything else is the user's own and is left alone.
+
+    The last-but-one rule was wider until the reader of 2 December 2026: any
+    name that LOOKED like a suggested one was renamed on any pass. A script
+    is validated twice, and on the second pass nothing is "given on the
+    first pass" any more: an output asked for in another geodatabase as
+    Herd_A_Cumulative_10k was made there as <input>_Cumulative_10k, and
+    one asked for under a name like ArcGIS Pro's was made beside the input.
     """
     if _given_on_first_pass(parameters, p_out):
         return
@@ -599,15 +817,38 @@ def _keep_suggested_output(parameters, p_in, p_out, workspace, proposed, ours, p
     extension = ""
     if name.lower().endswith(".shp"):
         name, extension = name[:-4], name[-4:]
+    if name and p_out.altered and not p_out.hasBeenValidated:
+        return
+    numbered = r"(?:_\d+)?$"
     by_pro = any(re.search(rx, name, re.IGNORECASE) for rx in pros)
-    by_us = any(re.search(rx, name, re.IGNORECASE) for rx in ours)
-    full = os.path.join(workspace, proposed) if workspace else proposed
-    if (name == "" or by_pro
-            or (by_us and (not folder or not p_in.hasBeenValidated))):
+    by_us = any(re.search("(?:" + rx + ")" + numbered, name, re.IGNORECASE)
+                for rx in ours)
+    new_input = not p_in.hasBeenValidated
+    theirs = bool(p_out.altered)
+    if (name == "" or (by_pro and (new_input or not theirs))
+            or (by_us and (new_input or (not folder and not theirs)))):
+        full = _unique_name(proposed, workspace)
         if current != full:
             p_out.value = full
-    elif by_us and name != proposed:
-        p_out.value = os.path.join(folder, proposed + extension)
+        return
+    if not by_us:
+        return
+    if theirs:
+        if re.match(re.escape(proposed) + numbered, name, re.IGNORECASE):
+            return
+        # this input's suggested name for another k, and k just changed?
+        # (The stem is GIVEN. Worked out from the suggested name it was
+        # wrong for an input whose own name ends as a suggested name does,
+        # Fox_Cumulative_k_sqrtN: the search took the leftmost match.)
+        same_input = bool(stem) and any(
+            re.match(re.escape(stem) + "(?:" + rx + ")" + numbered, name,
+                     re.IGNORECASE) for rx in ours)
+        if not (same_input
+                and any(not d.hasBeenValidated for d in drivers)):
+            return
+    free = os.path.basename(_unique_name(proposed, folder))
+    if name != free:
+        p_out.value = os.path.join(folder, free + extension)
 
 
 def _resolve_raster_path(param):
@@ -819,8 +1060,9 @@ class LoCoHStandard(object):
         # The name follows the input and k; the place the user chose stays.
         _keep_suggested_output(
             parameters, p_in, p_out, workspace, proposed,
-            ours=(r"_Cumulative_\d+k$", r"_Cumulative_k_[a-z_]*sqrtN$"),
-            pros=(r"_LoCoHStandard\d*$",))
+            ours=(r"_Cumulative_\d+k", r"_Cumulative_k_[a-z_]*sqrtN"),
+            pros=(r"_LoCoHStandard\d*$",), drivers=(p_k, parameters[5]),
+            stem=legal)
         return
 
     def updateMessages(self, parameters):
@@ -1007,7 +1249,7 @@ class LoCoHAdaptive(object):
         # The name follows the input; the place the user chose stays.
         _keep_suggested_output(
             parameters, p_in, p_out, workspace, proposed,
-            ours=(r"_Adaptive_Cumulative$",), pros=(r"_LoCoHAdaptive\d*$",))
+            ours=(r"_Adaptive_Cumulative",), pros=(r"_LoCoHAdaptive\d*$",))
         return
 
     def updateMessages(self, parameters):
@@ -1210,7 +1452,7 @@ class LoCoHFixedSphere(object):
         # The name follows the input; the place the user chose stays.
         _keep_suggested_output(
             parameters, p_in, p_out, workspace, proposed,
-            ours=(r"_FixedSphere_Cumulative$",), pros=(r"_LoCoHFixedSphere\d*$",))
+            ours=(r"_FixedSphere_Cumulative",), pros=(r"_LoCoHFixedSphere\d*$",))
         return
 
     def updateMessages(self, parameters):
@@ -1511,6 +1753,15 @@ def _mahal_update(tool, P, out_name, out_base, derived_re):
     obase = os.path.splitext(os.path.basename(p_out.valueAsText or out_base))[0]
     tbl_ws = os.path.dirname(p_out.valueAsText) if p_out.valueAsText else None
     tbl_ws = tbl_ws or arcpy.env.workspace or arcpy.env.scratchGDB
+    # A raster's name may have a space ("my maha.tif"); a table's own name
+    # may not (2 December 2026), so the tables suggested beside such a
+    # raster take underscores. The tool used to suggest "my maha_Means" and
+    # then refuse it.
+    # Nor a period ("habitat_v1.2.tif"): ArcGIS cut each of the four names
+    # at it, folder\habitat_v1.2_Means became folder\habitat_v1.dbf four
+    # times over, and three of the four tables were written over with no
+    # word said (the reader of 2 December 2026).
+    obase = obase.replace(" ", "_").replace(".", "_")
     # The output statistics tables are redundant when the stats come from existing
     # tables, so disable the whole section in that case.
     for gen, tbl, suffix, key in _MAHAL_TABLE_SPECS:
@@ -1518,12 +1769,17 @@ def _mahal_update(tool, P, out_name, out_base, derived_re):
         p_chk.enabled = not is_tab
         p_tbl.enabled = (not is_tab) and bool(p_chk.value)
         cur_tbl = p_tbl.valueAsText or ""
-        cur_tname = os.path.splitext(os.path.basename(cur_tbl))[0]
         if p_chk.value and not is_tab:
-            if cur_tbl == "" or cur_tname == tool._auto_tables.get(key):
+            # The suggestion is known again by its WHOLE path (with or
+            # without the .dbf a folder puts on it). It was known by its
+            # name alone, without folder or ending: a user who typed .csv
+            # after the suggested name, or moved the table to another
+            # folder under that name, had the suggestion put back (the
+            # reader of 2 December 2026; the LoCoH fault of 30 November).
+            if cur_tbl == "" or _same_suggestion(cur_tbl, tool._auto_tables.get(key)):
                 full = _unique_name("{}_{}".format(obase, suffix), tbl_ws)
                 p_tbl.value = full
-                tool._auto_tables[key] = os.path.splitext(os.path.basename(full))[0]
+                tool._auto_tables[key] = full
         else:
             # a disabled OUTPUT param must be EMPTIED unconditionally (not only
             # when auto-named): any leftover value -- e.g. the stats tables a
@@ -1692,6 +1948,7 @@ def _out_types_selected(P):
     return [const for name, const in mapping if name in P and P[name].value]
 
 
+@_folder_tables
 class MahalanobisRaster(object):
     """Mahalanobis Distance Raster -- the primary tool of the Mahalanobis suite.
 
@@ -1826,6 +2083,7 @@ class MahalanobisRaster(object):
             # failure.
 
 
+@_folder_tables
 class MahalanobisPoints(object):
     """Mahalanobis Distance at Points -- a Mahalanobis value at each input point.
 
@@ -1967,6 +2225,7 @@ class MahalanobisPoints(object):
             # failure.
 
 
+@_folder_tables
 class MahalanobisCovariance(object):
     """Mahalanobis statistics tables from datasets -- the producer for the suite.
 
@@ -2062,12 +2321,12 @@ class MahalanobisCovariance(object):
                 continue
             p_tbl = P[name]
             cur = p_tbl.valueAsText or ""
-            cur_name = os.path.splitext(os.path.basename(cur))[0]
             prev = self._auto_tables.get(key)
-            if (cur == "" and prev is None) or (prev is not None and cur_name == prev):
+            # (the suggestion is known by its whole path: see _mahal_update)
+            if (cur == "" and prev is None) or (prev is not None and _same_suggestion(cur, prev)):
                 full = _unique_name(base, ws)
                 p_tbl.value = full
-                self._auto_tables[key] = os.path.splitext(os.path.basename(full))[0]
+                self._auto_tables[key] = full
         return
 
     def updateMessages(self, parameters):
@@ -6887,6 +7146,7 @@ class ExtractAspectValuesToPoints(object):
             # failure.
 
 
+@_folder_tables
 class AspectZonalStatisticsAsTable(object):
     """Aspect Zonal Statistics as Table -- the circular analog of Esri's
     Zonal Statistics as Table, built for aspect rasters: all statistics are
@@ -6986,7 +7246,8 @@ class AspectZonalStatisticsAsTable(object):
         P = {p.name: p for p in parameters}
         inz, outt = P["in_zone_data"], P["out_table"]
         if inz.valueAsText:
-            if not outt.altered or outt.valueAsText == self._auto_out:
+            if not outt.altered or _same_suggestion(outt.valueAsText,
+                                                    self._auto_out):
                 try:
                     base = _legalize(os.path.splitext(os.path.basename(
                         inz.valueAsText))[0] + "_AspectZonal")
@@ -7120,6 +7381,7 @@ class AspectZonalStatisticsAsTable(object):
             # failure.
 
 
+@_folder_tables
 class SlopeZonalStatisticsAsTable(object):
     """Slope Zonal Statistics as Table -- the slope-targeted sibling of
     Esri's Zonal Statistics as Table and of this toolbox's Aspect Zonal
@@ -7225,7 +7487,8 @@ class SlopeZonalStatisticsAsTable(object):
         P = {p.name: p for p in parameters}
         inz, outt = P["in_zone_data"], P["out_table"]
         if inz.valueAsText:
-            if not outt.altered or outt.valueAsText == self._auto_out:
+            if not outt.altered or _same_suggestion(outt.valueAsText,
+                                                    self._auto_out):
                 try:
                     base = _legalize(os.path.splitext(os.path.basename(
                         inz.valueAsText))[0] + "_SlopeZonal")
@@ -11384,6 +11647,7 @@ class BottleneckAnalysis(object):
             # failure.
 
 
+@_folder_tables
 class WeightedSummaryStatistics(object):
     """Weighted Summary Statistics -- record statistics AND
     length-/area-weighted statistics of numeric fields on polyline or
@@ -11449,7 +11713,8 @@ class WeightedSummaryStatistics(object):
         P = {p.name: p for p in parameters}
         inf, outt = P["in_features"], P["out_table"]
         if inf.valueAsText:
-            if not outt.altered or outt.valueAsText == self._auto_out:
+            if not outt.altered or _same_suggestion(outt.valueAsText,
+                                                    self._auto_out):
                 try:
                     base = _legalize(os.path.splitext(os.path.basename(
                         inf.valueAsText))[0] + "_WeightedStats")
@@ -15957,6 +16222,7 @@ class ConcaveHull(object):
             # failure.
 
 
+@_folder_tables
 class ClassificationAccuracy(object):
     """Classification Accuracy (Kappa) -- accuracy assessment of
     categorical maps and models. See
@@ -19243,6 +19509,7 @@ class BAERBurnSeverity(_BurnSeverityTool):
         "BAER team. United States only. Works at every license level.")
 
 
+@_folder_tables
 class LoadBurnSeverityBundle(object):
     """Load Burn Severity Bundle -- the data bundles of the Burn Severity
     Portal (MTBS, RAVG, BAER) as they arrive by email. See
@@ -19331,12 +19598,17 @@ class LoadBurnSeverityBundle(object):
             why = burn_severity.check_workspace(ws)
             if why:
                 P["out_workspace"].setErrorMessage(why)
-        for nm, what in (("out_perimeters", "perimeters"),
-                         ("out_summary", "summary table")):
-            v = P[nm].valueAsText
-            if v and not mahalanobis.in_gdb_container(v):
-                P[nm].setErrorMessage(
-                    "Put the {} in a file geodatabase.".format(what))
+        v = P["out_perimeters"].valueAsText
+        if v and not mahalanobis.in_gdb_container(v):
+            P["out_perimeters"].setErrorMessage(
+                "Put the perimeters in a file geodatabase.")
+        # the summary's columns do not fit a dBASE table; comma-separated
+        # text holds them as a geodatabase table does
+        v = P["out_summary"].valueAsText
+        if v and not (mahalanobis.in_gdb_container(v)
+                      or mahalanobis.is_csv_table(v)):
+            P["out_summary"].setErrorMessage(
+                burn_severity_bundle.SUMMARY_PLACE)
         return
 
     def execute(self, parameters, messages):
@@ -19790,6 +20062,7 @@ class PRISMClimateData(object):
             error_report.report(messages, self.label, parameters)
 
 
+@_folder_tables
 class SummarizePRISMData(object):
     """Summarize PRISM Data for Features -- a table of PRISM climate data
     for the points, lines or polygons of a layer. See
@@ -20008,12 +20281,46 @@ class SummarizePRISMData(object):
         The data are then looked at when the tool runs.
         isInputValueDerived is a METHOD of arcpy.Parameter: taken as a
         property it is always true, and every error about the PRISM data
-        was then silenced (found by the second review)."""
+        was then silenced (found by the second review).
+        NOT ENOUGH BY ITSELF: in Jeff's model of 2 December 2026, with
+        PRISM Climate Data's netCDF file joined to this tool, ArcGIS did
+        not say the value was another tool's output, the error stood, the
+        tool was grey and the model stopped after its first step. _not_yet,
+        below, is what holds the checks there."""
         try:
             derived = p.isInputValueDerived
             return bool(derived() if callable(derived) else derived)
         except Exception:
             return False
+
+    @staticmethod
+    def _not_yet(P):
+        """(a sentence when some of the PRISM data are not on disk and
+        nothing else is known to be wrong, a fault that waiting cannot
+        cure); (None, None) when all the data are there.
+
+        updateMessages says the sentence as a WARNING, in place of its
+        error, when ArcGIS's own check of the parameter has passed:
+        outside a model that check refuses a path that is not on disk
+        (ERROR 000732, measured 2 December 2026 for a file, a folder and
+        a geodatabase), so data that are absent and yet passed are what
+        an earlier step of a model will write. A warning leaves the tool
+        ready to run; the data are read, and every check made, when it
+        runs. The fault is said as an ERROR: a file to come excuses only
+        itself (prism_summary.to_come)."""
+        try:
+            paths, _notes = SummarizePRISMData._data(P)
+            gone, fault = prism_summary.to_come(paths)
+        except Exception:
+            return None, None
+        if not gone:
+            return None, None
+        if fault:
+            return None, fault
+        return ("Nothing is at {} yet. When an earlier step of a model "
+                "writes it, this tool reads it as the model runs, and "
+                "checks the variables, the dates and the other choices "
+                "then.".format("; ".join(gone))), None
 
     @staticmethod
     def _kind(P):
@@ -20063,7 +20370,17 @@ class SummarizePRISMData(object):
             vp.filter.list = labels
             current = [str(v) for v in (vp.values or [])]
             if kind_new or (not first and any(v not in labels and v not in o.codes for v in current)):
-                vp.values = labels
+                # What the USER checked stays checked where these data hold
+                # it, as a day the user gave stays when it lies inside the
+                # new span; what the tool had checked for the data chosen
+                # before gives way to every variable of these. (Every
+                # variable was checked again whenever the data changed. A
+                # model validates a step again, with the box of the data
+                # unvalidated, so one variable checked in a model could
+                # become all of them as the step before handed its file
+                # over. After Jeff's model of 2 December 2026.)
+                kept = [v for v in current if v in labels or v in o.codes]
+                vp.values = kept if (vp.altered and kept) else labels
             span = o.span()
             if kind_new and span:
                 import datetime as _dt
@@ -20093,10 +20410,43 @@ class SummarizePRISMData(object):
             kept = [v for v in current if v in labels or v in o.held]
             if not first and len(kept) != len(current):
                 vp.values = kept or None
-        elif not P["prism_data"].valueAsText:
-            # no PRISM data chosen (or the box emptied again): the list
-            # is PRISM's own once more, not that of the data chosen before
+        elif o is None:
+            # no PRISM data chosen (or the box emptied again), or data that
+            # cannot be looked at now, such as a file that an earlier step
+            # of a model has yet to write: the list is PRISM's own once
+            # more, not that of the data chosen before. (With the list of
+            # other data left in place, a variable of the file to come
+            # could not be chosen: the reader of 2 December 2026.)
             P["variables"].filter.list = list(prism_climate.LABELS)
+            # The same for the ways to summarize, which annual data had cut
+            # to three. And when the user has just chosen such data, what
+            # the tool itself set for the data chosen before goes: the
+            # variables it checked, and a first and last day it filled in
+            # (the file arrived holding other years, and the run found no
+            # time step in the span of dates: the second reader). No
+            # variable checked means every variable the data hold.
+            P["summarize_by"].filter.list = list(S.SUMMARIES)
+            if P["prism_data"].valueAsText:
+                # the lists of time steps and resolutions too, which had
+                # stayed those of the data chosen before (the third
+                # reader); the two boxes stay shown or hidden as they were
+                ts.filter.list = list(prism_climate.TIME_STEPS)
+                rs.filter.list = list(prism_climate.RESOLUTIONS)
+            if data_new and P["prism_data"].valueAsText:
+                # Only what the tool itself had checked: a variable the
+                # USER checked stays, like a day the user gave. (All were
+                # emptied. Jeff checked one variable for a file to come in
+                # a model on 2 December 2026; the model stored none, and
+                # the run summarized every variable of the file. Only this
+                # line empties them, and it needs a pass with the box of
+                # the data unvalidated: ModelBuilder makes such a pass
+                # after the user's choice, though the user changed nothing
+                # in that box.)
+                if not P["variables"].altered:
+                    P["variables"].values = None
+                for p in (P["date_from"], P["date_to"]):
+                    if not p.altered:
+                        p.value = None
         summary = P["summarize_by"].valueAsText or S.S_EACH
         P["first_month"].enabled = summary in (S.S_YEAR_FROM, S.S_OWN)
         P["last_month"].enabled = summary == S.S_OWN
@@ -20114,16 +20464,28 @@ class SummarizePRISMData(object):
         # second run from the same pane would have replaced the first
         # layer's table (second review, 1 December 2026). A name the
         # user gave is never touched.
-        feats_new = not P["in_features"].hasBeenValidated
-        if (not outp.altered and P["in_features"].valueAsText
-                and (feats_new or not outp.valueAsText)):
+        #
+        # And the suggested name is one that is free NOW. It was chosen
+        # once, when the features were chosen, and stayed after a run had
+        # written that very table: the next run replaced it or was
+        # refused. (Jeff, 2 December 2026: "I would prefer the pane suggest
+        # a name that does not already exist.") So it is looked at on every
+        # pass, as the other tools do, for as long as the box holds the
+        # tool's own suggestion: ``altered`` is off. A table the user named
+        # or placed (Browse, a typed name, a script, a model, a dialog
+        # opened from History) is altered, and is neither renamed nor moved.
+        # The second name is name_2, as in every other tool (it was name0,
+        # ArcGIS's own way).
+        if not outp.altered and P["in_features"].valueAsText:
             try:
                 ws = str(arcpy.env.workspace or arcpy.env.scratchGDB or "")
                 if ws and not mahalanobis.is_memory_workspace(ws):
                     stem = os.path.splitext(os.path.basename(
                         str(P["in_features"].valueAsText)))[0]
                     name = arcpy.ValidateTableName(stem + "_PRISM", ws)
-                    outp.value = arcpy.CreateUniqueName(name, ws)
+                    sug = _unique_name(name, ws)
+                    if not _same_suggestion(outp.valueAsText, sug):
+                        outp.value = sug
             except Exception:
                 pass
         return
@@ -20134,16 +20496,29 @@ class SummarizePRISMData(object):
         P = {p.name: p for p in parameters}
         # a place the table cannot be written to is said here, not after
         # every grid has been read
+        # (not asked of a path with a model's variable in it, which the
+        # model fills in when it runs; the running tool asks then)
         try:
-            nowhere = S.output_problem(P["out_table"].valueAsText)
+            given = P["out_table"].valueAsText
+            nowhere = (None if mahalanobis.has_model_variable(given)
+                       else S.output_problem(given))
         except Exception:
             nowhere = None
         if nowhere:
             P["out_table"].setErrorMessage(nowhere)
+        # what ArcGIS's own check, which comes before this one, has said of
+        # the PRISM data: see _not_yet
+        try:
+            refused = bool(P["prism_data"].hasError())
+        except Exception:
+            refused = True
         o, err = self._outline(P)
         if err:
-            P["prism_data"].setErrorMessage(err)
-            return
+            later, fault = (None, None) if refused else self._not_yet(P)
+            if not later:
+                P["prism_data"].setErrorMessage(fault or err)
+                return
+            P["prism_data"].setWarningMessage(later)
         if o is not None and o.needs:
             P[o.needs].setErrorMessage(o.why)
             return
@@ -20193,6 +20568,14 @@ class SummarizePRISMData(object):
                         span[0].isoformat(), span[1].isoformat()))
                 return
             labels = [str(v) for v in (P["variables"].values or [])]
+            if labels and not any(
+                    c in labels or C.BY_CODE[c].label in labels
+                    for c in o.codes):
+                # not one of the variables asked for is in the data. ArcGIS
+                # has said so on the list itself (ERROR 000800); this tool
+                # used to add that no time step lay in the span of dates,
+                # which was not the matter (the second reader).
+                return
             rows_each, grids, seconds, left = S.estimate(
                 o, 0, labels or None, d0, d1, summary, fm, lm, across, keep)
             if rows_each == 0:
@@ -20214,8 +20597,7 @@ class SummarizePRISMData(object):
                            if not labels or C.BY_CODE[c].label in labels
                            or c in labels])
             outp = P["out_table"].valueAsText or ""
-            dbf = bool(outp) and mahalanobis.is_shapefile_target(
-                mahalanobis.dbf_table_path(outp))
+            dbf = bool(outp) and mahalanobis.is_dbf_table(outp)
             if layout == S.L_WIDE:
                 why = S.too_wide(S.columns_needed(
                     rows_each, n_codes, layout,

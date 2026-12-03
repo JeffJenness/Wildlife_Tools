@@ -1833,28 +1833,34 @@ def _same_sr(a, b):
 
 
 def _make_table(path):
+    """Creates the table to fill. Returns (the table, True when it is a
+    dBASE table, its mahalanobis.TableTarget). A .csv in a folder is built
+    in memory: the caller fills the table and then calls _made_table."""
     import arcpy
     import os as _os
+    import mahalanobis as _mh
 
     p = str(path).replace("/", "\\").rstrip("\\")
-    folder, name = _os.path.split(p)
-    low = folder.lower()
-    in_container = (low.endswith((".gdb", ".sde"))
-                    or any(e + "\\" in low + "\\"
-                           for e in (".gdb", ".sde"))
-                    or low.split("\\", 1)[0] in ("memory",
-                                                 "in_memory"))
-    is_dbf = name.lower().endswith(".dbf") or not in_container
-    if is_dbf and not name.lower().endswith(".dbf"):
-        name += ".dbf"
-    return arcpy.management.CreateTable(folder,
-                                        name).getOutput(0), is_dbf
+    target = _mh.TableTarget(p)
+    # The name and the kind of table come from TableTarget alone. A test
+    # of its own here knew a geodatabase and the memory workspace only, so
+    # a table of a GeoPackage got .dbf and the run ended on the page for an
+    # error nobody foresaw (the reader of 3 December 2026).
+    folder, name = _os.path.split(target.build)
+    return arcpy.management.CreateTable(
+        folder, name).getOutput(0), target.is_dbf, target
+
+
+def _made_table(tbl, target, messages):
+    """The table that was asked for, once its rows are in: a .csv is
+    written now, from the memory table it was built in."""
+    return target.finish(messages) if target.is_csv else tbl
 
 
 def _write_matrix_table(path, results, messages):
     import arcpy
 
-    tbl, is_dbf = _make_table(path)
+    tbl, is_dbf, target = _make_table(path)
     arcpy.management.AddFields(tbl, [
         ["Analysis", "TEXT", "Analysis", 64, "", ""],
         ["Predicted", "TEXT", "Predicted (map) class", 64, "", ""],
@@ -1871,13 +1877,14 @@ def _write_matrix_table(path, results, messages):
                 for j, ol in enumerate(res["labels"]):
                     ins.insertRow((key, str(pl), str(ol),
                                    int(m[i, j])))
+    tbl = _made_table(tbl, target, messages)
     _say(messages, "Error-matrix table written to {}".format(tbl))
 
 
 def _write_class_table(path, results, conf, messages):
     import arcpy
 
-    tbl, is_dbf = _make_table(path)
+    tbl, is_dbf, target = _make_table(path)
     nul = -999.0 if is_dbf else None
 
     def nz(v):
@@ -1967,6 +1974,7 @@ def _write_class_table(path, results, conf, messages):
                     nz(s["balanced_accuracy"][i]), nz(ua_w),
                     nz(ua_se), nz(pa_w), nz(pa_se), nz(ap),
                     nz(ap_se), nz(a_ha), nz(a_se)))
+    tbl = _made_table(tbl, target, messages)
     _say(messages, "Per-class table written to {}".format(tbl))
 
 

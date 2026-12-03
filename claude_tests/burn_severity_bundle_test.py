@@ -558,9 +558,53 @@ raises("refused: no output place", lambda: BB.run(bundle, ""), "Give a folder or
 raises("refused: perimeters outside a geodatabase",
        lambda: BB.run(bundle, gdb, out_perimeters=os.path.join(out_folder, "p.shp")),
        "Put the output perimeters in a file geodatabase.")
-raises("refused: a summary table outside a geodatabase",
+raises("refused: a summary table as a dBASE table in a folder (its columns do not fit one), with what would do",
        lambda: BB.run(bundle, gdb, out_summary=os.path.join(out_folder, "s.dbf")),
-       "Put the output summary table in a file geodatabase.")
+       "Put the summary table in a file geodatabase, or give it a name that ends in .csv in a folder")
+raises("refused: a summary table named .txt in a folder",
+       lambda: BB.run(bundle, gdb, out_summary=os.path.join(out_folder, "s.txt")),
+       "or give it a name that ends in .csv in a folder")
+
+# ---- 6b. the summary as comma-separated text in a folder (Jeff, 2 December 2026)
+csv_summary = os.path.join(out_folder, "bundle summary files", "s.csv")
+os.makedirs(os.path.dirname(csv_summary))
+m_csv = Msgs()
+r_csv = BB.run(bundle, gdb, out_summary=csv_summary, messages=m_csv)
+flds_ = [f[0] for f in BB.SUMMARY_FIELDS]
+in_gdb = [row for row in arcpy.da.SearchCursor(summary, flds_)]
+in_csv = [row for row in arcpy.da.SearchCursor(csv_summary, flds_)] if os.path.isfile(csv_summary) else []
+
+
+def same_cell(a, b):
+    if a is None or b is None:
+        return a is None and b is None
+    return close(a, b, 1e-12) if isinstance(a, float) else a == b
+
+
+check("csv summary: written where it was asked for, and the run says so",
+      r_csv["summary"] == csv_summary and os.path.isfile(csv_summary) and m_csv.has("to " + csv_summary)
+      and m_csv.warnings == [], (r_csv["summary"], m_csv.warnings))
+check("csv summary: the same rows and the same values as the geodatabase table, the columns named at full length, "
+      "and an empty cell (not -999 and not 0) where a row has no value",
+      len(in_csv) == len(in_gdb) == 27
+      and [f.name for f in arcpy.ListFields(csv_summary)] == flds_
+      and all(all(same_cell(a, b) for a, b in zip(ra, rb)) for ra, rb in zip(in_csv, in_gdb))
+      and any(v is None for row in in_csv for v in row),
+      [(ra, rb) for ra, rb in zip(in_csv, in_gdb) if not all(same_cell(a, b) for a, b in zip(ra, rb))][:2])
+types_ = {f.name: f.type for f in arcpy.ListFields(csv_summary)}
+check("csv summary: ArcGIS reads each column as the type the table gave it (the folder's schema.ini says which), "
+      "and the table's metadata is beside the file",
+      types_.get("fire_year") == "Integer" and types_.get("fire_id") == "String" and types_.get("hectares") == "Double"
+      and os.path.isfile(csv_summary + ".xml")
+      and "[s.csv]" in open(os.path.join(os.path.dirname(csv_summary), "schema.ini"), encoding="utf-8").read(),
+      types_)
+was_ws = arcpy.env.workspace
+arcpy.env.workspace = "memory"
+in_memory = list(arcpy.ListTables("csv_*") or [])
+arcpy.env.workspace = was_ws
+check("csv summary: nothing of the making is left behind, in the folder or in memory",
+      sorted(os.listdir(os.path.dirname(csv_summary))) == ["s.csv", "s.csv.xml", "schema.ini"] and not in_memory,
+      (sorted(os.listdir(os.path.dirname(csv_summary))), in_memory))
 empty = os.path.join(work, "empty_bundle")
 os.makedirs(os.path.join(empty, "notes"))
 open(os.path.join(empty, "notes", "readme.txt"), "w").write("nothing")
