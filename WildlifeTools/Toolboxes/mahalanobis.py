@@ -1648,6 +1648,108 @@ def folder_table_missing_folder(path, running=False):
             "unless the folder is there when the tool runs.".format(parent))
 
 
+# ---------------------------------------------------------------------------
+# Where the tools write, and where they do not
+# ---------------------------------------------------------------------------
+# Jeff, 3 December 2026: no tool writes into a GeoPackage or a mobile
+# geodatabase ("refuse both"). An SQLite database is the same kind of file
+# as a GeoPackage and goes with it. Each had surprises of its own (a table
+# called main, columns the database renames, .dbf put on a name), every one
+# found by a reader and none by a person who wanted such a table. The check
+# is ONE, for every tool: the toolbox's _check_output_places.
+REFUSED_DATABASES = ((".gpkg", "a GeoPackage"),
+                     (".geodatabase", "a mobile geodatabase"),
+                     (".sqlite", "an SQLite database"))
+
+
+def refused_output_place(path):
+    """A sentence when ``path`` is, or lies in, a database the tools do not
+    write into (a GeoPackage, a mobile geodatabase, an SQLite database);
+    else None. Told by the path alone, so a database that is not there yet
+    is refused too. A plain FOLDER merely named like a GeoPackage or an
+    SQLite database (exports.gpkg) is a folder, and nothing is said of it;
+    nor of the memory workspace, nor of a path whose database is named
+    with a model's variable."""
+    s = str(path or "").strip().strip("'\"").replace("/", "\\").rstrip("\\")
+    if not s or is_memory_workspace(s):
+        return None
+    for ext, kind in REFUSED_DATABASES:
+        end = container_end(s, (ext,))
+        if end < 0:
+            continue
+        database = s[:end]
+        if has_model_variable(database):
+            continue
+        if ext in FOLDER_MAY_BE_NAMED:
+            try:
+                if os.path.isdir(database):
+                    continue
+            except Exception:
+                pass
+        return ("{} is {}. This tool does not write into {}: choose a file "
+                "geodatabase or a folder for the output.".format(
+                    database, kind, kind))
+    return None
+
+
+def missing_geodatabase(path, running=False):
+    """A sentence when ``path`` names a dataset in a FILE GEODATABASE THAT
+    IS NOT THERE, else None. For a tool's ``updateMessages``, as a WARNING:
+    a model may make the geodatabase before the tool runs. ArcGIS's own
+    check says nothing, and the run then ended in ERROR 000732 where the
+    tool first wrote, which for most tools is after all its work.
+
+    With ``running`` the sentence is the one for a run that is about to
+    begin: by then the geodatabase has to be there. Nothing is said of the
+    geodatabase itself, of a path that does not say where it begins, or (in
+    the dialog) of a path with a model's variable."""
+    s = str(path or "").strip().strip("'\"").replace("/", "\\").rstrip("\\")
+    if not s or (not running and has_model_variable(s)):
+        return None
+    end = container_end(s, (".gdb",))
+    if end < 0 or end >= len(s):
+        return None
+    gdb = s[:end]
+    try:
+        if not os.path.isabs(gdb) or os.path.isdir(gdb):
+            return None
+    except Exception:
+        return None
+    if running:
+        return ("{} cannot be written: the geodatabase {} does not "
+                "exist.".format(s[end:].strip("\\"), gdb))
+    return ("The geodatabase {} does not exist. The output cannot be written "
+            "unless the geodatabase is there when the tool runs.".format(gdb))
+
+
+def drop_placeholder_field(table, is_dbf=True, adding=()):
+    """Takes ArcGIS's own column ``Field1`` out of a new dBASE table.
+
+    Create Table gives a new .dbf a whole-number column Field1, 0 in every
+    row, since a dBASE table cannot be without a column (a geodatabase
+    table gets none; a new shapefile gets Id for the same reason, and that
+    one Esri's help names). ArcGIS does not need it once the table has
+    columns of its own (measured 3 December 2026: the table is listed,
+    counted, read and written without it), and it cannot be deleted before
+    that (ERROR 002557): call this AFTER the tool's fields are added.
+    ``adding`` are the names the tool added: were one of them Field1, the
+    column is the tool's and stays. Never raises; True when it was taken
+    out. (Jeff, 3 December 2026: "if the field is not used for anything
+    and ArcGIS Pro does not require it to read the table".)"""
+    if not is_dbf:
+        return False
+    try:
+        if any(str(n).lower() == "field1" for n in (adding or ())):
+            return False
+        names = [f.name for f in arcpy.ListFields(table) if f.type != "OID"]
+        if "Field1" not in names or len(names) < 2:
+            return False
+        arcpy.management.DeleteField(table, ["Field1"])
+        return True
+    except Exception:
+        return False
+
+
 # What ArcGIS leaves beside a table named with no extension (see
 # remove_new_empty_info_folder). Only what came AFTER the tool was asked is
 # ever taken away, and "after" means by more than this: the file system's
@@ -3042,6 +3144,7 @@ def _matrix_to_table(matrix, out_table, variables, is_vector, source_extra, mess
         arcpy.management.AddFields(out_table, [
             ["Variable", "TEXT", "", 128, "", ""],
             ["Mean", "DOUBLE", "", "", "", ""]])
+        drop_placeholder_field(out_table, target.is_dbf)
         cols = ["Variable", "Mean"]
         with arcpy.da.InsertCursor(out_table, cols) as ins:
             for i, v in enumerate(variables):
@@ -3052,6 +3155,7 @@ def _matrix_to_table(matrix, out_table, variables, is_vector, source_extra, mess
             out_table,
             [["Variable", "TEXT", "", 128, "", ""]]
             + [[c, "DOUBLE", "", "", "", ""] for c in value_cols])
+        drop_placeholder_field(out_table, target.is_dbf)
         with arcpy.da.InsertCursor(out_table, ["Variable"] + value_cols) as ins:
             for i, v in enumerate(variables):
                 ins.insertRow([v["name"]] + [float(x) for x in matrix[i]])

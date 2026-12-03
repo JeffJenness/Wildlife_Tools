@@ -322,6 +322,8 @@ def run_weighted_stats(in_features, fields, out_table, case_field=None,
     for fname, alias in dbl:
         fdesc.append([fname, "DOUBLE", alias, "", "", ""])
     arcpy.management.AddFields(out_table, fdesc)
+    _mh.drop_placeholder_field(out_table, target.is_dbf,
+                               [f[0] for f in fdesc])
     _say(messages, "Added the {} field(s) in {:.1f} s."
          .format(len(fdesc), time.perf_counter() - _t0))
     _t0 = time.perf_counter()

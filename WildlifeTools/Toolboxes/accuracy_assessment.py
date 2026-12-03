@@ -1851,6 +1851,13 @@ def _make_table(path):
         folder, name).getOutput(0), target.is_dbf, target
 
 
+def _drop_placeholder(tbl, is_dbf):
+    """ArcGIS's own column Field1 out of a new dBASE table, once the
+    table has its columns (mahalanobis.drop_placeholder_field)."""
+    import mahalanobis as _mh
+    return _mh.drop_placeholder_field(tbl, is_dbf)
+
+
 def _made_table(tbl, target, messages):
     """The table that was asked for, once its rows are in: a .csv is
     written now, from the memory table it was built in."""
@@ -1867,6 +1874,7 @@ def _write_matrix_table(path, results, messages):
         ["Observed", "TEXT", "Observed (reference) class",
          64, "", ""],
         ["Count", "LONG", "Sample count", "", "", ""]])
+    _drop_placeholder(tbl, is_dbf)
     with arcpy.da.InsertCursor(
             tbl, ["Analysis", "Predicted", "Observed",
                   "Count"]) as ins:
@@ -1928,6 +1936,7 @@ def _write_class_table(path, results, conf, messages):
          "", "", ""],
         ["Area_SE", "DOUBLE", "Its standard error (ha)",
          "", "", ""]])
+    _drop_placeholder(tbl, is_dbf)
     cols = ["Analysis", "Class", "N_Pred", "N_Obs", "UserAcc",
             "ProdAcc", "CondKappa", "CondK_SE", "Sens", "Spec",
             "PPP", "NPP", "F1", "Preval", "DetRate", "DetPrev",

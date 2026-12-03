@@ -923,19 +923,19 @@ def as_reference(table, reference):
     return differences(rows_t, rows_r) if rows_r else ["the reference has no rows"]
 
 
-check("Weighted Summary Statistics writes its table to a GeoPackage under the name given (it put .dbf on the "
-      "name of anything not in a geodatabase, and ended on the page for an error nobody foresaw), with the "
-      "columns and the rows of the geodatabase table",
-      said_pack == "RAN" and any(n_.lower().endswith("w_in_pack") for n_ in in_pack)
-      and not as_reference(os.path.join(pack, "w_in_pack"), w_ref),
-      (said_pack[:300], in_pack, pack and as_reference(os.path.join(pack, "w_in_pack"), w_ref)))
+# (Jeff, 3 December 2026: the tools do not write into a GeoPackage or a mobile geodatabase. Until then these
+# checks were of tables written there; what is refused, and for every tool, is in output_places_test.py.)
+check("Weighted Summary Statistics does not write its table to a GeoPackage: the run is refused with the sentence "
+      "that names the GeoPackage and sends the table to a file geodatabase or a folder, and no table is left",
+      bool(pack) and "does not write into a GeoPackage" in said_pack and pack in said_pack
+      and not any(n_.lower().endswith("w_in_pack") for n_ in in_pack), (said_pack[:300], in_pack))
 said_main = refused(os.path.join(pack, "main.w_as_listed")) if pack else "NO GEOPACKAGE"
 again_main = refused(os.path.join(pack, "main.w_as_listed")) if pack else "NO GEOPACKAGE"
 in_pack = listed(pack) if pack else []
-check("and a GeoPackage table asked for as ArcGIS lists it, main.name: the table of that name is written, a "
-      "second run writes it again, and no table called main is left (Create Table makes one, given main.name)",
-      said_main == "RAN" and again_main == "RAN" and "main.w_as_listed" in in_pack and "main.main" not in in_pack
-      and not as_reference(os.path.join(pack, "w_as_listed"), w_ref), (said_main[:300], again_main[:300], in_pack))
+check("nor a GeoPackage table asked for as ArcGIS lists it, main.name: refused, twice running, and no table of "
+      "that name and none called main is left",
+      "does not write into a GeoPackage" in said_main and "does not write into a GeoPackage" in again_main
+      and "main.w_as_listed" not in in_pack and "main.main" not in in_pack, (said_main[:300], again_main[:300], in_pack))
 try:
     mobile = arcpy.management.CreateMobileGDB(work, "mobile.geodatabase").getOutput(0)
     said_mobile = refused(os.path.join(mobile, "w_in_mobile"))
@@ -943,11 +943,11 @@ try:
     in_mobile = listed(mobile)
 except Exception as e_:                                          # noqa: BLE001
     mobile, said_mobile, again_mobile, in_mobile = None, "NO MOBILE GEODATABASE: %s" % e_, "", []
-check("and to a mobile geodatabase: the table is written under its name, twice running, with the geodatabase "
-      "table's columns and rows, and no table called dbf is left (its name got .dbf: ERROR 000732, and ERROR "
-      "002869 ever after)",
-      said_mobile == "RAN" and again_mobile == "RAN" and "main.w_in_mobile" in in_mobile
-      and "main.dbf" not in in_mobile and not as_reference(os.path.join(mobile, "w_in_mobile"), w_ref),
+check("nor to a mobile geodatabase: refused, twice running, with the sentence that names it, and no table is "
+      "left in it (none called dbf either: the name once got .dbf, ERROR 000732, and ERROR 002869 ever after)",
+      bool(mobile) and "does not write into a mobile geodatabase" in said_mobile
+      and "does not write into a mobile geodatabase" in again_mobile
+      and not [n_ for n_ in in_mobile if "w_in_mobile" in n_.lower() or n_.lower() == "main.dbf"],
       (said_mobile[:300], again_mobile[:300], in_mobile))
 check("from a script: name.csv in a geodatabase is refused before the run, with the sentence that sends it to a "
       "folder, and a.b.dbf with the name that would do; a .csv in a folder that is not there stops the run with a "
@@ -1259,25 +1259,14 @@ for label_, database in (("GeoPackage", pack), ("mobile geodatabase", mobile)):
     out_ = os.path.join(database, "zn_range_all")
     try:
         arcpy.jenness.SlopeZonalStatisticsAsTable(zones_cased, "Range", slope_tif, out_)
-        names_ = [f.name for f in arcpy.ListFields(out_) if f.type != "OID"]
-        _n, rows_ = read(out_)
-        zone_cols = [i for i, n_ in enumerate(names_) if {r_[i] for r_ in rows_} == zone_texts]
-        number_cols = [n_ for n_ in names_ if n_.lower().startswith("range")]
-        if len(zone_cols) != 1 or len(number_cols) != 2 or not rows_:
-            zone_there.append((label_, names_, rows_[:2]))
-            continue
-        # ... and the range it holds is the range of the geodatabase table, zone by zone
-        _n, ref_ = read(os.path.join(gdb, "zn_cased"), ["Range_1", "RANGE"])
-        wanted_ = {r_[0]: r_[1] for r_ in ref_}
-        at_ = [i for i, n_ in enumerate(names_) if n_.lower().startswith("range") and i != zone_cols[0]][0]
-        got_ = {r_[zone_cols[0]]: r_[at_] for r_ in rows_}
-        if set(got_) != set(wanted_) or any(not same_cell(got_[z_], wanted_[z_], 1e-9) for z_ in wanted_):
-            zone_there.append((label_, "range values", sorted(got_.items())[:3], sorted(wanted_.items())[:3]))
+        zone_there.append((label_, "RAN"))
     except Exception as e_:                                      # noqa: BLE001
-        zone_there.append((label_, " ".join(("%s %s" % (e_, arcpy.GetMessages(2))).split())[:300]))
-check("Slope Zonal Statistics as Table with a zone field named Range and every statistic, into a GeoPackage and "
-      "a mobile geodatabase, where the database renames such a column: the run ends well, one column holds the "
-      "zones and another the range, with the values of the geodatabase table", not zone_there, zone_there)
+        told_ = " ".join(("%s %s" % (e_, arcpy.GetMessages(2))).split())
+        if "does not write into" not in told_ or arcpy.Exists(out_):
+            zone_there.append((label_, told_[:300]))
+check("Slope Zonal Statistics as Table with a zone field named Range, into a GeoPackage and a mobile geodatabase "
+      "(where the database renames such a column, and the two once met in ERROR 000013 at the end of the run): "
+      "refused before the run with the sentence, and no table is made", not zone_there, zone_there)
 # (the third reader: Classification Accuracy put .dbf on a GeoPackage table by a rule of its own, and every
 # tool on a mobile geodatabase's)
 wrong_there = []
@@ -1303,20 +1292,67 @@ for label_, database in (("GeoPackage", pack), ("mobile geodatabase", mobile)):
         there = {n_: os.path.join(database, "db_" + n_) for n_ in tables}
         try:
             call(there)
+            wrong_there.append((label_, tool_label, "RAN"))
         except Exception as e_:                                  # noqa: BLE001
-            wrong_there.append((label_, tool_label, " ".join(("%s %s" % (e_, arcpy.GetMessages(2))).split())[:400]))
-            continue
-        for n_, reference in tables.items():
-            diff = as_reference(there[n_], reference)
-            if diff:
-                wrong_there.append((label_, tool_label, n_, diff))
-    left = [n_ for n_ in listed(database) if n_.lower() in ("main.dbf", "main.main") or n_.lower().endswith("_dbf")]
+            told_ = " ".join(("%s %s" % (e_, arcpy.GetMessages(2))).split())
+            if "does not write into" not in told_:
+                wrong_there.append((label_, tool_label, told_[:400]))
+    left = [n_ for n_ in listed(database) if n_.lower() in ("main.dbf", "main.main") or "db_" in n_.lower()
+            or n_.lower().endswith("_dbf")]
     if left:
         wrong_there.append((label_, "left behind", left))
 check("the other table tools into a GeoPackage and into a mobile geodatabase (Aspect and Slope Zonal Statistics "
-      "as Table, Classification Accuracy's two tables, Calculate Statistical Matrices' four): each table is "
-      "written under its name with the columns and the rows of the geodatabase table, and nothing called dbf or "
-      "main is left", not wrong_there, wrong_there)
+      "as Table, Classification Accuracy's two tables, Calculate Statistical Matrices' four): each run is "
+      "refused with the sentence, and no table is left in the database, none called dbf or main either",
+      not wrong_there, wrong_there)
+
+# ---- 6c2. ArcGIS's own column Field1 --------------------------------------------------------------------------
+# (Create Table gives a new dBASE table a whole-number column Field1, 0 in every row, since a dBASE table cannot
+# be without a column. Jeff, 3 December 2026: taken out, as it is used for nothing and ArcGIS reads the table
+# without it. mahalanobis.drop_placeholder_field.)
+plain = os.path.join(work, "no_field1")
+os.makedirs(plain)
+dbf_runs = [
+    ("Aspect Zonal Statistics as Table", ["az.dbf"],
+     lambda o: arcpy.jenness.AspectZonalStatisticsAsTable(zones, "Zone", aspect_tif, o[0])),
+    ("Slope Zonal Statistics as Table", ["sz.dbf"],
+     lambda o: arcpy.jenness.SlopeZonalStatisticsAsTable(zones, "Zone", slope_tif, o[0])),
+    ("Weighted Summary Statistics", ["ws.dbf"],
+     lambda o: arcpy.jenness.WeightedSummaryStatistics(zones, "Val;Other", "Zone", o[0])),
+    ("Classification Accuracy", ["acc_class.dbf", "acc_matrix.dbf"],
+     lambda o: arcpy.jenness.ClassificationAccuracy(
+         in_features=pts, predicted_field="Pred", observed_field="Obs", out_class_table=o[0],
+         out_matrix_table=o[1])),
+    ("Calculate Statistical Matrices", ["m_mean.dbf", "m_cov.dbf", "m_invcov.dbf", "m_corr.dbf"],
+     lambda o: arcpy.jenness.MahalanobisCovariance(
+         raster_vars=VARS, stats_source=BY_POINTS, points=pts, out_mean=o[0], out_cov=o[1], out_invcov=o[2],
+         out_corr=o[3])),
+]
+with_field1, looked = [], 0
+for tool_label, names_d, call in dbf_runs:
+    paths_d = [os.path.join(plain, n_) for n_ in names_d]
+    try:
+        call(paths_d)
+    except Exception as e_:                                      # noqa: BLE001
+        with_field1.append((tool_label, " ".join(("%s %s" % (e_, arcpy.GetMessages(2))).split())[:300]))
+        continue
+    for p_ in paths_d:
+        got_d = [f.name for f in arcpy.ListFields(p_)]
+        looked += 1
+        if "Field1" in got_d or len(got_d) < 3 or int(arcpy.management.GetCount(p_)[0]) < 1:
+            with_field1.append((tool_label, os.path.basename(p_), got_d[:6]))
+try:
+    mean_d, cov_d = MH.read_stats_tables(os.path.join(plain, "m_mean.dbf"), os.path.join(plain, "m_cov.dbf"))
+    mean_g, cov_g = MH.read_stats_tables(cv_gdb["mean"], cv_gdb["cov"])
+    if not (np.allclose(mean_d, mean_g) and np.allclose(cov_d, cov_g)):
+        with_field1.append(("the matrices read back", mean_d[:3], mean_g[:3]))
+except Exception as e_:                                          # noqa: BLE001
+    with_field1.append(("the matrices read back", str(e_)[:300]))
+check("no dBASE table a tool writes carries ArcGIS's own column Field1 (0 in every row), and ArcGIS lists and "
+      "counts each without it: Aspect and Slope Zonal Statistics as Table, Weighted Summary Statistics, "
+      "Classification Accuracy's two tables, Calculate Statistical Matrices' four (%d tables); the mean vector "
+      "and the covariance matrix are read back from their dBASE tables as from the geodatabase's" % looked,
+      not with_field1 and looked == 9, with_field1)
 
 # ---- 6d. what ArcGIS leaves for a table named without an extension: folder\info\arc.dir ------------------
 # (3 December 2026. ArcGIS reads folder\t as an INFO table and, to look for it, makes folder\info with an empty

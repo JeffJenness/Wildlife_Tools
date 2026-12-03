@@ -972,6 +972,10 @@ def check_workspace(path):
         return "Give a folder or a file geodatabase for the classified rasters."
     if _mh.is_memory_workspace(p):
         return "Rasters cannot be written to the memory workspace. Give a folder or a file geodatabase."
+    # (a GeoPackage that IS there was said not to exist: it is a file, not a folder)
+    refused = _mh.refused_output_place(p)
+    if refused:
+        return refused
     if not os.path.isdir(p):
         return "{} does not exist. Give an existing folder or file geodatabase.".format(p)
     if p.lower().endswith(".sde"):

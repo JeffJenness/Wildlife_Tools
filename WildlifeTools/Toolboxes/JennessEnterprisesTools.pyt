@@ -734,6 +734,98 @@ def _folder_tables(cls):
     return cls
 
 
+# The workspaces a tool takes as INPUT and writes its outputs to, by the
+# parameter's name. (A workspace a tool only reads, cost_workspace, is not
+# here. claude_tests/output_places_test.py fails on a workspace parameter
+# it does not know, so that a new one is put on one list or the other.)
+_OUTPUT_WORKSPACES = ("out_workspace", "workspace", "raster_workspace")
+
+
+def _output_places(parameters):
+    """(parameter, its value, True for a dataset) of every place a run
+    would write to: each output dataset, and each workspace the outputs go
+    to. A parameter hidden in the dialog is left out: nobody could see
+    what is said of it."""
+    found = []
+    for p in parameters or []:
+        try:
+            if p.direction == "Output":
+                if p.parameterType == "Derived":
+                    continue
+                dataset = True
+            elif p.name in _OUTPUT_WORKSPACES:
+                dataset = False
+            else:
+                continue
+            text = p.valueAsText
+            if text and p.enabled:
+                found.append((p, text, dataset))
+        except Exception:
+            pass
+    return found
+
+
+def _check_output_places(cls):
+    """Marks a tool: where it is asked to write is checked in one place.
+
+    (1) No tool writes into a GeoPackage, a mobile geodatabase or an SQLite
+    database (Jeff, 3 December 2026): an error in the dialog, which stops a
+    script as well. (2) An output in a file geodatabase that is not there
+    is a warning in the dialog, since a model may make the geodatabase
+    first, and stops the run BEFORE its work, where it ended in ArcGIS's
+    ERROR 000732 after all of it.
+
+    EVERY tool of the toolbox carries this mark: it is put on at the foot
+    of this file, from the toolbox's own list, so none is left out."""
+    if cls.__dict__.get("outputs_checked"):
+        return cls
+    import functools as _functools
+    own_messages = getattr(cls, "updateMessages", None)
+    own_execute = getattr(cls, "execute", None)
+
+    def updateMessages(self, parameters):
+        got = own_messages(self, parameters) if own_messages else None
+        try:
+            for p, text, dataset in _output_places(parameters):
+                if p.hasError():
+                    continue             # what is said already stands
+                why = mahalanobis.refused_output_place(text)
+                if why:
+                    p.setErrorMessage(why)
+                    continue
+                why = dataset and mahalanobis.missing_geodatabase(text)
+                if why:
+                    p.setWarningMessage(why)
+        except Exception:
+            pass
+        return got
+
+    def execute(self, parameters, messages):
+        why = None
+        try:
+            for p, text, dataset in _output_places(parameters):
+                why = (mahalanobis.refused_output_place(text)
+                       or (dataset and mahalanobis.missing_geodatabase(
+                           text, running=True)) or None)
+                if why:
+                    break
+        except Exception:
+            why = None
+        if why:
+            messages.addErrorMessage(why)
+            return None
+        return own_execute(self, parameters, messages)
+
+    # (the tool's own functions keep their names and are found through
+    # __wrapped__: a test asks each table tool whose execute it has)
+    cls.updateMessages = (_functools.wraps(own_messages)(updateMessages)
+                          if own_messages else updateMessages)
+    if own_execute is not None:
+        cls.execute = _functools.wraps(own_execute)(execute)
+    cls.outputs_checked = True
+    return cls
+
+
 def _add_tables_to_map(P, names, messages=None):
     """Add secondary table outputs to the active map. Pro's GP pane adds only
     the FIRST output parameter of a tool to the map (Jeff's run, 2026-09-08:
@@ -20804,3 +20896,9 @@ class SummarizePRISMData(object):
         except Exception:
             pass
         return
+
+
+# Every tool of the toolbox checks where it is asked to write
+# (_check_output_places), taken from the toolbox's own list.
+for _tool_class in Toolbox().tools:
+    _check_output_places(_tool_class)

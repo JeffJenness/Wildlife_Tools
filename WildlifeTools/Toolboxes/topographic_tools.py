@@ -3157,6 +3157,7 @@ def _write_slope_zonal_table(out_table, in_zone_data, zone_field,
              ["NEG_COUNT", "LONG", "Values Negative in the Source",
               "", "", ""]] + stat_desc
     arcpy.management.AddFields(out_table, fdesc)
+    _mh.drop_placeholder_field(out_table, dbf, [f[0] for f in fdesc])
 
     try:
         ordered = sorted(zone_order)

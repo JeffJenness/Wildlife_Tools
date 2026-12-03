@@ -3026,6 +3026,7 @@ def _write_zonal_table(out_table, in_zone_data, zone_field, zone_is_raster,
             fdesc.append([fname, ftype, alias, "", "", ""])
             stat_fields.append(fname)
     arcpy.management.AddFields(out_table, fdesc)
+    _mh.drop_placeholder_field(out_table, dbf, [f[0] for f in fdesc])
 
     # Numeric zone keys sort ascending; anything else keeps first-seen order.
     try:
