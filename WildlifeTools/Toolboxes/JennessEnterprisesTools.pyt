@@ -928,6 +928,48 @@ def _keep_given_field(parameters, p_field, names):
         p_field.value = names[0]
 
 
+def _keep_given_choice(parameters, p, choices, same=(), drivers=(),
+                       fallback=None, used=True):
+    """Sets a choice parameter whose list of ``choices`` follows other
+    parameters (the kind of data, another choice), once the list is in
+    place. ``same`` are the choices of this list that mean what the value
+    means in another list's words, or in the engine's short word: the first
+    of them takes the value's place, as it always did.
+
+    A value that is NO choice of the list and means none of them used to be
+    replaced by the first choice, and no word was said: Random Point
+    Generator asked from a script for strata_method="Nope", or for a
+    raster's method on polygons, made unstratified points; a density asked
+    per "Meter" on polygons was made per hectare (Jeff, 3 December 2026:
+    "yes make those errors"). Such a value is now LEFT AS IT IS, and ArcGIS
+    refuses it (ERROR 000800, not a member of the list), when it was GIVEN:
+    met on the first validation pass with its ``altered`` flag on (a
+    script's call, a model, a dialog opened with its values filled in), or
+    still there on a pass on which none of the ``drivers`` of the list has
+    just changed (a script's second pass, on which every parameter counts
+    as validated).
+
+    It still gives way to ``fallback`` (the first choice, if none is named):
+    - when one of the ``drivers`` has just been changed in the dialog, and
+      the choice made for the data before is not offered for the new data;
+    - when nobody gave it;
+    - when the run does not USE the parameter (``used`` is False: the unit
+      of a density where no density is asked for, the orientation of a
+      circular array). The parameter is hidden in the dialog then, an error
+      on it could not be seen, and its value changes nothing."""
+    given = p.valueAsText or ""
+    if given in choices:
+        return
+    if same:
+        p.value = same[0]
+        return
+    stays = bool(given) and used and (
+        _given_on_first_pass(parameters, p)
+        or all(d.hasBeenValidated for d in drivers))
+    if choices and not stays:
+        p.value = fallback if fallback in choices else choices[0]
+
+
 def _keep_suggested_output(parameters, p_in, p_out, workspace, proposed, ours, pros,
                            drivers=(), stem=None):
     """Keeps a suggested output name in step with the input, and FREE,
@@ -10012,9 +10054,13 @@ class DiversityIndices(object):
                 except Exception:
                     choices = ["Value"]
                 cf.filter.list = choices
-                if cf.valueAsText not in choices:
-                    cf.value = "Value"
-                cf.enabled = len(choices) > 1
+                # a field a script gave that the raster's table does not
+                # have is left for ArcGIS to refuse (_keep_given_field);
+                # it used to be counted by cell value, and no word said.
+                # It is shown then, so that the error can be seen.
+                _keep_given_field(parameters, cf, choices)
+                cf.enabled = (len(choices) > 1
+                              or cf.valueAsText not in choices)
         else:
             cf.filter.list = ["Value"]
             cf.value = "Value"
@@ -14525,7 +14571,8 @@ class RandomPointGenerator(object):
         if sm.valueAsText not in slist:
             match = [x for x in slist
                      if RP.canon_strata(x) == s_canon]
-            sm.value = match[0] if match else slist[0]
+            _keep_given_choice(parameters, sm, slist, match,
+                               drivers=(P["boundary"],))
         strata = RP.canon_strata(sm.valueAsText) or RP.STRATA_NONE
         # allocation choices depend on stratified-or-not and kind
         if strata == RP.STRATA_NONE:
@@ -14546,7 +14593,8 @@ class RandomPointGenerator(object):
                 # total <-> proportional-to-area are the same design
                 match = [x for x in alist if RP.canon_alloc(x) in
                          (RP.ALLOC_TOTAL, RP.ALLOC_PROP_AREA)]
-            am.value = match[0] if match else alist[0]
+            _keep_given_choice(parameters, am, alist, match,
+                               drivers=(P["boundary"], sm))
         alloc = RP.canon_alloc(am.valueAsText) or RP.ALLOC_TOTAL
         # density units: length units for polylines, area otherwise
         du = P["density_units"]
@@ -14557,7 +14605,10 @@ class RandomPointGenerator(object):
         except Exception:
             pass
         if du.valueAsText not in ulist:
-            du.value = "Meter" if kind == "polyline" else "Hectare"
+            _keep_given_choice(
+                parameters, du, ulist, drivers=(P["boundary"],),
+                fallback="Meter" if kind == "polyline" else "Hectare",
+                used=alloc == RP.ALLOC_DENSITY)
         P["strata_field"].enabled = strata == RP.STRATA_IDFIELD
         P["n_points"].enabled = alloc in (RP.ALLOC_TOTAL,
                                           RP.ALLOC_PROP_AREA,
@@ -14981,7 +15032,8 @@ class RandomSampleArrayGenerator(object):
         if sm.valueAsText not in slist:
             match = [x for x in slist
                      if RA.canon_strata(x) == s_canon]
-            sm.value = match[0] if match else slist[0]
+            _keep_given_choice(parameters, sm, slist, match,
+                               drivers=(P["boundary"],))
         strata = RA.canon_strata(sm.valueAsText) \
             or random_points.STRATA_NONE
         RP = random_points
@@ -15004,7 +15056,8 @@ class RandomSampleArrayGenerator(object):
                                          RP.ALLOC_PROP_AREA):
                 match = [x for x in alist if RA.canon_alloc(x) in
                          (RP.ALLOC_TOTAL, RP.ALLOC_PROP_AREA)]
-            am.value = match[0] if match else alist[0]
+            _keep_given_choice(parameters, am, alist, match,
+                               drivers=(P["boundary"], sm))
         alloc = RA.canon_alloc(am.valueAsText) or RP.ALLOC_TOTAL
         du = P["density_units"]
         ulist = RA.DENSITY_UNITS_LINE if kind == "polyline" \
@@ -15015,7 +15068,10 @@ class RandomSampleArrayGenerator(object):
         except Exception:
             pass
         if du.valueAsText not in ulist:
-            du.value = "Meter" if kind == "polyline" else "Hectare"
+            _keep_given_choice(
+                parameters, du, ulist, drivers=(P["boundary"],),
+                fallback="Meter" if kind == "polyline" else "Hectare",
+                used=alloc == RP.ALLOC_DENSITY)
         # array shape: polylines add the one-dimensional array
         shlist = RA.SHAPES_LINE if kind == "polyline" \
             else RA.SHAPES_AREA
@@ -15029,7 +15085,8 @@ class RandomSampleArrayGenerator(object):
         if shp_p.valueAsText not in shlist:
             match = [x for x in shlist
                      if RA.canon_shape(x) == sh_canon]
-            shp_p.value = match[0] if match else shlist[0]
+            _keep_given_choice(parameters, shp_p, shlist, match,
+                               drivers=(P["boundary"],))
         shape = RA.canon_shape(shp_p.valueAsText) or RA.SHAPE_GRID
         # orientation: polylines add align-to-line
         olist = RA.ORIENT_MODES if kind == "polyline" \
@@ -15044,7 +15101,9 @@ class RandomSampleArrayGenerator(object):
         if om.valueAsText not in olist:
             match = [x for x in olist
                      if RA.canon_orient(x) == o_canon]
-            om.value = match[0] if match else olist[0]
+            _keep_given_choice(
+                parameters, om, olist, match, drivers=(P["boundary"],),
+                used=shape in (RA.SHAPE_GRID, RA.SHAPE_TRI))
         orient = RA.canon_orient(om.valueAsText) or RA.ORIENT_FIXED
 
         P["strata_field"].enabled = strata == RP.STRATA_IDFIELD
