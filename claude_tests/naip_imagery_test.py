@@ -457,6 +457,149 @@ check("cells finer than the images' are interpolated, and said to be",
       and float(np.abs(af[0].astype(float) - ((fine_plan.x0 + (np.arange(80) + 0.5) * 0.5 - 0.5) % 251)[None, :]).max()) <= 1.0,
       got["methods"])
 
+# ---- build: a larger cell size is the true mean of the images' OWN cells (Jeff's decision B, 3 December 2026) ----
+def noise_image(name, x0, y1, cols, rows, cell, day, seed):
+    """An image of noise, the hardest thing to take a mean of, with reduced copies inside the file that are
+    NOT means (each of their cells is one cell of the image, as "nearest" makes them): a read that goes
+    through the reduced copies shows at once."""
+    a = np.random.default_rng(seed).integers(1, 255, size=(4, rows, cols), dtype=np.uint8)
+    path = os.path.join(work, "images", name + ".tif")
+    ds = gdal.GetDriverByName("GTiff").Create(path, cols, rows, 4, gdal.GDT_Byte, PLAIN)
+    ds.SetGeoTransform((x0, cell, 0, y1, 0, -cell))
+    ds.SetProjection(wkt(26914))
+    ds.WriteArray(a)
+    ds.BuildOverviews("NEAREST", [2, 4, 8, 16])
+    ds = None
+    box = (x0, y1 - rows * cell, x0 + cols * cell, y1)
+    corners = [to(26914, 4269, x, y) for x in (box[0], box[2]) for y in (box[1], box[3])]
+    lonlat = (min(c[0] for c in corners), min(c[1] for c in corners), max(c[0] for c in corners),
+              max(c[1] for c in corners))
+    return N.Image(name, 2023, day, "ks", cell, 26914, box, lonlat, path), a
+
+
+def shares(n_out, start, ratio, n_src):
+    """(n_out, n_src): how much of each cell of an image lies under each cell of a plan, in cells of the
+    image. ``start`` is the plan's first edge, counted in cells of the image."""
+    w = np.zeros((n_out, n_src))
+    for i in range(n_out):
+        lo, hi = start + i * ratio, start + (i + 1) * ratio
+        for j in range(max(0, int(math.floor(lo))), min(n_src, int(math.ceil(hi)))):
+            w[i, j] = max(0.0, min(hi, j + 1) - max(lo, j))
+    return w
+
+
+def true_mean(plan, im, a):
+    """The mean of the image's cells under each cell of the plan, each weighted by the share of it under the
+    cell, worked out here and not by GDAL; and the share of each cell of the plan that lies on the image."""
+    ratio = plan.cell / im.gsd
+    wx = shares(plan.cols, (plan.x0 - im.box[0]) / im.gsd, ratio, a.shape[2])
+    wy = shares(plan.rows, (im.box[3] - plan.y1) / im.gsd, ratio, a.shape[1])
+    area = np.outer(wy.sum(axis=1), wx.sum(axis=1))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        mean = np.stack([wy @ a[b].astype(np.float64) @ wx.T for b in range(4)]) / area
+    return mean, area / ratio ** 2
+
+
+NA, na = noise_image("n_a", XA + 2000.0, Y0 + 600.0, 1000, 800, 0.6, "2023-07-01", 11)
+NB, nb = noise_image("n_b", NA.box[0] + 301.3, NA.box[3] + 6.0, 900, 820, 0.6, "2023-07-20", 12)
+nsrc = Local([NA])
+ds = gdal.Open(NA.href)
+n_reduced = ds.GetRasterBand(1).GetOverviewCount()
+ds = None
+plan_al = N.Plan(26914, 2.4, NA.box[0] + 24.0, NA.box[3] - 12.0, 200, 150)      # on the image's grid: sixteen whole cells each
+got = N.build(out_path("mean_al.tif"), plan_al, nsrc, [NA])
+m_al, i_al = read(out_path("mean_al.tif"))
+sixteen = na[:, 20:620, 40:840].reshape(4, 150, 4, 200, 4).astype(np.float64).mean(axis=(2, 4))
+one_of_sixteen = na[:, 20:620:4, 40:840:4].astype(np.float64)
+check("the image of noise holds four reduced copies that are no means: a cell of them is up to 60 and more from the mean",
+      n_reduced == 4 and float(np.abs(one_of_sixteen - sixteen).max()) > 60, (n_reduced, float(np.abs(one_of_sixteen - sixteen).max())))
+check("cells of 2.4 m from an image of 0.6 m: each is the mean of the sixteen cells of the image under it; the reduced copies are not what is read",
+      got["methods"] == ["average"] and i_al["mask"].all() and float(np.abs(m_al - sixteen).max()) <= 0.5,
+      (got["methods"], float(np.abs(m_al - sixteen).max())))
+plan_5 = N.Plan(26914, 5.0, NA.box[0] + 37.3, NA.box[3] - 21.7, 100, 80)
+got = N.build(out_path("mean_5.tif"), plan_5, nsrc, [NA])
+m5, i5 = read(out_path("mean_5.tif"))
+want5, share5 = true_mean(plan_5, NA, na)
+check("cells of 5 m whose corners are not on the image's cells: each is the mean of the image's cells it covers, each weighted by the share of it under the cell",
+      i5["mask"].all() and bool((share5 > 0.999999).all()) and float(np.abs(m5 - want5).max()) <= 0.5 + 1e-6,
+      float(np.abs(m5 - want5).max()))
+plan_s = N.Plan(26914, 5.0, NA.box[0] + 200.0, NA.box[3] - 20.0, 60, 80)
+got = N.build(out_path("seam.tif"), plan_s, Local([NA, NB]), [NA, NB])
+ms, i_s = read(out_path("seam.tif"))
+wa, _sa = true_mean(plan_s, NA, na)
+wb, sb_ = true_mean(plan_s, NB, nb)
+on_b = sb_ > 0.999999
+part_b = (sb_ > 0) & ~on_b
+want_s = np.where(on_b[None], wb, wa)
+check("where a later image ends inside a cell: the cells wholly on it hold its means, and a cell only partly on it keeps the mean of the WHOLE cell from the image beneath",
+      i_s["mask"].all() and int(part_b.sum()) == 80 and float(np.abs(ms - want_s).max()) <= 0.5 + 1e-6
+      and float(np.abs(ms[:, part_b] - wb[:, part_b]).max()) > 5,
+      (int(part_b.sum()), float(np.abs(ms - want_s).max())))
+plan_o = N.Plan(26914, 5.0, NA.box[0] - 12.5, NA.box[3] - 20.0, 20, 10)
+got = N.build(out_path("outer.tif"), plan_o, nsrc, [NA])
+mo, i_o = read(out_path("outer.tif"))
+wo, _so = true_mean(plan_o, NA, na)
+check("at the outer edge of the imagery: the cells off it are NoData, a cell half on it is imagery (the part on the image is all there is), and the cells beside that one are whole means",
+      not i_o["mask"][:, :2].any() and i_o["mask"][:, 2:].all() and float(np.abs(mo[:, :, 3:] - wo[:, :, 3:]).max()) <= 0.5 + 1e-6,
+      (i_o["mask"][0, :4].tolist(), float(np.abs(mo[:, :, 3:] - wo[:, :, 3:]).max())))
+check("the rows of means read at a time: about eight million cells of the imagery, one row at the least, and none where the cells are not means",
+      N.mean_rows(plan_5, [NA]) == int(N.MEAN_CELLS // (100 * (5 / 0.6) ** 2)) and N.mean_rows(N.Plan(26914, 30.0, 0, 0, 5000, 100), [NA]) == 1
+      and N.mean_rows(plan1, [A, B]) is None and N.mean_rows(N.Plan(26914, 0.8, 0, 0, 10, 10), [NA]) is None,
+      (N.mean_rows(plan_5, [NA]), N.mean_rows(plan1, [A, B])))
+steps = []
+with pointed(N, MEAN_CELLS=70000):                             # ten rows of this plan at a time
+    got = N.build(out_path("mean_parts.tif"), plan_5, nsrc, [NA], step=lambda d, t, label: steps.append((d, t, label)))
+mp, _i = read(out_path("mean_parts.tif"))
+check("means read ten rows at a time are the means read in one piece",
+      float(np.abs(mp - want5).max()) <= 0.5 + 1e-6 and int(np.abs(mp.astype(int) - m5.astype(int)).max()) <= 1,
+      float(np.abs(mp - want5).max()))
+check("... and progress is counted in rows, to the last row",
+      len(steps) == 8 and steps[0][:2] == (10, 80) and steps[-1][:2] == (80, 80) and "of 80 rows" in steps[0][2], steps[:2] + steps[-1:])
+looks = []
+
+
+def stop_at_fourth_look():
+    looks.append(1)
+    return len(looks) >= 4
+
+
+with pointed(N, MEAN_CELLS=70000):
+    raises("cancelled between two reads of one strip of means: the run stops there", N.Cancelled,
+           lambda: N.build(out_path("mean_c.tif"), plan_5, nsrc, [NA], cancelled=stop_at_fourth_look))
+check("... and nothing it had begun to write is left", not os.path.exists(out_path("mean_c.tif")) and len(looks) == 4, len(looks))
+reads, real_layers = [], N._read_layers
+
+
+def counting(layers, row0, nrows, service, cancelled):
+    reads.append((row0, nrows))
+    return real_layers(layers, row0, nrows, service, cancelled)
+
+
+low = [(plan_5.x0 + 50, plan_5.y1 - 390), (plan_5.x0 + 450, plan_5.y1 - 390), (plan_5.x0 + 450, plan_5.y1 - 310),
+       (plan_5.x0 + 50, plan_5.y1 - 310)]
+with pointed(N, MEAN_CELLS=70000, _read_layers=counting):
+    got = N.build(out_path("mean_poly.tif"), plan_5, nsrc, [NA], [polygon_wkb(low)])
+check("means cut to a polygon: the rows that lie wholly outside the polygon are not read",
+      reads == [(60, 10), (70, 10)] and got["with_imagery"] == got["wanted"] > 0, (reads, got["wanted"]))
+
+
+class Slow(Local):
+    rate = 1.0e4
+
+
+big5 = N.Plan(26914, 5.0, 0, 0, 480, 480)
+s_big = N.size_sentence(big5, 1, Slow([NA]), year=2023, own=0.6)
+s_own = N.size_sentence(N.Plan(26914, 0.6, 0, 0, 4000, 4000), 1, Slow([NA]), year=2023, own=0.6)
+check("the sentence on size and time at a larger cell size: the cells written, and that every one of the imagery's own cells is read",
+      "480 by 480 cells of 5 m (230,400 cells)" in s_big and "the mean of the imagery's own cells of 0.6 m that it covers" in s_big
+      and "reads every one of those (16,000,000 cells)" in s_big and "every one of those" not in s_own
+      and ", and about" in s_own, (s_big, s_own))
+check("... and the time is that of reading the imagery's own cells, not that of the cells written",
+      abs(N.cells_read(big5, 0.6) - 16000000.0) < 1 and N.cells_read(big5) == 230400.0
+      and abs(N.seconds_for(big5, 1, Slow([NA]), 0.6) - (1600.0 + 2.8)) < 1e-3
+      and abs(N.seconds_for(N.Plan(26914, 0.6, 0, 0, 4000, 4000), 1, Slow([NA]), 0.6) - (1600.0 + 2.8)) < 1e-3,
+      (N.cells_read(big5, 0.6), N.seconds_for(big5, 1, Slow([NA]), 0.6)))
+
 # ---- build: files that are not as the sample was -----------------------------------------------------------------
 # The images measured have four plain bands, no NoData value and no mask. A file may differ: GDAL itself calls
 # the fourth band of a four-band 8-bit file "alpha" unless told otherwise, and a file may declare a NoData value.
@@ -832,6 +975,50 @@ with StandIn() as web:
               sorted(y1) == [2021, 2023] and y1[2023]["images"] == 3 and y1[2023]["gsd"] == 0.6 and y1[2023]["share"] == 1.0, y1)
         check("... asked of the catalog once for a rectangle, and remembered", y2 == y1 and len(web.requests) == 1,
               len(web.requests))
+
+        # a rectangle with more images than the catalog lists for the dialog: the list is cut short, and the
+        # years are asked of the catalog one by one (they were taken from the rectangle's middle point)
+        this_year = datetime.date.today().year
+        on_edge = {2024: [stac_item("e24", 2024, "2024-07-04")], 2022: [stac_item("e22", 2022, "2022-06-30", gsd=0.3)]}
+
+        def cut_short(req):
+            body = req.json()
+            when = body.get("datetime")
+            if when:                                            # one year, by itself
+                return {"features": on_edge.get(int(when[:4]), []), "links": []}
+            if max(body["bbox"][2] - body["bbox"][0], body["bbox"][3] - body["bbox"][1]) < 0.01:
+                return {"features": five[3:], "links": []}      # the middle point: the older year only
+            return {"features": five[:3], "links": [               # all years: 2023, and always more to come
+                {"rel": "next", "href": web.url + "stac/search", "method": "POST", "body": dict(body, token="more")}]}
+
+        web.forget()
+        N._YEARS.clear()
+        web.answer("/stac/search", handler=cut_short)
+        big = N.years_at((-99.0, 38.0, -97.0, 40.0))
+        sent = [r.json() for r in web.asked("/stac/search")]
+        single = [b for b in sent if b.get("datetime")]
+        check("the dialog's question on a rectangle of more images than the catalog lists at once: every year with "
+              "imagery anywhere on it, the year the cut list held and the years found by asking",
+              sorted(big) == [2022, 2023, 2024], sorted(big))
+        check("... each year asked of the catalog by itself on the WHOLE rectangle, a few images at a time, from this "
+              "year back to the catalog's first, and the year the list held not asked again; the middle point is "
+              "not asked",
+              [int(b["datetime"][:4]) for b in single] == [y for y in range(this_year, 2009, -1) if y != 2023]
+              and all(b["limit"] == N.FEW and b["bbox"] == [-99.0, 38.0, -97.0, 40.0] for b in single)
+              and len(sent) == N.DIALOG_PAGES + len(single), ([b.get("datetime", "")[:4] for b in sent], len(sent)))
+        check("... a year's images are not counted there (0) and its share is not known, its cells are those seen",
+              all(f["images"] == 0 and f["share"] is None for f in big.values()) and big[2022]["gsd"] == 0.3
+              and big[2023]["gsd"] == 0.6, big)
+        web.forget()
+        N._YEARS.clear()
+        N._YEARS_FAILED.clear()
+        web.answer("/stac/search", handler=cut_short)
+        with pointed(N, DIALOG_WAIT=-1.0):
+            raises("the dialog does not wait for those questions beyond its time: an error it takes as no answer",
+                   N.NaipError, lambda: N.years_at((-99.0, 38.0, -97.0, 40.0)), "took too long")
+        N._YEARS_FAILED.clear()
+        raises("the questions about single years stop when the run is cancelled", N.Cancelled,
+               lambda: N.years_asked(pc, BOX, cancelled=lambda: True))
         check("no request the stand-in could not answer", web.unanswered == [], web.unanswered)
 
 
@@ -1113,6 +1300,43 @@ check("an older year of coarser cells: its own cells (2 m), its own values",
       got["cell"] == 2.0 and got["year"] == 2021 and set(np.unique(arr21[2])) == {40, 255}, np.unique(arr21[2]))
 check("... and a warning of how much of the study area that year does not cover",
       "No imagery of 2021 covers" in msgs.all("warning") and 0 < got["with_imagery"] < got["wanted"], msgs.all("warning"))
+
+
+# a study area with more images than the catalog lists at once (Jeff's yes of 3 December 2026): "Newest" is the
+# newest year on the WHOLE study area. E is an image of 2024 on the study area's east side only; A (2023) and
+# D (2021) lie on its middle, where the year was taken from before.
+class CutShort(Local):
+    """A catalog whose list of the images of all years on the study area is cut short: it holds the OLDEST
+    year only (nothing is concluded from the order a catalog sends its images in) and says there is more."""
+
+    def search(self, box, year=None, cancelled=None, most_pages=None, timeout=None, limit=None):
+        got, _ = Local.search(self, box, year, cancelled)
+        if year is None and most_pages == N.DIALOG_PAGES:
+            return [im for im in got if im.year == 2021], False
+        return (got[:limit] if limit else got), True
+
+
+E = make_image("m_e", 26914, XA + 600, Y0 + 650, 700, 600, 1.0, 50, 2024, "2024-07-04")
+many = CutShort([A, D, E])
+msgs = Msgs()
+got = N.run(os.path.join(run_dir("run_many"), "newest_many.tif"), study_area_layer=tri_fc, year="Newest", service=many,
+            messages=msgs)
+single = [y for b, y in many.searches if y is not None]
+check("a study area with more images than the catalog lists at once: the newest year is the newest on the WHOLE "
+      "study area (2024, on its east side only), not the year at its middle (2023), and the other years are named",
+      got["year"] == 2024 and got["images"] == 1 and "Other years with imagery here: 2023, 2021." in msgs.all(),
+      (got["year"], msgs.all()[:400]))
+check("... found by asking the catalog about each year by itself, from this year back to 2010, the year its cut "
+      "list held (2021) not asked again; then the newest year's images are asked for",
+      single[:-1] == [y for y in range(datetime.date.today().year, 2009, -1) if y != 2021] and single[-1] == 2024,
+      single)
+raises("... and there a year with no imagery is an error that names every year the study area has", N.NaipError,
+       lambda: N.run(os.path.join(run_dir("run2"), "none.tif"), study_area_layer=tri_fc, year="2019", service=many),
+       "The years with imagery there: 2024, 2023, 2021.")
+check("the sentence about a request whose images were not counted names the year without a count",
+      "reads the imagery of 2024 from" in N.size_sentence(N.Plan(26914, 1.0, 0, 0, 100, 100), 0, many, year=2024)
+      and "reads one image of 2024 from" in N.size_sentence(N.Plan(26914, 1.0, 0, 0, 100, 100), 1, many, year=2024))
+
 text = raises("a year with no imagery there: an error that names the years there are", N.NaipError,
               lambda: N.run(os.path.join(run_dir("run2"), "none.tif"), study_area_layer=tri_fc, year="2019", service=every),
               "The years with imagery there: 2023, 2021.")
@@ -1224,6 +1448,11 @@ got = N.run(os.path.join(folder, "coarse.tif"), study_area_layer=tri_fc, year="2
 check("a larger cell size: that size, and the messages say the cells were resampled and why",
       got["cell"] == 5.0 and got["cols"] in (161, 162) and "a cell size other than the imagery's own" in msgs.all(),
       (got["cell"], got["cols"]))
+check("... each the mean of the imagery's own cells, every one of them read; the request's sentence says how many, and the metadata says what a cell is",
+      "each the mean of the imagery's own cells it covers, every one of them read" in msgs.all()
+      and "the tool reads every one of those" in msgs.all()
+      and "Each cell is the mean of the imagery's own cells of 1 m that it covers." in json.dumps(N.metadata_parts(got), default=str),
+      msgs.all()[-900:])
 msgs = Msgs()
 got = N.run(os.path.join(folder, "fine.tif"), extent=arcpy.Extent(XA + 100, Y0 + 100, XA + 160, Y0 + 150, spatial_reference=sr14),
             year="2023", service=every, cell_size=0.5, messages=msgs)
@@ -1267,6 +1496,135 @@ check("where a run's time went: nothing for a run of under a minute, the parts f
       "the imagery is read)."
       and N.time_sentence(100, 30, 0) == "Of this run's time, the reading took 2 minutes and the pyramids 30 seconds.",
       N.time_sentence(1531, 520, 552, ["NDVI", "NDWI"]))
+
+# ---- the faults the independent read of 3 December 2026 found ----------------------------------------------
+fix = run_dir("review_fixes")
+fgdb = arcpy.management.CreateFileGDB(fix, "safe.gdb")[0]
+kept_fc = arcpy.management.CreateFeatureclass(fgdb, "parcels", "POINT", spatial_reference=sr14)[0]
+fds = arcpy.management.CreateFeatureDataset(fgdb, "surveys", sr14)[0]
+plots = arcpy.management.CreateFeatureclass(fds, "plots", "POINT", spatial_reference=sr14)[0]
+small = arcpy.Extent(XA + 100, Y0 + 100, XA + 160, Y0 + 150, spatial_reference=sr14)
+for label, place, has in (("the geodatabase itself", fgdb, "is a geodatabase"),
+                          ("the geodatabase itself, a separator after it", fgdb + "\\", "is a geodatabase"),
+                          ("an existing feature dataset", fds, "not a raster"),
+                          ("an existing feature class", kept_fc, "not a raster"),
+                          ("a name inside a feature dataset", os.path.join(fds, "naip"), "feature dataset"),
+                          ("a name with an extension in a geodatabase", os.path.join(fgdb, "naip.tif"), "no extension"),
+                          ("a name a geodatabase does not allow", os.path.join(fgdb, "2025 naip"), "not a name")):
+    spy = Local([A, B, C, D])
+    raises("an output that is %s: refused" % label, Exception, lambda: N.run(place, extent=small, service=spy), has)
+    check("... before anything is asked of the source, and all that was there is there still",
+          spy.searches == [] and arcpy.Exists(kept_fc) and arcpy.Exists(plots) and os.path.isdir(fgdb), spy.searches)
+check("the same places, asked as the dialog asks: an error for the geodatabase itself, none for a raster's name in it",
+      "is a geodatabase" in (N.check_output(fgdb) or "") and N.check_output(os.path.join(fgdb, "naip")) is None
+      and N.check_output(os.path.join(fix, "naip.tif")) is None and N.check_output(os.path.join(fix, "naip")) is None,
+      (N.check_output(fgdb), N.check_output(os.path.join(fgdb, "naip"))))
+raises("the image and an index given as one file spelled two ways: an error", Exception,
+       lambda: N.run(os.path.join(fix, "same.tif"), extent=small, service=every, out_ndvi=fix + "\\.\\same.tif"),
+       "names of their own")
+N.run(os.path.join(fix, "there.tif"), extent=small, service=every)
+spy = Local([A, B, C, D])
+arcpy.env.overwriteOutput = False
+try:
+    raises("a bare name whose .tif is there, and existing datasets may not be replaced: refused", Exception,
+           lambda: N.run(os.path.join(fix, "there"), extent=small, service=spy), "exists already")
+finally:
+    arcpy.env.overwriteOutput = True
+check("... before anything is asked of the source", spy.searches == [], spy.searches)
+kept_env = arcpy.env.compression
+arcpy.env.compression = "JPEG 30"
+try:
+    N.run(os.path.join(fgdb, "lossy_env"), extent=arcpy.Extent(XA + 100, Y0 + 100, XA + 356, Y0 + 356, spatial_reference=sr14),
+          service=every)
+finally:
+    arcpy.env.compression = kept_env
+arr = arcpy.RasterToNumPyArray(os.path.join(fgdb, "lossy_env"))
+check("a lossy Compression environment does not reach the copy into a geodatabase: the cells are the imagery's own",
+      arr.shape == (4, 256, 256) and np.array_equal(arr, truth(N.Plan(26914, 1.0, XA + 100, Y0 + 356, 256, 256), [A])[0]),
+      (arr.shape, int(np.abs(arr.astype(int) - truth(N.Plan(26914, 1.0, XA + 100, Y0 + 356, 256, 256), [A])[0]).max())
+       if arr.shape == (4, 256, 256) else None))
+
+wf = run_dir("write_fails")
+real_read, real_strip, strips = N._read_layers, N.STRIP_CELLS, [0]
+
+
+def too_wide(layers, row0, nrows, service, cancelled):
+    strips[0] += 1
+    v_, ok_ = real_read(layers, row0, nrows, service, cancelled)
+    if strips[0] == 2:                                         # GDAL's own WriteArray raises, from inside GDAL's code
+        v_ = np.concatenate([v_, v_[:, :, :5]], axis=2)
+        ok_ = np.concatenate([ok_, ok_[:, :5]], axis=1)
+    return v_, ok_
+
+
+N._read_layers, N.STRIP_CELLS = too_wide, 700 * 256
+try:
+    raises("a strip that GDAL refuses to write: the run ends in an error", Exception,
+           lambda: N.run(os.path.join(wf, "naip.tif"), extent=arcpy.Extent(XA, Y0, XA + 700, Y0 + 600, spatial_reference=sr14),
+                         service=Local([A]), out_ndvi=os.path.join(wf, "ndvi.tif")))
+finally:
+    N._read_layers, N.STRIP_CELLS = real_read, real_strip
+check("... and nothing the run wrote is left in the folder", os.listdir(wf) == [], os.listdir(wf))
+
+held = N.PlanetaryComputer()
+held._token, held._expires, held._asked = "held-token", time.time() + 240, time.time() - 120
+
+
+def busy():
+    raise N.NaipError("The token service is busy (the test says so).")
+
+
+held._fresh_token = busy
+try:
+    went_on = held.renewed() is False and held._token == "held-token"
+except N.NaipError:
+    went_on = False
+check("a token service that fails once while the token held has minutes left: the run goes on with the token held",
+      went_on)
+held._expires, held._asked = time.time() + 5, time.time() - 120
+raises("... and when the token held has run out as well: the error", N.NaipError, held.renewed, "busy")
+null = N.PlanetaryComputer()
+null._open = lambda url, data=None, timeout=None: b"null"
+raises("the catalog answers with JSON that is no catalog answer: an error in the tool's own words", Exception,
+       lambda: null.search((-98.0, 38.0, -97.9, 38.1)), "could not be read")
+nm = N.NationalMap(pause=0.0)
+nm._get = lambda url, timeout=None, cancelled=None: (b"[1, 2]", {})
+raises("the second source answers with JSON that is no catalog answer: an error in the tool's own words", Exception,
+       lambda: nm.newest((-98.0, 38.0, -97.9, 38.1)), "could not be read")
+raises("the second source looks at Cancel before each request, not only while it waits its turn", N.Cancelled,
+       lambda: N.NationalMap(pause=0.0)._get("http://127.0.0.1:9/nothing", timeout=2, cancelled=lambda: True))
+check("the words for a zone: NAD 83, WGS 84, and a code for anything else",
+      getattr(N, "zone_words", lambda e: "")(26912) == "NAD 83 UTM zone 12"
+      and getattr(N, "zone_words", lambda e: "")(32614) == "WGS 84 UTM zone 14"
+      and "EPSG:5070" in getattr(N, "zone_words", lambda e: "")(5070))
+tiles5 = Tiles([A, B])
+raises("the second source takes no cell size (what it sent at another size was a sample of the imagery, no mean): refused",
+       N.NaipError, lambda: N.run(os.path.join(fix, "tiles5.tif"), study_area_layer=tri_fc, service=tiles5, cell_size=5),
+       "own cells only")
+check("... before anything is asked of it, and nothing is written",
+      tiles5.asked == [] and tiles5.kept == [] and not os.path.exists(os.path.join(fix, "tiles5.tif")),
+      (tiles5.asked, tiles5.kept))
+
+center5 = fc("center5", "POINT", [arcpy.PointGeometry(arcpy.Point(XA + 350.0, Y0 + 300.0), sr14)])
+circle5 = arcpy.analysis.Buffer(center5, os.path.join(gdb, "circle5k"), "5000 Meters")[0]
+with arcpy.da.SearchCursor(circle5, ["SHAPE@"]) as cur:
+    ring = [g for (g,) in cur][0]
+
+
+def worst_inside(shape, cx, cy, r):
+    """How far inside the true circle the straightened ring's edges go, at most."""
+    pts = np.array([(p_.X, p_.Y) for part in shape for p_ in part if p_ is not None])
+    mid = (pts[:-1] + pts[1:]) / 2.0
+    return float(r - np.hypot(mid[:, 0] - cx, mid[:, 1] - cy).min())
+
+
+try:
+    fine = worst_inside(N._projected([ring], 26914, 0.3)[0], XA + 350.0, Y0 + 300.0, 5000.0)
+except TypeError:
+    fine = None
+coarse = worst_inside(N._projected([ring], 26914)[0], XA + 350.0, Y0 + 300.0, 5000.0)
+check("a curved study area (a buffer circle of 5 km) is followed to within one cell where the imagery is cut to it",
+      ring.hasCurves and fine is not None and fine <= 0.3 < coarse, (fine, coarse))
 for bad, has in ((0, "greater than zero"), (-2, "greater than zero")):
     raises("a cell size of %s: an error" % bad, N.NaipError,
            lambda: N.run(os.path.join(folder, "bad.tif"), study_area_layer=tri_fc, service=every, cell_size=bad), has)

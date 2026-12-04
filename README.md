@@ -292,6 +292,10 @@ marked as windows have a window and a geoprocessing tool of the same name:
 - **PRISM Climate Data** – PRISM's grids of precipitation, temperature, dew
   point, vapor pressure deficit and solar radiation for a study area, by day,
   month or year, written to one netCDF file with a time dimension.
+- **NAIP Imagery** – aerial imagery of the National Agriculture Imagery
+  Program for a study area, for any year from 2010 on that has imagery there,
+  written to one raster of four bands (red, green, blue and near infrared),
+  with NDVI and NDWI rasters if wanted.
 
 ### Terrain Graphs
 

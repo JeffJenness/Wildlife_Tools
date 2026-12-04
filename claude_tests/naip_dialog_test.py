@@ -199,10 +199,11 @@ with pointed(N, _ask_years=fake_ask):
     check("other settings are changed: the catalog is not asked again, and a year chosen stays chosen",
           d.year() == (WEST_LIST[3], WEST_LIST) and len(asked) == 1, (d.year(), len(asked)))
     d.change(margin=500.0)
-    check("... nor when the distance around the area is changed (the list is for the area chosen)", len(asked) == 1, len(asked))
+    check("the distance around the area is changed: the catalog is asked about the wider rectangle, once, and the year stays chosen",
+          d.year() == (WEST_LIST[3], WEST_LIST) and len(asked) == 2 and asked[1][0] != asked[0][0], (d.year(), asked))
     d.change(study_area=EAST)
     check("the study area is changed to one with no imagery of the chosen year: the newest, and the new area's years",
-          d.year() == (NEWEST, EAST_LIST) and len(asked) == 2, (d.year(), len(asked)))
+          d.year() == (NEWEST, EAST_LIST) and len(asked) == 3, (d.year(), len(asked)))
     d.change(year=EAST_LIST[1]).change(study_area=WEST)
     check("... and back, with a year chosen that the other area lacks: the newest again, from the remembered answer",
           d.year() == (NEWEST, WEST_LIST) and len(asked) == 3, (d.year(), len(asked)))
@@ -257,6 +258,12 @@ with pointed(N, _ask_years=fake_ask):
     check("... and a script that asks it for an older year is not given the newest in silence", d.year() == ("2021", [NEWEST]), d.year())
     d.change(source=N.SOURCE_PC)
     check("... back to the first source: its years again", d.year()[1] == WEST_LIST, d.year())
+    d = Dialog({"study_area": WEST, "source": N.SOURCE_USGS, "out_raster": os.path.join(work, "s5.tif"), "cell_size": 5.0})
+    m = d.messages()
+    check("the second source with a cell size: an error at the cell size, which says to leave it empty or to choose the other source",
+          m["cell_size"][0] == "error" and "own cells only" in m["cell_size"][1] and "other source" in m["cell_size"][1], m["cell_size"])
+    d.change(source=N.SOURCE_PC)
+    check("... and the first source takes the cell size", d.messages()["cell_size"][0] == "", d.messages()["cell_size"])
 
     # ---- the suggested output name -----------------------------------------------------------------------------------
     arcpy.env.workspace = gdb
@@ -327,7 +334,28 @@ with pointed(N, _ask_years=fake_ask):
           m2["out_raster"])
     d.change(cell_size=3.0, out_ndvi=None)
     m = d.messages()
-    check("... and at 3 m cells the request is small: nothing to say", m["out_raster"][0] == "", m["out_raster"])
+    check("... at 3 m cells the output is small, but every one of the imagery's own cells is still read: the note says so, with the same reading time",
+          m["out_raster"][0] == "warning" and "169.6 MB before compression" in m["out_raster"][1]
+          and "the tool reads every one of those (4,444,888,900 cells)" in m["out_raster"][1]
+          and "53 minutes of reading" in m["out_raster"][1], m["out_raster"])
+    d = Dialog()
+    d.change(study_area=BIG, out_raster=os.path.join(work, "big.tif"))
+    n_asked = len(asked)
+    d.change(margin=500.0)
+    m = d.messages()
+    check("a distance typed after the study area: the size is still said, from the catalog's answer for the wider rectangle",
+          m["out_raster"][0] == "warning" and "GB before compression" in m["out_raster"][1] and len(asked) == n_asked + 1,
+          (m["out_raster"], len(asked), n_asked))
+    dlg_gdb = arcpy.management.CreateFileGDB(work, "dlg.gdb")[0]
+    d = Dialog()
+    d.change(study_area=WEST, out_raster=dlg_gdb)
+    m = d.messages()
+    check("the output raster given as a geodatabase itself: an error, which is what stops ArcGIS from deleting the geodatabase",
+          m["out_raster"][0] == "error" and "is a geodatabase" in m["out_raster"][1] and os.path.isdir(dlg_gdb), m["out_raster"])
+    d.change(out_raster=os.path.join(work, "one.tif"), out_ndvi=work + "\\.\\one.tif")
+    m = d.messages()
+    check("one file given for two outputs, spelled two ways: an error", m["out_ndvi"][0] == "error"
+          and "names of their own" in m["out_ndvi"][1], m["out_ndvi"])
     d = Dialog()
     d.change(study_area=BIG, out_raster=os.path.join(work, "big.img"))
     m = d.messages()

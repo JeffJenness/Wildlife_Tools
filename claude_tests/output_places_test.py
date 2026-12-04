@@ -138,6 +138,46 @@ check("and nothing is said when the geodatabase is there (a feature dataset in i
       "merely named like a geodatabase, a plain folder, the memory workspace, or no value",
       not any(there.values()), there)
 
+# an output dataset given as a geodatabase itself (Jeff, 3 December 2026: "we shouldn't accept a geodatabase itself
+# as the output dataset"). Given one as an output raster or file, ArcGIS deletes the WHOLE geodatabase before the
+# tool's code runs; only an error in the dialog code stops it (measured in Pro 3.8.1 that day).
+itself = getattr(MH, "container_as_dataset", lambda p_: None)
+is_container = {
+    "the geodatabase itself": itself(gdb),
+    "with a separator after it": itself(gdb + "\\"),
+    "with forward slashes": itself(gdb.replace("\\", "/") + "/"),
+    "in capitals": itself(gdb.upper()),
+    "one that is not there": itself(no_gdb),
+    "in quotes": itself('"%s"' % gdb),
+}
+connection = itself(r"C:\connections\county.sde")
+dataset_there = itself(os.path.join(gdb, "fds"))
+not_container = {
+    "a dataset's own name in the geodatabase": itself(os.path.join(gdb, "t")),
+    "a feature class in the feature dataset": itself(os.path.join(gdb, "fds", "fc")),
+    "a name in a feature dataset that is not there": itself(os.path.join(gdb, "new_fds", "fc")),
+    "a name in a geodatabase that is not there": itself(os.path.join(no_gdb, "t")),
+    "a dataset in a database connection": itself(r"C:\connections\county.sde\owner.parcels"),
+    "a folder merely named like a geodatabase": itself(os.path.join(work, "no_such.gdb_exports")),
+    "a table in a plain folder": itself(os.path.join(work, "t.dbf")),
+    "the memory workspace": itself("memory"), "a dataset in it": itself(r"memory\t"),
+    "a path with a model's variable": itself(r"%scratch%\data.gdb"),
+    "nothing": itself(""), "None": itself(None),
+}
+check("an output dataset given as a geodatabase ITSELF is told by its path: with or without a separator after it, "
+      "with forward slashes, in capitals, in quotes, there or not, each gets a sentence that names it and says "
+      "to give the output a name of its own inside the geodatabase; a database connection itself likewise",
+      all(v_ and "is a geodatabase itself" in v_ and "a name of its own inside the geodatabase" in v_
+          for v_ in is_container.values()) and gdb in is_container["the geodatabase itself"]
+      and connection and "a database connection itself" in connection, (is_container, connection))
+check("a feature dataset that is there already is no name for an output either, and the sentence says so",
+      bool(dataset_there) and "is a feature dataset that is there already" in dataset_there
+      and os.path.join(gdb, "fds") in dataset_there, dataset_there)
+check("and nothing is said of a dataset's own name in a geodatabase, in a feature dataset (there or not), in a "
+      "geodatabase that is not there or in a database connection, of a folder merely named like a geodatabase, a "
+      "plain folder, the memory workspace, a model's variable, or no value", not any(not_container.values()),
+      not_container)
+
 # ---- 2. every tool of the toolbox, in its dialog code ---------------------------------------------------------
 WORKSPACES = {"out_workspace": True, "workspace": True, "raster_workspace": True, "cost_workspace": False}
 tools = pyt.Toolbox().tools
@@ -194,6 +234,78 @@ for cls in tools:
             warned += 1
             if q.hasError() or not (q.hasWarning() and no_gdb in (q.message or "") and "does not exist" in (q.message or "")):
                 warned_wrong.append((cls.__name__, q.name, "error" if q.hasError() else "", (q.message or "")[:120]))
+# every output dataset of every tool, given the geodatabase itself and the feature dataset in it
+gdb_wrong, gdb_asked, gdb_renamed, gdb_own, gdb_kinds = [], 0, 0, 0, {}
+for cls in tools:
+    tool = cls()
+    for i, p in enumerate(tool.getParameterInfo() or []):
+        if not (p.direction == "Output" and p.parameterType != "Derived"):
+            continue
+        for label_, given_, words_ in (("the geodatabase itself", gdb, "itself"),
+                                       ("a feature dataset that is there", os.path.join(gdb, "fds"), "feature dataset")):
+            fresh = tool.getParameterInfo()
+            q = fresh[i]
+            try:
+                q.value = given_
+                if not q.enabled:
+                    continue
+                if os.path.normcase(q.valueAsText or "") != os.path.normcase(given_):
+                    gdb_renamed += 1                              # ArcGIS made another name of it: nothing to refuse
+                    continue
+                tool.updateMessages(fresh)
+            except Exception as e_:                              # noqa: BLE001
+                gdb_wrong.append((cls.__name__, q.name, label_, "RAISED %s" % str(e_)[:120]))
+                continue
+            gdb_asked += 1
+            gdb_kinds[str(q.datatype)] = gdb_kinds.get(str(q.datatype), 0) + 1
+            said_ = q.message or ""
+            gdb_own += 0 if (words_ in said_ and "name of its own" in said_) else 1
+            if not (q.hasError() and said_.strip()):
+                gdb_wrong.append((cls.__name__, q.name, label_, said_[:120]))
+check("in the dialog code of every tool, an output dataset given as the geodatabase ITSELF or as a feature "
+      "dataset that is there already is an ERROR with a sentence, whatever its kind; a tool that had a sentence "
+      "of its own for it keeps it (%d outputs asked: %s; %d in a tool's own words)"
+      % (gdb_asked, sorted(gdb_kinds.items()), gdb_own),
+      not gdb_wrong and gdb_asked >= 170 and gdb_kinds.get("Raster Dataset", 0) >= 80 and gdb_kinds.get("File", 0) >= 4
+      and gdb_own <= gdb_asked // 5, (gdb_wrong[:8], gdb_asked, gdb_renamed, gdb_own))
+check("(a feature class or a table given the geodatabase itself is another matter: ArcGIS has made Data.shp or "
+      "Data.dbf of the name before any tool's code sees it, %d outputs here, and removes nothing)" % gdb_renamed,
+      gdb_renamed >= 70 and "Feature Class" in gdb_kinds and "Table" in gdb_kinds, (gdb_renamed, gdb_kinds))
+
+# the other side of it, and the one way this check could change what another tool does: a PROPER name is never
+# taken for the geodatabase or the feature dataset, for any output dataset of any tool
+there_fc = arcpy.management.CreateFeatureclass(gdb, "there_already", "POINT",
+                                               spatial_reference=arcpy.SpatialReference(26912)).getOutput(0)
+proper_wrong, proper_asked = [], 0
+for cls in tools:
+    tool = cls()
+    for i, p in enumerate(tool.getParameterInfo() or []):
+        if not (p.direction == "Output" and p.parameterType != "Derived"):
+            continue
+        for label_, given_ in (("a new name in the geodatabase", os.path.join(gdb, "new_output")),
+                               ("a new name in the feature dataset", os.path.join(gdb, "fds", "new_output")),
+                               ("the name of a dataset that is there already", there_fc),
+                               ("a file in a plain folder", os.path.join(work, "new_output.tif"))):
+            fresh = tool.getParameterInfo()
+            q = fresh[i]
+            try:
+                q.value = given_
+                if not q.enabled:
+                    continue
+                tool.updateMessages(fresh)
+            except Exception as e_:                              # noqa: BLE001
+                proper_wrong.append((cls.__name__, q.name, label_, "RAISED %s" % str(e_)[:120]))
+                continue
+            proper_asked += 1
+            said_ = q.message or ""
+            if any(w_ in said_ for w_ in ("is a geodatabase itself", "is a database connection itself",
+                                          "is a feature dataset that is there already")):
+                proper_wrong.append((cls.__name__, q.name, label_, said_[:120]))
+check("and for every output dataset of every tool a PROPER name is never taken for the geodatabase or the "
+      "feature dataset: a new name in the geodatabase, a new name in a feature dataset, the name of a dataset "
+      "that is there already, a file in a plain folder (%d asked)" % proper_asked,
+      not proper_wrong and proper_asked >= 400, (proper_wrong[:8], proper_asked))
+
 check("every tool of the toolbox carries the check of its output places (%d tools)" % len(tools),
       not unchecked and len(tools) >= 86, unchecked[:10])
 check("every workspace a tool takes as input is known to this test as a place to write to or a place to read "
@@ -260,6 +372,52 @@ check("from a script: a table asked for in a file geodatabase that is not there 
 told_folder = asked(os.path.join(so_named, "w.dbf"))[0]
 check("and a plain FOLDER merely named like a GeoPackage is a folder still: the table is written there",
       told_folder == "RAN" and os.path.isfile(os.path.join(so_named, "w.dbf")), told_folder[:300])
+
+# the geodatabase itself as an output raster and as an output file, through arcpy, with replacing allowed: the
+# case in which ArcGIS deletes the whole geodatabase before the tool's code runs
+import numpy as np  # noqa: E402
+
+keep = arcpy.management.CreateFileGDB(work, "keep.gdb").getOutput(0)
+kept_fc = arcpy.management.CreateFeatureclass(keep, "parcels", "POINT", spatial_reference=sr).getOutput(0)
+kept_fds = arcpy.management.CreateFeatureDataset(keep, "surveys", sr).getOutput(0)
+kept_fc2 = arcpy.management.CreateFeatureclass(kept_fds, "plots", "POINT", spatial_reference=sr).getOutput(0)
+density = os.path.join(work, "density.tif")
+arcpy.NumPyArrayToRaster(np.random.default_rng(3).random((40, 50)).astype("float32"),
+                         arcpy.Point(400000, 3900000), 10, 10).save(density)
+arcpy.management.DefineProjection(density, sr)
+
+
+def told_of(call):
+    try:
+        call()
+        return "RAN"
+    except Exception as e_:                                      # noqa: BLE001
+        return " ".join(("%s %s" % (e_, arcpy.GetMessages())).split())
+
+
+def all_there():
+    return (os.path.isdir(keep) and arcpy.Exists(kept_fc) and arcpy.Exists(kept_fds) and arcpy.Exists(kept_fc2))
+
+
+arcpy.env.overwriteOutput = True
+ok_run = told_of(lambda: arcpy.jenness.KernelDensityProportion(density, os.path.join(work, "proportion.tif")))
+as_raster = told_of(lambda: arcpy.jenness.KernelDensityProportion(density, keep))
+there_1 = all_there()
+as_file = told_of(lambda: arcpy.jenness.AccuracySampleSize(n_classes=5, out_report=keep))
+there_2 = all_there()
+as_fds = told_of(lambda: arcpy.jenness.KernelDensityProportion(density, kept_fds))
+there_3 = all_there()
+check("from a script, with existing datasets allowed to be replaced: a geodatabase given by itself as an output "
+      "RASTER is refused with the sentence, and the geodatabase, its feature class, its feature dataset and the "
+      "feature class in that are all still there (the same tool writes a raster when given a raster's name)",
+      ok_run == "RAN" and "is a geodatabase itself" in as_raster and keep in as_raster and there_1,
+      (ok_run[:200], as_raster[:300], there_1))
+check("... given as an output FILE (a report) it is refused as well, by ArcGIS's own check of the kind of file "
+      "(a report is a .txt) or by the sentence, and everything is still there",
+      ("000814" in as_file or "is a geodatabase itself" in as_file) and "number of classes" not in as_file and there_2,
+      (as_file[:300], there_2))
+check("... and a feature dataset that is there, given as an output raster, is refused and still there with its "
+      "feature class", "is a feature dataset that is there already" in as_fds and there_3, (as_fds[:300], there_3))
 
 print("\n%d passed, %d failed" % (passed, failed))
 shutil.rmtree(work, ignore_errors=True)

@@ -775,7 +775,12 @@ def _check_output_places(cls):
     script as well. (2) An output in a file geodatabase that is not there
     is a warning in the dialog, since a model may make the geodatabase
     first, and stops the run BEFORE its work, where it ended in ArcGIS's
-    ERROR 000732 after all of it.
+    ERROR 000732 after all of it. (3) An output dataset given as a
+    geodatabase ITSELF, or as a feature dataset that is there already, is an
+    error in the dialog (Jeff, the same day): given a geodatabase as an
+    output raster or file, ArcGIS deletes the whole geodatabase before the
+    tool's code runs, and only an error set in the dialog code stops it
+    (mahalanobis.container_as_dataset).
 
     EVERY tool of the toolbox carries this mark: it is put on at the foot
     of this file, from the toolbox's own list, so none is left out."""
@@ -791,7 +796,9 @@ def _check_output_places(cls):
             for p, text, dataset in _output_places(parameters):
                 if p.hasError():
                     continue             # what is said already stands
-                why = mahalanobis.refused_output_place(text)
+                why = (mahalanobis.refused_output_place(text)
+                       or (dataset
+                           and mahalanobis.container_as_dataset(text)))
                 if why:
                     p.setErrorMessage(why)
                     continue
@@ -807,6 +814,8 @@ def _check_output_places(cls):
         try:
             for p, text, dataset in _output_places(parameters):
                 why = (mahalanobis.refused_output_place(text)
+                       or (dataset
+                           and mahalanobis.container_as_dataset(text))
                        or (dataset and mahalanobis.missing_geodatabase(
                            text, running=True)) or None)
                 if why:
@@ -21136,7 +21145,11 @@ class NAIPImagery(object):
 
     def updateParameters(self, parameters):
         P = {p.name: p for p in parameters}
-        drivers = (P["study_area"], P["extent"], P["source"])
+        # the distance is one of them: the catalog is asked about the
+        # rectangle WITH the distance, and the notes on size and coverage
+        # are made from its answer (a distance typed after the study area
+        # left the dialog with no notes at all)
+        drivers = (P["study_area"], P["extent"], P["source"], P["margin"])
         if any(not d.hasBeenValidated for d in drivers):
             try:
                 self._offer_years(parameters, P, drivers)
@@ -21198,7 +21211,8 @@ class NAIPImagery(object):
         limit = float(g) if g is not None and float(g) > 0 \
             else N.DEFAULT_MAX_GB
         service = N.PlanetaryComputer()
-        text = N.size_sentence(plan, facts["images"], service, ndvi, ndwi, y)
+        text = N.size_sentence(plan, facts["images"], service, ndvi, ndwi, y,
+                               facts["gsd"])
         outp = P["out_raster"]
         if outp.hasError():
             return
@@ -21210,7 +21224,7 @@ class NAIPImagery(object):
                 "imagery's own is {:g} m), or raise the largest output "
                 "allowed.".format(limit, facts["gsd"]))
         elif size >= 1024 ** 3 or N.seconds_for(
-                plan, facts["images"], service) >= 600:
+                plan, facts["images"], service, facts["gsd"]) >= 600:
             outp.setWarningMessage(text)
 
     def updateMessages(self, parameters):
@@ -21231,7 +21245,7 @@ class NAIPImagery(object):
             if not text:
                 continue
             why = N.check_output(text, what)
-            key = os.path.normcase(
+            key = N.output_key(
                 mahalanobis.resolve_raster_output(text, None))
             if not why and key in named:
                 why = ("The {} and the {} must have names of their "
@@ -21244,6 +21258,9 @@ class NAIPImagery(object):
             P["cell_size"].setErrorMessage(
                 "Give a cell size in meters greater than zero, or leave the "
                 "box empty for the imagery's own cells.")
+        elif v is not None and (P["source"].valueAsText
+                                or N.SOURCE_PC) == N.SOURCE_USGS:
+            P["cell_size"].setErrorMessage(N.own_cells_only())
         v = P["margin"].value
         if v is not None and float(v) < 0:
             P["margin"].setErrorMessage(

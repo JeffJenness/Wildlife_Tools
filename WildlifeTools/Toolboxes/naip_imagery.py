@@ -82,12 +82,14 @@ helpers (the study area, the progress bar, delivery, metadata).
 """
 
 import datetime
+import gc
 import http.client
 import json
 import math
 import os
 import re
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -114,9 +116,14 @@ BANDS = ("Red", "Green", "Blue", "NearInfrared")
 NODATA_INDEX = -9999.0
 DEFAULT_MAX_GB = 5.0
 STRIP_CELLS = 8 * 1024 * 1024          # cells of the output read and written at a time
+MEAN_CELLS = 8 * 1024 * 1024           # cells of the IMAGERY read at a time where the cells written are means
+MEAN_MB = 256                           # GDAL's working memory for one such read (it cuts the read to fit)
 PAGE = 250                              # images asked of the catalog at a time
 MOST_PAGES = 400                        # 100,000 images: far more than any raster that fits a disk
 DIALOG_PAGES = 4                        # what the dialog will wait for
+FIRST_YEAR = 2010                       # the catalog's first year of NAIP (its own record of the collection)
+FEW = 5                                 # images asked for where the question is whether a year has any
+DIALOG_WAIT = 15.0                      # seconds the dialog gives the questions about single years
 TOKEN_SPARE = 5 * 60.0                  # a token with less life left than this is asked for again,
 TOKEN_GAP = 60.0                        # but not more often than this (the service repeats itself: see renewed)
 RATE_PC = 1.4e6                         # output cells a second, measured (four bands, original cells)
@@ -249,11 +256,11 @@ class PlanetaryComputer(object):
             raise NaipError("The Planetary Computer at {} could not be reached ({}). Check the internet "
                             "connection, or try again in a few minutes.".format(host, getattr(e, "reason", e)))
 
-    def search(self, box, year=None, cancelled=None, most_pages=MOST_PAGES, timeout=60):
+    def search(self, box, year=None, cancelled=None, most_pages=MOST_PAGES, timeout=60, limit=PAGE):
         """The images that lie on ``box`` (west, south, east, north in degrees), of one year or of all.
         Returns (images, complete): ``complete`` is False when the catalog had more than ``most_pages``
-        pages and the rest were not asked for."""
-        body = {"collections": ["naip"], "bbox": [float(v) for v in box], "limit": PAGE,
+        pages and the rest were not asked for. ``limit`` is how many images a page holds."""
+        body = {"collections": ["naip"], "bbox": [float(v) for v in box], "limit": int(limit),
                 "fields": {"include": ["id", "bbox", "properties.datetime", "properties.gsd",
                                        "properties.naip:year", "properties.naip:state", "properties.proj:epsg",
                                        "properties.proj:code", "properties.proj:bbox",
@@ -267,16 +274,20 @@ class PlanetaryComputer(object):
                 raise Cancelled()
             try:
                 got = json.loads(self._open(url, json.dumps(body).encode("utf-8"), timeout).decode("utf-8"))
+                if not isinstance(got, dict):                # JSON, but no catalog answer (null, a list)
+                    raise ValueError("not an object")
             except ValueError:
                 raise NaipError("The Planetary Computer's catalog sent an answer that could not be read. Try "
                                 "again in a few minutes.")
-            for item in got.get("features") or []:
-                im = image_from_item(item)
+            feats = got.get("features") if isinstance(got.get("features"), list) else []
+            for item in feats:
+                im = image_from_item(item) if isinstance(item, dict) else None
                 if im is not None and (year is None or im.year == int(year)):
                     images.append(im)
             pages += 1
-            nxt = [ln for ln in got.get("links") or [] if ln.get("rel") == "next"]
-            if not nxt or not (got.get("features") or []):
+            links = got.get("links") if isinstance(got.get("links"), list) else []
+            nxt = [ln for ln in links if isinstance(ln, dict) and ln.get("rel") == "next"]
+            if not nxt or not feats:
                 return images, True
             if pages >= most_pages:
                 return images, False
@@ -326,11 +337,21 @@ class PlanetaryComputer(object):
         length needs several, and the life of one is whatever ``msft:expiry`` says, never a number assumed
         here. A token with under 5 minutes left is asked for again, at most once a minute, and only a token
         other than the one held is a replacement: an ask that brings the same token back changes nothing and
-        nothing is opened again."""
+        nothing is opened again.
+
+        An ask that FAILS while the token held still has time left is not the run's failure (one answer of
+        503 with four minutes left ended a run, the reader of 3 December 2026): the run goes on with the
+        token held, and asks again after the usual gap. The failure is raised when there is no token, or
+        the one held has under half a minute left."""
         now = time.time()
         if self._token is None or (self._expires - now < TOKEN_SPARE and now - self._asked >= TOKEN_GAP):
-            if self._take_token():
-                self._renewed = True
+            try:
+                if self._take_token():
+                    self._renewed = True
+            except NaipError:
+                if self._token is None or self._expires - now < 30.0:
+                    raise
+                self._asked = now
         was, self._renewed = self._renewed, False
         return was
 
@@ -397,6 +418,8 @@ class NationalMap(object):
         return False
 
     def _get(self, url, timeout=None, cancelled=None):
+        if cancelled is not None and cancelled():            # before every request, not only while waiting a turn:
+            raise Cancelled()                                # seven more requests went out after Cancel
         while True:
             left = self.pause - (time.time() - self._last)
             if left <= 0:
@@ -428,12 +451,18 @@ class NationalMap(object):
         except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
             raise NaipError("The National Map's image service could not be reached ({}). Check the internet "
                             "connection, or try again in a few minutes.".format(getattr(e, "reason", e)))
+        if not isinstance(got, dict):                        # JSON, but no catalog answer (null, a list)
+            raise NaipError("The National Map's image service sent an answer that could not be read. Try again "
+                            "in a few minutes.")
         if "error" in got:
+            why = got["error"]
             raise NaipError("The National Map's image service refused the question: {}".format(
-                " ".join(str((got["error"] or {}).get("message") or got["error"]).split())[:300]))
+                " ".join(str((why.get("message") if isinstance(why, dict) else None) or why).split())[:300]))
         rows = []
-        for f in got.get("features") or []:
-            a = f.get("attributes") or {}
+        for f in got.get("features") if isinstance(got.get("features"), list) else []:
+            a = (f.get("attributes") if isinstance(f, dict) else None) or {}
+            if not isinstance(a, dict):
+                continue
             try:
                 year = int(a.get("Year"))
             except (TypeError, ValueError):
@@ -531,6 +560,57 @@ def utm_epsg(lon, lat=None):
     """NAD 83 UTM zone (north) of a longitude: EPSG 26901 to 26923."""
     zone = int(math.floor((float(lon) + 180.0) / 6.0)) + 1
     return 26900 + max(1, min(23, zone))
+
+
+def zone_words(epsg):
+    """The coordinate system of a run in words: "NAD 83 UTM zone 12" for EPSG 26912. NAIP's images are in
+    NAD 83 UTM; an image the catalog gives another code is named by what it is, never by a subtraction."""
+    code = int(epsg)
+    if 26901 <= code <= 26923:
+        return "NAD 83 UTM zone {}".format(code - 26900)
+    if 32601 <= code <= 32660:
+        return "WGS 84 UTM zone {}".format(code - 32600)
+    return "the coordinate system EPSG:{}".format(code)
+
+
+def years_asked(service, box, cancelled=None, timeout=60, known=(), until=None):
+    """{year: a few of its images} for the years with imagery on ``box`` that are not in ``known``, found by
+    asking the catalog about each year BY ITSELF, from this year back to the catalog's first.
+
+    For a study area with more images than the catalog is asked to list (``DIALOG_PAGES`` pages). The list
+    is then cut short, and which years it holds depends on the order the catalog sends them in, so nothing
+    is concluded from a year's absence from it. Before 3 December 2026 the years were taken from the study
+    area's middle point instead, and "Newest" on a study area that two states flew in different years was
+    the year of the state the middle lay in. A question of this kind took about 0.3 seconds on rectangles of
+    0.2, 1 and 3 degrees (measured that day), so all of them take about 5.
+
+    ``until`` is a time (``time.time()``) after which no more is asked and NaipError is raised: the dialog
+    does not wait longer than that."""
+    known = {int(y) for y in known}
+    out = {}
+    for year in range(datetime.date.today().year, FIRST_YEAR - 1, -1):
+        if year in known:
+            continue
+        if cancelled is not None and cancelled():
+            raise Cancelled()
+        if until is not None and time.time() > until:
+            raise NaipError("{} took too long to say which years have NAIP imagery on the study area. The "
+                            "run asks it again.".format(getattr(service, "words", "The catalog")))
+        few, _ = service.search(box, year, cancelled, most_pages=1, timeout=timeout, limit=FEW)
+        if few:
+            out[year] = few
+    return out
+
+
+def years_there(service, box, found, complete, cancelled=None):
+    """The years with imagery on ``box``, newest first. ``found`` is the catalog's list of the images of all
+    years there, and ``complete`` says whether that is the whole list; when it is not, the years the list
+    lacks are asked of the catalog one by one (``years_asked``). So the newest year is the newest on the
+    whole study area, whatever its size."""
+    years = {im.year for im in found}
+    if not complete:
+        years |= set(years_asked(service, box, cancelled, known=years))
+    return sorted(years, reverse=True)
 
 
 def years_of(images):
@@ -636,15 +716,38 @@ def raw_bytes(cells, ndvi=False, ndwi=False):
     return cells * (4 + (4 if ndvi else 0) + (4 if ndwi else 0))
 
 
-def size_sentence(plan, n_images, service, ndvi=False, ndwi=False, year=None):
-    """What a request asks for, in one sentence, for the dialog and the messages."""
-    seconds = seconds_for(plan, n_images, service)
+def cells_read(plan, own=None):
+    """The cells of the imagery a run reads. At the imagery's own cell size those are the plan's cells. At a
+    larger one each cell written is the mean of the imagery's own cells it covers, and every one of those is
+    read: (cell / own) squared of them for each cell written. ``own`` is the imagery's own cell size."""
+    if own and plan.cell >= 1.5 * float(own):
+        return plan.cells * (plan.cell / float(own)) ** 2
+    return float(plan.cells)
+
+
+def own_cells_only(words="USGS The National Map"):
+    """Why the source that sends pictures takes no cell size (the dialog says it and the run says it). It
+    was asked for the value of the imagery's cell nearest to each cell's center, which is a sample of the
+    imagery and no mean; the mean needs the imagery's own cells, and the other source gives those."""
+    return ("{} is read on the imagery's own cells only. Leave the cell size empty, or choose the other "
+            "source, where a larger cell is the mean of the imagery's own cells that it covers.".format(words))
+
+
+def size_sentence(plan, n_images, service, ndvi=False, ndwi=False, year=None, own=None):
+    """What a request asks for, for the dialog and the messages. ``own`` is the imagery's own cell size:
+    where the plan's cells are larger, the words say that every one of the imagery's own cells is read."""
+    seconds = seconds_for(plan, n_images, service, own)
     what = "{} of {}".format("one image" if n_images == 1 else "{} images".format(n0(n_images)), year) \
-        if n_images else "the newest imagery"
-    return ("This request reads {} from {}: {} by {} cells of {:g} m ({} cells), about {} before compression, "
-            "and about {} of reading at the pace measured for this source.".format(
-                what, service.words, n0(plan.cols), n0(plan.rows), plan.cell, n0(plan.cells),
-                size_words(raw_bytes(plan.cells, ndvi, ndwi)), span(seconds)))
+        if n_images else ("the imagery of {}".format(year) if year else "the newest imagery")
+    head = "This request reads {} from {}: {} by {} cells of {:g} m ({} cells), about {} before compression".format(
+        what, service.words, n0(plan.cols), n0(plan.rows), plan.cell, n0(plan.cells),
+        size_words(raw_bytes(plan.cells, ndvi, ndwi)))
+    read = cells_read(plan, None if hasattr(service, "read_tile") else own)
+    if read > plan.cells:
+        return head + (". Each cell is the mean of the imagery's own cells of {:g} m that it covers, and the "
+                       "tool reads every one of those ({} cells): about {} of reading at the pace measured "
+                       "for this source.".format(float(own), n0(int(round(read))), span(seconds)))
+    return head + ", and about {} of reading at the pace measured for this source.".format(span(seconds))
 
 
 def time_sentence(reading, pyramids, copying, indices=()):
@@ -665,11 +768,12 @@ def time_sentence(reading, pyramids, copying, indices=()):
         parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1])
 
 
-def seconds_for(plan, n_images, service):
-    """About how long the reading takes: the cells at the source's pace, and the opening of each image (or,
-    for a service that sends tiles, its catalog's answer)."""
-    extra = 12.0 if hasattr(service, "read_tile") else 2.0 + 0.8 * n_images
-    return max(5.0, plan.cells / float(service.rate) + extra)
+def seconds_for(plan, n_images, service, own=None):
+    """About how long the reading takes: the cells of the imagery that are read (``cells_read``) at the
+    source's pace, and the opening of each image (or, for a service that sends tiles, its catalog's answer)."""
+    tiles = hasattr(service, "read_tile")
+    extra = 12.0 if tiles else 2.0 + 0.8 * n_images
+    return max(5.0, cells_read(plan, None if tiles else own) / float(service.rate) + extra)
 
 
 # ---------------------------------------------------------------------------
@@ -699,6 +803,37 @@ def _box_in(box, epsg_from, epsg_to):
     return (min(xs), min(ys), max(xs), max(ys))
 
 
+class _Reading(object):
+    """Open while imagery is read from another computer through GDAL.
+
+    GDAL prints what it has to say to the standard error stream, and what it says of a request it tries
+    again is the request's whole address, token and all ("HTTP error code: 500 - https://...?sv=...&sig=...
+    Retrying", the reader of 3 December 2026). Nothing is printed while this is open. A failure still
+    raises, and the engine takes the token out of what was raised before anyone sees it.
+
+    GDAL also waits as long as it is told to for a connection that says nothing, and in ArcGIS Pro's Python
+    that is 15 minutes (GDAL_HTTP_TIMEOUT reads 900 in Pro 3.8.1), during which Cancel is not looked at.
+    While this is open a connection is given 20 seconds to be made, and one that brings under 1,000 bytes
+    a second for 30 seconds is given up: the read fails, and the engine looks at Cancel and tries again."""
+    LIMITS = (("GDAL_HTTP_CONNECTTIMEOUT", "20"), ("GDAL_HTTP_LOW_SPEED_TIME", "30"),
+              ("GDAL_HTTP_LOW_SPEED_LIMIT", "1000"))
+
+    def __enter__(self):
+        gdal = _gdal()
+        self._kept = [(k, gdal.GetConfigOption(k)) for k, _v in self.LIMITS]
+        for k, v in self.LIMITS:
+            gdal.SetConfigOption(k, v)
+        gdal.PushErrorHandler("CPLQuietErrorHandler")
+        return self
+
+    def __exit__(self, *_exc):
+        gdal = _gdal()
+        gdal.PopErrorHandler()
+        for k, v in self._kept:
+            gdal.SetConfigOption(k, v)
+        return False
+
+
 class _View(object):
     """One image, opened, and where its cells lie on the plan."""
     __slots__ = ("src", "ds", "direct", "dc", "dr", "w", "h", "masked", "how")
@@ -714,7 +849,8 @@ class Mosaic(object):
       moved     its cells are of the plan's size but lie a part of a cell off the plan's (the images of one
                 year do not always share one grid): its values are copied, each to the nearest cell, which
                 moves them by at most half a cell (``shift`` is the largest move, in cells);
-      average   the plan's cells are larger: each is the mean of the image's cells it covers;
+      average   the plan's cells are larger: each is the mean of the image's OWN cells it covers, every one
+                of them read, each weighted by the share of it that lies under the cell (``_mean``);
       bilinear  the plan's cells are smaller, or the image is of another UTM zone: interpolated.
 
     Nothing in a file is taken to mean "no imagery" but a mask of the file's own: a fourth band is the
@@ -778,7 +914,9 @@ class Mosaic(object):
             v.direct, v.masked, v.dc, v.dr, v.w, v.h = False, False, c0, r0, nc, nr
             v.how = "average" if p.cell >= 1.5 * abs(gt[1]) else "bilinear"
             v.ds = None
-            if nc > 0 and nr > 0:
+            if nc > 0 and nr > 0 and v.how == "average":
+                v.ds = src                                   # read a strip at a time by _mean
+            elif nc > 0 and nr > 0:
                 v.ds = gdal.Warp("", src, options=gdal.WarpOptions(
                     format="VRT", dstSRS="EPSG:{}".format(p.epsg), width=nc, height=nr,
                     outputBounds=(p.x0 + c0 * p.cell, p.y1 - (r0 + nr) * p.cell, p.x0 + (c0 + nc) * p.cell,
@@ -790,13 +928,54 @@ class Mosaic(object):
         self._views[im.id] = v
         return v
 
+    def _mean(self, v, c0, r0, nc, nr):
+        """The means of an image's own cells on ``nc`` by ``nr`` cells of the plan from column ``c0`` and
+        row ``r0``: (values (4, nr, nc), the cells with imagery, the cells that lie WHOLLY on the image).
+
+        The image's own cells are read, all of them (``overviewLevel="NONE"``). Left to itself GDAL reads
+        the reduced copies kept inside the file, and those are no means: at 5 m from 0.6 m the cells came
+        out 4.5 of 255 from the true mean on average and 51 at the most, NDVI 0.024 on average (a 2025 image
+        near Flagstaff, measured 3 December 2026; Jeff's decision B of that day: the original cells are what
+        is read). Read this way the values are the true means, each of the image's cells weighted by the
+        share of it under the cell, to within the rounding to a whole number (compared with means worked
+        out apart from GDAL, cells of 0.9 to 30 m from 0.6 m, corners on and off the image's grid).
+
+        A cell that lies only partly on the image comes back with the mean of that part alone, marked as
+        imagery like any other. So one more cell is asked for on every side, and a cell counts as lying
+        wholly on the image when it and its eight neighbors all hold imagery: where part of a cell is off
+        the image, the neighbor on that side holds none. ``_read`` keeps a part-cell only where no image
+        gives the whole cell. GDAL cuts the read into pieces that fit ``MEAN_MB`` of memory."""
+        gdal = _gdal()
+        p = self.plan
+        x0, y1 = p.x0 + (c0 - 1) * p.cell, p.y1 - (r0 - 1) * p.cell
+        ds = gdal.Warp("", v.src, options=gdal.WarpOptions(
+            format="MEM", dstSRS="EPSG:{}".format(p.epsg), width=nc + 2, height=nr + 2,
+            outputBounds=(x0, y1 - (nr + 2) * p.cell, x0 + (nc + 2) * p.cell, y1),
+            resampleAlg="average", overviewLevel="NONE", warpMemoryLimit=MEAN_MB,
+            srcBands=[1, 2, 3, 4], srcAlpha=False, srcNodata="None", dstAlpha=True))
+        a = None if ds is None else ds.ReadAsArray()
+        ds = None
+        if a is None or a.ndim != 3 or a.shape[0] < 5:
+            return None, None, None
+        has = a[4] > 0
+        whole = np.ones((nr, nc), dtype=bool)
+        for dy in range(3):
+            for dx in range(3):
+                whole &= has[dy:dy + nr, dx:dx + nc]
+        return a[:4, 1:-1, 1:-1], has[1:-1, 1:-1], whole
+
     def read(self, row0, nrows):
         """(values uint8 (4, nrows, columns), cells with imagery bool (nrows, columns)) for rows ``row0`` on."""
+        with _Reading():
+            return self._read(row0, nrows)
+
+    def _read(self, row0, nrows):
         if self.service.renewed():
             self.close()                                     # the paths hold the old token: open again
         p = self.plan
         out = np.zeros((4, nrows, p.cols), dtype=np.uint8)
         valid = np.zeros((nrows, p.cols), dtype=bool)
+        whole = None                                         # where means are laid: the cells that hold a whole cell's
         for im in self.images:
             first, end = self.rows[im.id]
             if end <= row0 or first >= row0 + nrows:
@@ -808,14 +987,32 @@ class Mosaic(object):
                 continue
             where = (c0 - v.dc, r0 - v.dr, c1 - c0, r1 - r0)
             rows, cols = slice(r0 - row0, r1 - row0), slice(c0, c1)
+            full = None
             if v.direct:
                 a = v.ds.ReadAsArray(*where, band_list=[1, 2, 3, 4])
                 m = (v.ds.GetRasterBand(1).GetMaskBand().ReadAsArray(*where) > 0) if v.masked else None
+            elif v.how == "average":
+                a, m, full = self._mean(v, c0, r0, c1 - c0, r1 - r0)
             else:
                 a = v.ds.ReadAsArray(*where)
                 m = None if a is None else a[4] > 0
             if a is None:
                 raise RuntimeError("no cells came from the image {}".format(im.id))
+            if full is not None:
+                # the later image over the earlier, but a cell that lies only partly on an image (the mean
+                # of that part alone) never over a cell that another image gave whole
+                if whole is None:
+                    whole = valid.copy()
+                known = whole[rows, cols]
+                take = full | (m & ~known)
+                if take.any():
+                    part = out[:, rows, cols]
+                    part[:, take] = a[:, take]
+                    valid[rows, cols] |= take
+                known |= full
+                continue
+            if whole is not None:
+                whole[rows, cols] |= True if m is None else m
             if m is None:
                 out[:, rows, cols] = a[:4]
                 valid[rows, cols] = True
@@ -993,6 +1190,17 @@ def strip_rows(plan, tile=None):
     return max(256, min(plan.rows, (rows // 512) * 512 or 256))
 
 
+def mean_rows(plan, images):
+    """Where the cells written are means of the imagery's own cells: the rows of the plan to read at a time,
+    as many as take about ``MEAN_CELLS`` cells of the imagery (one row at the least). None where the cells
+    are not means. A strip is still what is WRITTEN at a time (whole blocks of the GeoTIFF); but a strip of
+    means read in one piece could be minutes of reading without a look at Cancel or a word of progress."""
+    own = min([im.gsd for im in images or () if getattr(im, "gsd", None)] or [plan.cell])
+    if plan.cell < 1.5 * own:
+        return None
+    return max(1, int(MEAN_CELLS // max(plan.cols * (plan.cell / own) ** 2, 1.0)))
+
+
 def build(image_path, plan, service, images=None, clip_wkbs=None, margin=0.0, ndvi_path=None, ndwi_path=None,
           step=None, cancelled=None, pace=None):
     """Reads the imagery of ``plan`` from ``service`` and writes the GeoTIFF ``image_path`` (four bands and
@@ -1022,8 +1230,17 @@ def build(image_path, plan, service, images=None, clip_wkbs=None, margin=0.0, nd
         ndvi_stats, ndwi_stats = _IndexStats(), _IndexStats()
         per = strip_rows(plan, service.tile if tiles else None)
         n_strips = int(math.ceil(plan.rows / float(per)))
+        part = None if tiles else mean_rows(plan, images)
         wanted = with_imagery = 0
         began = time.time()
+
+        def tick(rows_done):                                 # progress by rows, where a strip is many reads
+            if step is not None:
+                spent = time.time() - began
+                left = spent / max(rows_done, 1) * (plan.rows - rows_done)
+                step(rows_done, plan.rows, "Reading the imagery: {} of {} rows{}".format(
+                    n0(rows_done), n0(plan.rows),
+                    "" if rows_done >= plan.rows or spent < 10 else ", about {} left".format(span(left))))
         for s in range(n_strips):
             if cancelled is not None and cancelled():
                 raise Cancelled()
@@ -1035,6 +1252,8 @@ def build(image_path, plan, service, images=None, clip_wkbs=None, margin=0.0, nd
                 valid = np.zeros((nrows, plan.cols), dtype=bool)
             elif tiles:
                 values, valid = _read_tiles(service, plan, row0, nrows, inside, cancelled)
+            elif part:
+                values, valid = _read_parts(layers, row0, nrows, part, inside, service, cancelled, tick)
             else:
                 values, valid = _read_layers(layers, row0, nrows, service, cancelled)
             n_in = int(inside.sum()) if inside is not None else nrows * plan.cols
@@ -1057,7 +1276,9 @@ def build(image_path, plan, service, images=None, clip_wkbs=None, margin=0.0, nd
                 wdx.GetRasterBand(1).WriteArray(a, 0, row0)
                 ndwi_stats.add(a[ok])
             values = valid = inside = None
-            if step is not None:
+            if part:
+                tick(row0 + nrows)
+            elif step is not None:
                 done = s + 1
                 left = (time.time() - began) / done * (n_strips - done)
                 step(done, n_strips, "Reading the imagery: {} of {} strips{}".format(
@@ -1081,8 +1302,16 @@ def build(image_path, plan, service, images=None, clip_wkbs=None, margin=0.0, nd
                 "stats": stats, "ndvi_stats": ndvi_result, "ndwi_stats": ndwi_result, "seconds": seconds,
                 "methods": sorted(set(layers.methods.values())) if layers is not None else ["own"],
                 "shift": (layers.shift * plan.cell) if layers is not None else 0.0}
-    except BaseException:
+    except BaseException as e:
         out = mask = idx = wdx = None
+        # A write that GDAL refuses (a full disk) raises from inside GDAL's own functions, and the frames of
+        # the traceback then hold the open files: Windows deletes no file that is open, and the part
+        # written stayed behind (the reader of 3 December 2026). The frames are emptied first.
+        try:
+            traceback.clear_frames(e.__traceback__)
+        except Exception:                                    # noqa: BLE001
+            pass
+        gc.collect()
         for path in made:
             remove_tiff(path)
         raise
@@ -1108,6 +1337,22 @@ def _read_layers(layers, row0, nrows, service, cancelled):
     raise NaipError("Reading the imagery from {} broke off three times at the same place ({}). Check the "
                     "internet connection, or try again in a few minutes.".format(
                         service.words, " ".join(str(last).split())[:300]))
+
+
+def _read_parts(layers, row0, nrows, part, inside, service, cancelled, tick=None):
+    """A strip whose cells are means, read ``part`` rows at a time (``mean_rows``). Rows that lie wholly
+    outside the study area's polygons are not read."""
+    values = np.zeros((4, nrows, layers.plan.cols), dtype=np.uint8)
+    valid = np.zeros((nrows, layers.plan.cols), dtype=bool)
+    for r in range(0, nrows, part):
+        n = min(part, nrows - r)
+        if inside is None or inside[r:r + n].any():
+            values[:, r:r + n], valid[r:r + n] = _read_layers(layers, row0 + r, n, service, cancelled)
+        elif cancelled is not None and cancelled():
+            raise Cancelled()
+        if tick is not None and r + n < nrows:
+            tick(row0 + r + n)
+    return values, valid
 
 
 def _read_tiles(service, plan, row0, nrows, inside, cancelled):
@@ -1186,12 +1431,22 @@ def study_area(layer=None, extent=None, most=None):
 
 def _straightened(g, step=None):
     """``g`` with its true curves replaced by straight pieces, and with vertices added along long straight
-    edges so that they stay in place when the shape is projected."""
+    edges so that they stay in place when the shape is projected.
+
+    ``step``, in the shape's own units, is the size of the cells the shape will be burned into. A curve is
+    then followed with pieces of that length, which wildlife_geom keeps within a twentieth of it of the
+    curve. Pieces of 1/500 of the shape's extent, used for every shape before, left a buffer circle of 5 km
+    up to 0.99 m inside its curve: three cells of 0.3 m (the reader of 3 December 2026). The floor of
+    1/100,000 of the shape's length keeps a shape that has long straight sides besides its curves from
+    being cut into millions of pieces."""
     try:
         if g.type in ("polygon", "polyline"):
             ext = g.extent
-            size = step or max(ext.width, ext.height) / 500.0
-            if size > 0 and (getattr(g, "hasCurves", False) or g.pointCount < 400):
+            size = max(ext.width, ext.height) / 500.0
+            curved = bool(getattr(g, "hasCurves", False))
+            if curved and step and step > 0:
+                size = min(size, max(float(step), g.length / 100000.0))
+            if size > 0 and (curved or g.pointCount < 400):
                 import wildlife_geom as _wg
                 return _wg.densify_curves(g, size)
     except Exception:                                        # noqa: BLE001
@@ -1199,14 +1454,28 @@ def _straightened(g, step=None):
     return g
 
 
-def _projected(geoms, epsg):
+def _own_units(sr, meters):
+    """``meters`` in the units of the coordinate system ``sr``: degrees for latitude and longitude."""
+    try:
+        if sr.type == "Geographic":
+            return meters / 111320.0
+        if sr.type == "Projected" and sr.metersPerUnit:
+            return meters / float(sr.metersPerUnit)
+    except Exception:                                        # noqa: BLE001
+        pass
+    return meters
+
+
+def _projected(geoms, epsg, cell=None):
+    """The shapes in the coordinate system ``epsg``. ``cell``, in meters, is the size of the cells the
+    shapes will be burned into: their curves are then followed closer than a cell (see ``_straightened``)."""
     import arcpy
     import clip_tools
 
     target = arcpy.SpatialReference(int(epsg))
     out = []
     for g in geoms:
-        g = _straightened(g)
+        g = _straightened(g, _own_units(g.spatialReference, float(cell)) if cell else None)
         sr = g.spatialReference
         if sr is not None and getattr(sr, "name", "") not in ("", "Unknown") and sr.factoryCode != int(epsg):
             g = clip_tools.project_geometry(g, target)
@@ -1261,7 +1530,9 @@ def years_known(box, source=SOURCE_PC):
 def years_at(box, source=SOURCE_PC, timeout=12):
     """What the dialog offers: {year: {"images", "gsd", "days", "share"}} for the imagery on ``box``
     (degrees). Asked of the catalog once for a rectangle and kept for half an hour. For a rectangle of
-    very many images the catalog is asked about the rectangle's middle only ("share" is then None)."""
+    more images than the dialog waits for a list of, the years are asked of the catalog one by one
+    (``years_asked``): the years are then those of the whole rectangle still, but a year's images are not
+    counted ("images" is 0) and how much it covers is not known ("share" is None)."""
     key = _years_key(box, source)
     kept = _YEARS.get(key)
     if kept and time.time() - kept[0] < _YEARS_KEPT:
@@ -1298,14 +1569,16 @@ def _ask_years(box, source, timeout):
     else:
         pc = PlanetaryComputer()
         images, complete = pc.search(box, most_pages=DIALOG_PAGES, timeout=timeout)
+        out = years_of(images)
         if complete:
-            out = years_of(images)
             for y, share in shares(images, box).items():
                 out[y]["share"] = share
         else:
-            x, y = (box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0
-            images, _ = pc.search((x - 1e-4, y - 1e-4, x + 1e-4, y + 1e-4), most_pages=1, timeout=timeout)
-            out = years_of(images)
+            asked = years_asked(pc, box, timeout=timeout, known=set(out), until=time.time() + DIALOG_WAIT)
+            for few in asked.values():
+                out.update(years_of(few))
+            for facts in out.values():
+                facts["images"] = 0                          # the list was cut short: not counted
     return out
 
 
@@ -1330,7 +1603,7 @@ def dialog_plan(geoms, margin, box, facts, cell=None):
     cell = float(cell) if cell not in (None, "") and float(cell) > 0 else own
     try:
         epsg, snap = zone_and_snap(facts.get("grid") or [], (box[0] + box[2]) / 2.0, own)
-        xmin, ymin, xmax, ymax = box_of(_projected(geoms, epsg))
+        xmin, ymin, xmax, ymax = box_of(_projected(geoms, epsg, cell))
         m = max(0.0, float(margin or 0.0))
         plan = plan_for((xmin - m, ymin - m, xmax + m, ymax + m), epsg, cell,
                         snap if abs(cell - own) < 1e-9 else None)
@@ -1341,8 +1614,30 @@ def dialog_plan(geoms, margin, box, facts, cell=None):
     return rough_plan(box, cell)
 
 
+_KINDS = {"FeatureClass": "a feature class", "FeatureDataset": "a feature dataset", "Table": "a table",
+          "MosaicDataset": "a mosaic dataset", "RelationshipClass": "a relationship class"}
+
+
+def output_key(path):
+    """One spelling of a place on disk, to tell whether two outputs are the same file. Capitals and the
+    direction of the separators were all that was levelled before, so folder\\.\\same.tif passed as another
+    file than folder\\same.tif, and the NDVI took the image's place (the reader of 3 December 2026)."""
+    p = str(path or "").strip().rstrip("\\/")
+    try:
+        p = os.path.abspath(p)
+    except (OSError, ValueError):
+        pass
+    return os.path.normcase(os.path.normpath(p))
+
+
 def check_output(path, what="output raster"):
-    """Why ``path`` cannot be written as a raster, or None."""
+    """Why ``path`` cannot be written as a raster, or None.
+
+    The dialog asks this as well as the run, and it matters that it does. When existing datasets may be
+    replaced, ArcGIS DELETES what an output parameter names before the tool's own code runs, and for an
+    output raster given as a geodatabase itself that is the whole geodatabase (measured in Pro 3.8.1 on
+    3 December 2026 with a toolbox that has no code of its own). Only an error set in the dialog stops it.
+    Everything a file geodatabase would refuse at the very end, after all the reading, is refused here too."""
     import mahalanobis as _mh
 
     p = str(path or "").strip().rstrip("\\/")
@@ -1351,6 +1646,34 @@ def check_output(path, what="output raster"):
     if _mh.is_memory_workspace(p):
         return "A raster cannot be written to the memory workspace. Choose a folder or a file geodatabase."
     if _mh.in_gdb_container(p):
+        end = _mh.container_end(p)
+        gdb, inside = p[:end], [s for s in re.split(r"[\\/]+", p[end:]) if s]
+        if not inside:
+            return ("{} is a geodatabase, not a raster in one. Give the {} a name of its own inside the "
+                    "geodatabase.".format(p, what))
+        if gdb.lower().endswith(".gdb"):
+            if len(inside) > 1:
+                return ("A raster cannot be written inside a feature dataset ({}). Give the {} a name directly "
+                        "inside the geodatabase.".format(inside[0], what))
+            name = inside[0]
+            if "." in name:
+                return ("In a geodatabase a raster's name has no extension: {} cannot be written. Take the "
+                        "extension off, or choose a folder.".format(name))
+            try:
+                import arcpy
+                if os.path.isdir(gdb):
+                    good = arcpy.ValidateTableName(name, gdb)
+                    if good != name:
+                        return ("{} is not a name a geodatabase allows for a raster. A name begins with a letter "
+                                "and holds letters, digits and underscores, and is no word of SQL. ArcGIS "
+                                "suggests {}.".format(name, good))
+                    if arcpy.Exists(p):
+                        kind = arcpy.Describe(p).dataType
+                        if kind != "RasterDataset":
+                            return ("{} exists already and is not a raster: it is {}. Give the {} another "
+                                    "name.".format(p, _KINDS.get(kind, kind), what))
+            except Exception:                                # noqa: BLE001
+                pass
         return None
     folder = os.path.dirname(p)
     if folder and not os.path.isdir(folder):
@@ -1392,9 +1715,8 @@ def _part(final):
 
     tag = uuid.uuid4().hex[:8]
     if _mh.in_gdb_container(final):
-        low = final.lower().replace("/", "\\")
-        cut = max(low.rfind(".gdb\\"), low.rfind(".sde\\"))
-        folder = os.path.dirname(final[:cut + 4]) if cut > 0 else ""
+        end = _mh.container_end(final)                       # never a position from a lower-cased copy
+        folder = os.path.dirname(final[:end]) if end > 0 else ""
         if not folder or not os.path.isdir(folder) or not os.access(folder, os.W_OK):
             import arcpy
             folder = arcpy.env.scratchFolder
@@ -1416,7 +1738,11 @@ def _deliver(part, final, messages):
         arcpy.management.Delete(final)                       # only now, when its replacement is complete
     if _mh.in_gdb_container(final):
         before = arcpy.env.pyramid
+        squeeze = arcpy.env.compression
         arcpy.env.pyramid = "NONE"
+        # LZ77 loses nothing. A Compression environment of JPEG or JPEG 2000 changed the cells' values in
+        # the geodatabase's copy (the reader of 3 December 2026): the copy is not left to the environment.
+        arcpy.env.compression = "LZ77"
         began = time.time()
         try:
             with _mh.neutral_grid_env():
@@ -1426,6 +1752,10 @@ def _deliver(part, final, messages):
             raise
         finally:
             arcpy.env.pyramid = before
+            try:
+                arcpy.env.compression = squeeze
+            except Exception:                                # noqa: BLE001
+                pass
             remove_tiff(part)
         copying = time.time() - began
     else:
@@ -1477,8 +1807,13 @@ def _run(out_raster, study_area_layer=None, extent=None, year=None, source=None,
         if why:
             raise NaipError(why)
         finals[key] = _mh.resolve_raster_output(str(path).strip(), messages)
-    if len({os.path.normcase(p) for p in finals.values()}) != len(finals):
+    if len({output_key(p) for p in finals.values()}) != len(finals):
         raise NaipError("The output raster and the index rasters must have names of their own.")
+    if not arcpy.env.overwriteOutput:                        # said now, not after all the reading
+        for final in finals.values():
+            if arcpy.Exists(final):
+                raise NaipError("{} exists already, and the geoprocessing options do not allow existing "
+                                "datasets to be replaced. Nothing was read.".format(final))
     margin = float(margin or 0.0)
     if margin < 0:
         raise NaipError("The distance to add around the study area cannot be negative.")
@@ -1487,6 +1822,8 @@ def _run(out_raster, study_area_layer=None, extent=None, year=None, source=None,
         raise NaipError("The cell size must be greater than zero.")
     service = service or source_for(source)
     tiles = hasattr(service, "read_tile")
+    if tiles and cell_size not in (None, ""):
+        raise NaipError(own_cells_only(service.words))
 
     _mh.begin_phases([("Finding the imagery...", 2), ("Reading the imagery...", 88),
                       ("Writing the rasters...", 10)])
@@ -1526,24 +1863,19 @@ def _run(out_raster, study_area_layer=None, extent=None, year=None, source=None,
         else:
             if newest:
                 found, complete = service.search(box, cancelled=cancelled, most_pages=DIALOG_PAGES)
-                if not complete:
-                    x, y = (box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0
-                    found, _ = service.search((x - 1e-4, y - 1e-4, x + 1e-4, y + 1e-4), cancelled=cancelled,
-                                              most_pages=1)
-                    complete = False
-                if not found:
+                have = years_there(service, box, found, complete, cancelled)
+                if not have:
                     raise NaipError("{} has no NAIP imagery on the study area.{}".format(
                         service.words, getattr(service, "covers", "")))
-                the_year = max(im.year for im in found)
+                the_year = have[0]                           # the newest on the whole study area
                 images = [im for im in found if im.year == the_year] if complete else \
                     service.search(box, the_year, cancelled)[0]
-                have = sorted({im.year for im in found}, reverse=True)
             else:
                 the_year = int(asked)
                 images, _ = service.search(box, the_year, cancelled)
                 if not images:
                     found, complete = service.search(box, cancelled=cancelled, most_pages=DIALOG_PAGES)
-                    have = sorted({im.year for im in found}, reverse=True)
+                    have = years_there(service, box, found, complete, cancelled)
                     raise NaipError("There is no NAIP imagery of {} on the study area{}".format(
                         the_year, ". The years with imagery there: {}.".format(", ".join(str(y) for y in have))
                         if have else ": {} has none there of any year.".format(service.words)))
@@ -1562,7 +1894,7 @@ def _run(out_raster, study_area_layer=None, extent=None, year=None, source=None,
 
         # -- on which cells ------------------------------------------------
         cell = float(cell_size) if cell_size not in (None, "") else own_cell
-        shapes = _projected(geoms, epsg)
+        shapes = _projected(geoms, epsg, cell)
         xmin, ymin, xmax, ymax = box_of(shapes)
         box_m = (xmin - margin, ymin - margin, xmax + margin, ymax + margin)
         if box_m[2] - box_m[0] < cell or box_m[3] - box_m[1] < cell:
@@ -1571,12 +1903,13 @@ def _run(out_raster, study_area_layer=None, extent=None, year=None, source=None,
         plan = plan_for(box_m, epsg, cell, snap if abs(cell - own_cell) < 1e-9 else None)
         clip = polygons and clip_to_polygons is not False
         size = raw_bytes(plan.cells, "ndvi" in finals, "ndwi" in finals)
-        say(size_sentence(plan, n_images, service, "ndvi" in finals, "ndwi" in finals, the_year))
+        say(size_sentence(plan, n_images, service, "ndvi" in finals, "ndwi" in finals, the_year, own_cell))
         if size > limit * 1024 ** 3:
             raise NaipError(
                 "That is more than the largest output allowed ({:g} GB), so nothing was read. Make the study "
-                "area smaller, give a larger cell size (the imagery's own is {:g} m), or raise the largest "
-                "output allowed.".format(limit, own_cell))
+                "area smaller, {}or raise the largest output allowed.".format(
+                    limit, "" if tiles else
+                    "give a larger cell size (the imagery's own is {:g} m), ".format(own_cell)))
         if cell < own_cell - 1e-9:
             warn("The cell size asked for ({:g} m) is finer than the imagery's own ({:g} m): the cells are "
                  "interpolated, and hold no more detail than the imagery has.".format(cell, own_cell))
@@ -1623,9 +1956,9 @@ def _run(out_raster, study_area_layer=None, extent=None, year=None, source=None,
                     "zones": sorted({im.epsg for im in images}) or [epsg],
                     "bytes": sum(_size_on_disk(p) for p in finals.values())})
         say("Wrote {}: NAIP imagery of {}{}, four bands (red, green, blue, near infrared), {} by {} cells of "
-            "{:g} m in NAD 83 UTM zone {}, {}.".format(
+            "{:g} m in {}, {}.".format(
                 finals["image"], the_year, _days_words(days), n0(plan.cols), n0(plan.rows), plan.cell,
-                epsg - 26900, size_words(_size_on_disk(finals["image"]))))
+                zone_words(epsg), size_words(_size_on_disk(finals["image"]))))
         for key, name in (("ndvi", "NDVI"), ("ndwi", "NDWI")):
             if key in finals:
                 say("Wrote {}: {}.".format(finals[key], name))
@@ -1642,12 +1975,13 @@ def _run(out_raster, study_area_layer=None, extent=None, year=None, source=None,
                 reasons.append("a cell size other than the imagery's own ({:g} m) was asked for".format(own_cell))
             if len(got["zones"]) > 1:
                 reasons.append("the study area lies on images of two UTM zones, and those of the other zone "
-                               "are brought to the cells of zone {}".format(epsg - 26900))
+                               "are brought to the cells of {}".format(zone_words(epsg)))
             if not reasons:
                 reasons.append("the images of this year are not all of one cell size, and all are brought to "
                                "the finest ({:g} m)".format(own_cell))
             say("Some or all of the cells were resampled ({}): {}.".format(" and ".join(
-                {"average": "each the mean of the imagery's cells it covers", "bilinear": "interpolated"}[m]
+                {"average": "each the mean of the imagery's own cells it covers, every one of them read",
+                 "bilinear": "interpolated"}[m]
                 for m in how), "; ".join(reasons)))
         else:
             say("The cells are the imagery's own: nothing was resampled.")
@@ -1698,13 +2032,15 @@ def metadata_parts(out, which="image"):
     """Title, tags, summary, description, credits and use limitations of one output of a run."""
     today = datetime.date.today().strftime("%d %B %Y").lstrip("0")
     para = lambda head, text: "<p><b>{}</b> {}</p>".format(G.html_text(head), G.html_text(text))    # noqa: E731
-    made = ("NAIP imagery of {}{} for {}, read from {} on {}: {} by {} cells of {:g} m in NAD 83 UTM zone {}. "
+    made = ("NAIP imagery of {}{} for {}, read from {} on {}: {} by {} cells of {:g} m in {}. "
             "{}{}{}".format(
                 out["year"], _days_words(out["days"]), out.get("area_words") or "the study area",
-                out["source_words"], today, n0(out["cols"]), n0(out["rows"]), out["cell"], out["epsg"] - 26900,
+                out["source_words"], today, n0(out["cols"]), n0(out["rows"]), out["cell"], zone_words(out["epsg"]),
                 "The cells are the imagery's own. " if abs(out["cell"] - out["own_cell"]) < 1e-9
                 and set(out["methods"]) <= {"own", "moved"}
-                else "The cells were resampled from the imagery's own of {:g} m. ".format(out["own_cell"]),
+                else ("Each cell is the mean of the imagery's own cells of {:g} m that it covers. "
+                      if out["cell"] >= 1.5 * out["own_cell"] and "average" in out["methods"]
+                      else "The cells were resampled from the imagery's own of {:g} m. ").format(out["own_cell"]),
                 "Cells outside the study area's polygons are NoData. " if out["clip"] else "",
                 "{} of the study area has no imagery of that year and is NoData. ".format(
                     "{:.1f}%".format(100.0 * (out["wanted"] - out["with_imagery"]) / max(out["wanted"], 1)))

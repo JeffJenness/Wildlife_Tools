@@ -1,7 +1,7 @@
 {
   "GBIF occurrence API (OpenAPI)": {
-    "seen": "2026-11-17",
-    "sha256": "c33aa8e48d9a0377750403a2338c40c8205d266ee0b43c692a8f30a5b2cccc7e",
+    "seen": "2026-12-03",
+    "sha256": "8fd93aed904888b7b404b33a8e69978a7d54bc5ce1466e6758d789c6b6203d1e",
     "url": "https://techdocs.gbif.org/openapi/occurrence.json"
   },
   "Movebank REST API (movebank-api.md on GitHub)": {

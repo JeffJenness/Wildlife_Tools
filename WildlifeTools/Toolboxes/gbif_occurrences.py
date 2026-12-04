@@ -141,8 +141,9 @@ FIELDS = [
      "Reproductive condition of the organism, where the publisher recorded it."),
     ("behavior", "Behavior", "T", 255, "behavior", "behavior",
      "Behavior of the organism when recorded, where the publisher recorded it."),
-    ("occurrenceStatus", "Present or absent", "T", 20, "occurrenceStatus", "occurrenceStatus",
-     "PRESENT, or ABSENT for a record of a species looked for and not found."),
+    ("occurrenceStatus", "Detected or not detected", "T", 20, "occurrenceStatus", "occurrenceStatus",
+     "DETECTED, or NOT_DETECTED for a record of a species looked for and not found. GBIF wrote PRESENT and "
+     "ABSENT here until late 2026, so a table made before then holds those words."),
     ("basisOfRecord", "Basis of record", "T", 40, "basisOfRecord", "basisOfRecord",
      "The kind of record: an observation, a preserved specimen, a material sample, a fossil, a living specimen."),
     ("establishmentMeans", "Establishment means", "T", 60, "establishmentMeans", "establishmentMeans",
@@ -635,7 +636,7 @@ class GbifFilter(object):
         if self.exclude_centroids:
             c.append({"type": "isNull", "parameter": "DISTANCE_FROM_CENTROID_IN_METERS"})
         if self.present_only:
-            c.append(eq("OCCURRENCE_STATUS", "PRESENT"))
+            c.append(eq("OCCURRENCE_STATUS", "DETECTED"))    # GBIF's word since late 2026 (was PRESENT)
         if self.max_uncertainty_m is not None:
             c.append(eq("COORDINATE_UNCERTAINTY_IN_METERS", _num(self.max_uncertainty_m),
                         "lessThanOrEquals"))

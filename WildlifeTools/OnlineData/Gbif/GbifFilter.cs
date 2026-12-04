@@ -385,7 +385,8 @@ namespace WildlifeTools.OnlineData.Gbif
             }
             if (PresentOnly)
             {
-                clauses.Add(x => WriteEquals(x, "OCCURRENCE_STATUS", "PRESENT"));
+                // GBIF's word since late 2026; it wrote PRESENT before, and still takes it.
+                clauses.Add(x => WriteEquals(x, "OCCURRENCE_STATUS", "DETECTED"));
             }
             if (MaxCoordinateUncertaintyMeters.HasValue)
             {

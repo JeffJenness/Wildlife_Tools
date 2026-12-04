@@ -1722,6 +1722,57 @@ def missing_geodatabase(path, running=False):
             "unless the geodatabase is there when the tool runs.".format(gdb))
 
 
+def container_as_dataset(path):
+    """A sentence when an OUTPUT DATASET is given as a geodatabase ITSELF, as
+    a database connection itself, or as a feature dataset that is there
+    already; else None. For a tool's ``updateMessages``, as an ERROR, and it
+    matters that it is said THERE.
+
+    Measured in ArcGIS Pro 3.8.1 on 3 December 2026 with tools that have no
+    code of their own. When existing datasets may be replaced, ArcGIS
+    removes what an output parameter names BEFORE the tool's own code runs.
+    For an output RASTER or FILE given ``Data.gdb`` that is the WHOLE
+    geodatabase. Only an error set in the dialog code stops it; it stops a
+    script's call as well. (An output feature class or table given
+    ``Data.gdb`` never arrives as such: ArcGIS has renamed it ``Data.shp``
+    or ``Data.dbf``, beside the geodatabase, before any of the tool's code
+    sees it, and removes nothing.) A FEATURE DATASET that is there is left
+    alone by ArcGIS and reaches the tool's code as its "output", where a
+    tool that clears the way for its output would delete the feature
+    dataset and every feature class in it.
+
+    Jeff, 3 December 2026: "we shouldn't accept a geodatabase itself as the
+    output dataset." Told by the path for the geodatabase and the
+    connection (one that is not there is no name for a dataset either); a
+    feature dataset is asked of a file geodatabase that is there. Nothing
+    is said of the memory workspace, of a path with a model's variable, of
+    a folder merely named like a geodatabase, or of a dataset's own name
+    inside a geodatabase."""
+    s = str(path or "").strip().strip("'\"").replace("/", "\\").rstrip("\\")
+    if not s or has_model_variable(s) or is_memory_workspace(s):
+        return None
+    end = container_end(s)
+    if end < 0:
+        return None
+    file_gdb = s[:end].lower().endswith(".gdb")
+    if end >= len(s):
+        return ("{} is {} itself, not the name of a dataset in it. Give the "
+                "output a name of its own inside the geodatabase.".format(
+                    s, "a geodatabase" if file_gdb
+                    else "a database connection"))
+    inside = s[end:].strip("\\")
+    if file_gdb and inside and "\\" not in inside:
+        try:
+            if (os.path.isdir(s[:end]) and arcpy.Exists(s)
+                    and arcpy.Describe(s).dataType == "FeatureDataset"):
+                return ("{} is a feature dataset that is there already, not "
+                        "the name of an output. Give the output a name of "
+                        "its own.".format(s))
+        except Exception:
+            pass
+    return None
+
+
 def drop_placeholder_field(table, is_dbf=True, adding=()):
     """Takes ArcGIS's own column ``Field1`` out of a new dBASE table.
 

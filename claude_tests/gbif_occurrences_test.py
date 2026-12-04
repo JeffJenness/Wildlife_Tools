@@ -136,7 +136,7 @@ def record(i, lat=35.2, lon=-111.6, ds=DS1, **over):
          "class": "Mammalia", "order": "Artiodactyla", "family": "Antilocapridae", "genus": "Antilocapra",
          "taxonKey": 2440902, "speciesKey": 2440902, "eventDate": "2023-06-14T09:12:00", "year": 2023, "month": 6,
          "day": 14, "decimalLatitude": lat, "decimalLongitude": lon, "coordinateUncertaintyInMeters": 25.0,
-         "elevation": 2100.5, "individualCount": 2, "basisOfRecord": "HUMAN_OBSERVATION", "occurrenceStatus": "PRESENT",
+         "elevation": 2100.5, "individualCount": 2, "basisOfRecord": "HUMAN_OBSERVATION", "occurrenceStatus": "DETECTED",
          "countryCode": "US", "stateProvince": "Arizona", "county": "Coconino", "locality": "north of Flagstaff",
          "recordedBy": "Maria Lopez|J. Smith", "identifiedBy": "Maria Lopez", "license": "CC_BY_NC_4_0",
          "datasetName": "the record's own name for its source", "iucnRedListCategory": "LC",
@@ -402,7 +402,7 @@ want = [{"type": "equals", "key": "HAS_COORDINATE", "value": "true"}, {"type": "
         {"type": "equals", "key": "HAS_GEOSPATIAL_ISSUE", "value": "false"},
         {"type": "not", "predicate": {"type": "in", "key": "DATASET_KEY", "values": [DS2]}},
         {"type": "isNull", "parameter": "DISTANCE_FROM_CENTROID_IN_METERS"},
-        {"type": "equals", "key": "OCCURRENCE_STATUS", "value": "PRESENT"},
+        {"type": "equals", "key": "OCCURRENCE_STATUS", "value": "DETECTED"},
         {"type": "lessThanOrEquals", "key": "COORDINATE_UNCERTAINTY_IN_METERS", "value": "100"},
         {"type": "equals", "key": "MEDIA_TYPE", "value": "StillImage"}]
 check("filter: every other choice, each as GBIF's condition, all joined by 'and'",
