@@ -538,8 +538,9 @@ check("raster: in Web Mercator, on the services' own 30-unit grid", d.spatialRef
 bundle = portal.queued[0] if portal.queued else None
 form = bundle.form() if bundle else {}
 body = json.loads(form.get("products", ["{}"])[0])
-check("bundles: one request, as the portal's own viewer sends it, with the address to mail the link to",
-      len(portal.queued) == 1 and form.get("email") == [EMAIL] and form.get("request_origin") == ["'viewer'"]
+check("bundles: one request, in the form of the portal's own viewer, its origin 'External' as the portal asked, "
+      "with the address to mail the link to",
+      len(portal.queued) == 1 and form.get("email") == [EMAIL] and form.get("request_origin") == ["'External'"]
       and bundle.headers.get("referer") == B.PORTAL + "viewer/" and body["download_type"] == "mapping_products"
       and body["projection"] == "UTM", (form.get("email"), bundle and bundle.headers))
 check("bundles: an ordinary fire by its map ID, a non-standard one by its file; every product of the program, and the two images",

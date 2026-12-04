@@ -1229,6 +1229,44 @@ got = N.run(os.path.join(folder, "fine.tif"), extent=arcpy.Extent(XA + 100, Y0 +
             year="2023", service=every, cell_size=0.5, messages=msgs)
 check("a cell size finer than the imagery's: done, with a warning that it adds no detail",
       got["cols"] == 120 and "finer than the imagery's own" in msgs.all("warning"), msgs.all("warning"))
+
+# the dialog's count of cells is the run's, and a run says where its time went
+folder5 = run_dir("same_cells")
+
+
+def same_cells(label, name, year=2023, cell=None, margin=0.0, layer=None, extent=None):
+    got_ = N.run(os.path.join(folder5, name), study_area_layer=layer, extent=extent, year=str(year), service=every,
+                 cell_size=cell, margin=margin)
+    geoms_, _all = N.study_area(layer, extent)
+    box_ = N.lonlat_box(geoms_, margin)
+    facts_ = N.years_of(every.search(box_)[0])[year]
+    p_ = N.dialog_plan(geoms_, margin, box_, facts_, cell)
+    r_ = N.rough_plan(box_, cell or facts_["gsd"])
+    gt_ = gdal.Open(os.path.join(folder5, name)).GetGeoTransform()
+    check("the dialog's count of cells is the run's: " + label,
+          (p_.epsg, p_.cols, p_.rows) == (got_["epsg"], got_["cols"], got_["rows"])
+          and abs(p_.x0 - gt_[0]) < 1e-6 and abs(p_.y1 - gt_[3]) < 1e-6,
+          ((p_.epsg, p_.cols, p_.rows, p_.x0, p_.y1), (got_["epsg"], got_["cols"], got_["rows"], gt_[0], gt_[3])))
+    return got_, (r_.cols, r_.rows) != (got_["cols"], got_["rows"])
+
+
+got, rough_off = same_cells("a rectangle in degrees", "degrees.tif", extent=arcpy.Extent(w, s, e, n))
+check("... where the rough count from degrees was not the run's (what the dialog showed before)", rough_off)
+check("a run gives the time of its parts", sorted(got["times"]) == ["copying", "pyramids", "reading"]
+      and got["times"]["copying"] == 0.0 and got["times"]["pyramids"] >= 0.0 and got["times"]["reading"] > 0.0, got["times"])
+same_cells("a rectangle on two UTM zones", "zones.tif", extent=zone_box)
+same_cells("a polygon with a distance added around it", "tri25.tif", layer=tri_fc, margin=25)
+same_cells("another cell size", "coarse.tif", layer=tri_fc, cell=5)
+check("the dialog's count with nothing known of the images' grid: still a plan, in the zone of the middle",
+      N.dialog_plan(N.study_area(tri_fc)[0], 0.0, N.lonlat_box(N.study_area(tri_fc)[0]), {"gsd": 1.0}).epsg == 26914)
+check("where a run's time went: nothing for a run of under a minute, the parts for a longer one",
+      N.time_sentence(30, 5, 0) == ""
+      and N.time_sentence(1531, 520, 552, ["NDVI", "NDWI"]) == "Of this run's time, the reading took 26 minutes (NDVI and "
+      "NDWI are calculated as the imagery is read), the pyramids 9 minutes and the copying into the geodatabase 9 minutes."
+      and N.time_sentence(200, 0.2, 0, ["NDVI"]) == "Of this run's time, the reading took 3 minutes (NDVI is calculated as "
+      "the imagery is read)."
+      and N.time_sentence(100, 30, 0) == "Of this run's time, the reading took 2 minutes and the pyramids 30 seconds.",
+      N.time_sentence(1531, 520, 552, ["NDVI", "NDWI"]))
 for bad, has in ((0, "greater than zero"), (-2, "greater than zero")):
     raises("a cell size of %s: an error" % bad, N.NaipError,
            lambda: N.run(os.path.join(folder, "bad.tif"), study_area_layer=tri_fc, service=every, cell_size=bad), has)

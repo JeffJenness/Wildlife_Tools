@@ -21048,12 +21048,20 @@ class NAIPImagery(object):
     def isLicensed(self):
         return True
 
-    @staticmethod
-    def _box(P):
+    @classmethod
+    def _box(cls, P):
         """The study area's rectangle in degrees, with the distance added
-        around it, or None when there is no study area yet or it cannot be
-        read. A layer of more than 2,000 features is taken as the rectangle
-        of all of them: the dialog must stay quick."""
+        around it, or None (see ``_area``)."""
+        area = cls._area(P)
+        return area[2] if area else None
+
+    @staticmethod
+    def _area(P):
+        """The study area as the dialog needs it: its shapes, the distance
+        added around it in meters, and its rectangle in degrees with that
+        distance added. None when there is no study area yet or it cannot
+        be read. A layer of more than 2,000 features is taken as the
+        rectangle of all of them: the dialog must stay quick."""
         N = naip_imagery
         try:
             sa, ex = P["study_area"], P["extent"]
@@ -21069,7 +21077,7 @@ class NAIPImagery(object):
                 if not isinstance(e, arcpy.Extent):
                     return None
                 geoms, _polygons = N.study_area(None, e)
-            return N.lonlat_box(geoms, m)
+            return geoms, m, N.lonlat_box(geoms, m)
         except Exception:
             return None
 
@@ -21151,9 +21159,10 @@ class NAIPImagery(object):
         N = naip_imagery
         if (P["source"].valueAsText or N.SOURCE_PC) == N.SOURCE_USGS:
             return
-        box = self._box(P)
-        if box is None:
+        found = self._area(P)
+        if found is None:
             return
+        geoms, margin, box = found
         years = N.years_known(box, N.SOURCE_PC)
         if years is None:
             return
@@ -21181,7 +21190,7 @@ class NAIPImagery(object):
                             ", ".join(whole)) if whole else ""))
         cs = P["cell_size"].value
         cell = float(cs) if cs is not None and float(cs) > 0 else facts["gsd"]
-        plan = N.rough_plan(box, cell)
+        plan = N.dialog_plan(geoms, margin, box, facts, cell)   # the run's own count of cells
         ndvi = bool(P["out_ndvi"].valueAsText)
         ndwi = bool(P["out_ndwi"].valueAsText)
         size = N.raw_bytes(plan.cells, ndvi, ndwi)

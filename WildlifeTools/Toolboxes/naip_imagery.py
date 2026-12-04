@@ -534,12 +534,16 @@ def utm_epsg(lon, lat=None):
 
 
 def years_of(images):
-    """{year: {"images": n, "gsd": finest, "days": (first, last), "share": None}} for a list of images."""
+    """{year: {"images": n, "gsd": finest, "days": (first, last), "share": None, "grid": [...]}} for a list
+    of images. "grid" holds each image's (zone, cell size, x and y of its upper left corner), in the list's
+    order, for ``dialog_plan``."""
     out = {}
     for im in images:
-        y = out.setdefault(im.year, {"images": 0, "gsd": im.gsd, "days": [im.day, im.day], "share": None})
+        y = out.setdefault(im.year, {"images": 0, "gsd": im.gsd, "days": [im.day, im.day], "share": None,
+                                     "grid": []})
         y["images"] += 1
         y["gsd"] = min(y["gsd"], im.gsd)
+        y["grid"].append((im.epsg, im.gsd, im.box[0], im.box[3]))
         if im.day:
             y["days"][0] = min(y["days"][0] or im.day, im.day)
             y["days"][1] = max(y["days"][1] or im.day, im.day)
@@ -608,6 +612,25 @@ def main_zone(images, lon):
     return sorted(zones, key=lambda z: (-zones[z], z))[0]
 
 
+class _InZone(object):
+    __slots__ = ("epsg",)
+
+    def __init__(self, epsg):
+        self.epsg = epsg
+
+
+def zone_and_snap(grid, lon, own_cell):
+    """The zone a run writes in, and the corner its cells are counted from, for the images of one year.
+    ``grid`` is [(zone, cell size, x of the upper left corner, y of it)] in the catalog's order. The corner
+    is that of the first image of the zone at the finest cell size (the first of the zone, when none is that
+    fine); None when the zone has no image. The run and the dialog both ask here, so that the dialog's count
+    of cells is the run's."""
+    epsg = main_zone([_InZone(g[0]) for g in grid], lon)
+    same = ([g for g in grid if g[0] == epsg and abs(g[1] - own_cell) < 1e-9]
+            or [g for g in grid if g[0] == epsg])
+    return epsg, ((same[0][2], same[0][3]) if same else None)
+
+
 def raw_bytes(cells, ndvi=False, ndwi=False):
     """The size of the outputs before compression."""
     return cells * (4 + (4 if ndvi else 0) + (4 if ndwi else 0))
@@ -622,6 +645,24 @@ def size_sentence(plan, n_images, service, ndvi=False, ndwi=False, year=None):
             "and about {} of reading at the pace measured for this source.".format(
                 what, service.words, n0(plan.cols), n0(plan.rows), plan.cell, n0(plan.cells),
                 size_words(raw_bytes(plan.cells, ndvi, ndwi)), span(seconds)))
+
+
+def time_sentence(reading, pyramids, copying, indices=()):
+    """Where a run's time went, in one sentence for its last message; "" for a run of under a minute.
+    ``indices`` names the index rasters the run wrote: they are calculated strip by strip inside the reading,
+    so their time is part of it."""
+    if reading + pyramids + copying < 60:
+        return ""
+    parts = ["the reading took {}".format(span(reading))]
+    if indices:
+        parts[0] += " ({} calculated as the imagery is read)".format(
+            "{} is".format(indices[0]) if len(indices) == 1 else "{} are".format(" and ".join(indices)))
+    if pyramids >= 1:
+        parts.append("the pyramids {}".format(span(pyramids)))
+    if copying >= 1:
+        parts.append("the copying into the geodatabase {}".format(span(copying)))
+    return "Of this run's time, {}.".format(
+        parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1])
 
 
 def seconds_for(plan, n_images, service):
@@ -802,6 +843,12 @@ def _wkt(epsg):
     return sr.ExportToWkt()
 
 
+# The GeoTIFFs are compressed with DEFLATE and a predictor: differences along the row for the 8-bit bands,
+# the floating-point predictor for the indices. Both are lossless. LZW, used at first, made some NAIP rasters
+# LARGER than they are uncompressed. Measured on 3 December 2026 on this engine's own outputs, the size of
+# the file against cells x 4 bytes: a scene at 2.5 m 81% with LZW and 69% with DEFLATE; ground at 0.3 m 95%
+# and 78%; rippled water at 0.3 m 113% and 90%; NDVI rasters 96% and 108% with LZW, 82% and 88% with DEFLATE.
+# ArcGIS Pro reads them, mask and all (the suite reads every output through arcpy).
 def _create_image(path, plan):
     gdal = _gdal()
     before = gdal.GetConfigOption("GDAL_TIFF_INTERNAL_MASK")
@@ -809,7 +856,7 @@ def _create_image(path, plan):
     try:
         ds = gdal.GetDriverByName("GTiff").Create(
             path, plan.cols, plan.rows, 4, gdal.GDT_Byte,
-            options=["TILED=YES", "BLOCKXSIZE=512", "BLOCKYSIZE=512", "COMPRESS=LZW", "PREDICTOR=2",
+            options=["TILED=YES", "BLOCKXSIZE=512", "BLOCKYSIZE=512", "COMPRESS=DEFLATE", "PREDICTOR=2",
                      "INTERLEAVE=PIXEL", "PHOTOMETRIC=RGB", "ALPHA=NO", "BIGTIFF=IF_SAFER"])
         ds.SetGeoTransform(plan.transform)
         ds.SetProjection(_wkt(plan.epsg))
@@ -825,7 +872,8 @@ def _create_index(path, plan):
     gdal = _gdal()
     ds = gdal.GetDriverByName("GTiff").Create(
         path, plan.cols, plan.rows, 1, gdal.GDT_Float32,
-        options=["TILED=YES", "BLOCKXSIZE=512", "BLOCKYSIZE=512", "COMPRESS=LZW", "BIGTIFF=IF_SAFER"])
+        options=["TILED=YES", "BLOCKXSIZE=512", "BLOCKYSIZE=512", "COMPRESS=DEFLATE", "PREDICTOR=3",
+                 "BIGTIFF=IF_SAFER"])
     ds.SetGeoTransform(plan.transform)
     ds.SetProjection(_wkt(plan.epsg))
     ds.GetRasterBand(1).SetNoDataValue(NODATA_INDEX)
@@ -1271,6 +1319,28 @@ def rough_plan(box, cell):
                 max(1, int(round(height / cell))))
 
 
+def dialog_plan(geoms, margin, box, facts, cell=None):
+    """The ``Plan`` a run would make of the study area's shapes, for the dialog's sentence. The zone, the
+    corner the cells are counted from and the rectangle in the zone's meters are found as ``_run`` finds
+    them, so the dialog's count of cells is the run's (a rectangle of degrees lies a little turned in its
+    UTM zone, and the rough plan missed that: about 1% of the cells on a rectangle 29 km wide near Flagstaff).
+    ``facts`` is one year of ``years_at``; ``box`` is the rectangle in degrees. Where the shapes cannot be
+    projected, the rough plan."""
+    own = facts["gsd"]
+    cell = float(cell) if cell not in (None, "") and float(cell) > 0 else own
+    try:
+        epsg, snap = zone_and_snap(facts.get("grid") or [], (box[0] + box[2]) / 2.0, own)
+        xmin, ymin, xmax, ymax = box_of(_projected(geoms, epsg))
+        m = max(0.0, float(margin or 0.0))
+        plan = plan_for((xmin - m, ymin - m, xmax + m, ymax + m), epsg, cell,
+                        snap if abs(cell - own) < 1e-9 else None)
+        if plan.cols > 0 and plan.rows > 0:
+            return plan
+    except Exception:                                        # noqa: BLE001
+        pass
+    return rough_plan(box, cell)
+
+
 def check_output(path, what="output raster"):
     """Why ``path`` cannot be written as a raster, or None."""
     import mahalanobis as _mh
@@ -1333,10 +1403,12 @@ def _part(final):
 
 
 def _deliver(part, final, messages):
-    """Gives a finished GeoTIFF its place: its own name in a folder, or a copy in a geodatabase."""
+    """Gives a finished GeoTIFF its place: its own name in a folder, or a copy in a geodatabase. Returns
+    the seconds the copying took (0 in a folder) and the seconds the pyramids took."""
     import arcpy
     import mahalanobis as _mh
 
+    copying = 0.0
     if arcpy.Exists(final):
         if not arcpy.env.overwriteOutput:
             raise NaipError("{} exists already, and the geoprocessing options do not allow existing datasets "
@@ -1345,6 +1417,7 @@ def _deliver(part, final, messages):
     if _mh.in_gdb_container(final):
         before = arcpy.env.pyramid
         arcpy.env.pyramid = "NONE"
+        began = time.time()
         try:
             with _mh.neutral_grid_env():
                 arcpy.management.CopyRaster(part, final)
@@ -1354,15 +1427,18 @@ def _deliver(part, final, messages):
         finally:
             arcpy.env.pyramid = before
             remove_tiff(part)
+        copying = time.time() - began
     else:
         os.replace(part, final)
         if os.path.isfile(part + ".aux.xml"):
             os.replace(part + ".aux.xml", final + ".aux.xml")
+    began = time.time()
     try:
         arcpy.management.BuildPyramids(final, resample_technique="BILINEAR")
     except Exception as e:                                   # noqa: BLE001
         if messages is not None:
             messages.addWarningMessage("Could not build pyramids for {}: {}".format(final, e))
+    return copying, time.time() - began
 
 
 def _run(out_raster, study_area_layer=None, extent=None, year=None, source=None, cell_size=None, margin=None,
@@ -1475,10 +1551,8 @@ def _run(out_raster, study_area_layer=None, extent=None, year=None, source=None,
             got_days = sorted(im.day for im in images if im.day)
             days = (got_days[0], got_days[-1]) if got_days else ("", "")
             own_cell = min(im.gsd for im in images)
-            epsg = main_zone(images, (box[0] + box[2]) / 2.0)
-            same = ([im for im in images if im.epsg == epsg and abs(im.gsd - own_cell) < 1e-9]
-                    or [im for im in images if im.epsg == epsg])
-            snap = (same[0].box[0], same[0].box[3]) if same else None
+            epsg, snap = zone_and_snap([(im.epsg, im.gsd, im.box[0], im.box[3]) for im in images],
+                                       (box[0] + box[2]) / 2.0, own_cell)
             n_images = len(images)
             if len(have) > 1:
                 notes.append("Other years with imagery here: {}.".format(
@@ -1526,10 +1600,13 @@ def _run(out_raster, study_area_layer=None, extent=None, year=None, source=None,
             raise NaipError("No imagery of {} lies on the study area itself: the images found are beside it. "
                             "Nothing was written.".format(the_year))
         done = []
+        copying = pyramids = 0.0
         try:
             for i, key in enumerate(("image", "ndvi", "ndwi")):
                 if key in finals:
-                    _deliver(parts[key], finals[key], messages)
+                    c_s, p_s = _deliver(parts[key], finals[key], messages)
+                    copying += c_s
+                    pyramids += p_s
                     done.append(finals[key])
                     _mh.phase_step(len(done), len(finals))
         except BaseException:
@@ -1583,6 +1660,11 @@ def _run(out_raster, study_area_layer=None, extent=None, year=None, source=None,
         say("NAIP imagery is made by the USDA Farm Service Agency. These copies were read from {}.".format(
             service.words))
         stamp_metadata(got, messages)
+        got["times"] = {"reading": got["seconds"], "pyramids": pyramids, "copying": copying}
+        words = time_sentence(got["seconds"], pyramids, copying,
+                              [name for key, name in (("ndvi", "NDVI"), ("ndwi", "NDWI")) if key in finals])
+        if words:
+            say(words)
         _mh.end_phases()
         return got
     except BaseException:

@@ -314,10 +314,13 @@ with pointed(N, _ask_years=fake_ask):
     check("a 20 km square at 0.3 m: the size is said in the dialog, and that the tool will stop before reading",
           m["out_raster"][0] == "warning" and "cells of 0.3 m" in m["out_raster"][1] and "GB before compression" in m["out_raster"][1]
           and "largest output allowed (5 GB)" in m["out_raster"][1] and "stop before reading" in m["out_raster"][1], m["out_raster"])
+    exact = N.plan_for((X0, Y0, X0 + 20000, Y0 + 20000), 26914, 0.3)
+    check("... and the count of cells is the one a run makes of the square as it lies in its UTM zone, not a rough one from degrees",
+          "{:,} by {:,} cells".format(exact.cols, exact.rows) in m["out_raster"][1] and exact.cols in (66667, 66668), m["out_raster"])
     d.change(max_output_gb=50.0)
     m = d.messages()
     check("... with a larger limit: the size and the time, and no more", m["out_raster"][0] == "warning"
-          and "stop before reading" not in m["out_raster"][1] and "54 minutes of reading" in m["out_raster"][1], m["out_raster"])
+          and "stop before reading" not in m["out_raster"][1] and "53 minutes of reading" in m["out_raster"][1], m["out_raster"])
     d.change(out_ndvi=os.path.join(work, "big_ndvi.tif"))
     m2 = d.messages()
     check("... an index adds its own size to it", m2["out_raster"][1] != m["out_raster"][1] and "GB before compression" in m2["out_raster"][1],

@@ -157,6 +157,7 @@ PROGRAMS = {
     },
 }
 BUNDLE_IMAGES = ["Pre-fire reflectance", "Post-fire reflectance"]
+REQUEST_ORIGIN = "'External'"        # how a bundle request names where it came from (see request_bundles)
 PROJECTIONS = ["UTM", "Albers"]
 
 # the perimeter feature class: (field, alias, type, length, catalog property, description)
@@ -943,8 +944,12 @@ def request_bundles(email, fires, products, projection="UTM"):
     body = bundle_request(fires, products, projection)
     if not body["mapping_ids"] and not body["mapping_bundles"]:
         raise FireError("None of the fires has a data bundle on the portal.")
+    # The origin is 'External' at the request of the portal's web team (FS-MTBS to Jeff Jenness, 2 December
+    # 2026: "To help us keep track of requests from your tool, please change the 'request_origin' field to
+    # 'External'"). The portal's viewer sends 'viewer' here, written with these single quotes, and its
+    # Direct Download page sends "website"; only the word is changed, the form is the viewer's.
     data = ("products=" + urllib.parse.quote(json.dumps(body)) + "&email=" + urllib.parse.quote(email.strip())
-            + "&request_origin='viewer'").encode("utf-8")
+            + "&request_origin=" + REQUEST_ORIGIN).encode("utf-8")
     raw, _h = _read(QUEUE, data=data, timeout=120, tries=1,
                     headers={"Content-type": "application/x-www-form-urlencoded; charset=UTF-8",
                              "Referer": PORTAL + "viewer/"})
