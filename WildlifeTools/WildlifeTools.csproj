@@ -281,6 +281,10 @@
     <Content Include="Images\SummarizePRISMData_32.png" />
     <Content Include="DarkImages\SummarizePRISMData_16.png" />
     <Content Include="DarkImages\SummarizePRISMData_32.png" />
+    <Content Include="Images\ERA5ClimateData_16.png" />
+    <Content Include="Images\ERA5ClimateData_32.png" />
+    <Content Include="DarkImages\ERA5ClimateData_16.png" />
+    <Content Include="DarkImages\ERA5ClimateData_32.png" />
     <Content Include="Images\NAIPImagery_16.png" />
     <Content Include="Images\NAIPImagery_32.png" />
     <Content Include="DarkImages\NAIPImagery_16.png" />

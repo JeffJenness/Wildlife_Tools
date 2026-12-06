@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+<!-- ERA5 Climate Data: a globe with its graticule and a streak of wind across it, and a download arrow -->
+<rect x="1.5" y="1.5" width="24" height="24" rx="3" fill="#E6F1FA" stroke="#1F4E79" stroke-width="1.2"/>
+<circle cx="13" cy="13.4" r="8.3" fill="#9FD0F2" stroke="#1F4E79" stroke-width="1.2"/>
+<ellipse cx="13" cy="13.4" rx="3.7" ry="8.3" fill="none" stroke="#1F4E79" stroke-width="0.8"/>
+<path d="M4.7 13.4 H21.3 M6.3 9 H19.7 M6.3 17.8 H19.7" fill="none" stroke="#1F4E79" stroke-width="0.8"/>
+<path d="M3.2 11.2 H15.4 C18.9 11.2 18.9 6.4 15.6 6.8" fill="none" stroke="#E8730C" stroke-width="1.9" stroke-linecap="round"/>
+<path d="M3.2 15.6 H11.8" fill="none" stroke="#E8730C" stroke-width="1.9" stroke-linecap="round"/>
+<circle cx="24" cy="24" r="7" fill="#FFFFFF" stroke="#1F4E79" stroke-width="1.2"/>
+<path d="M24 19.5 V27 M20.6 23.8 L24 27.4 L27.4 23.8" fill="none" stroke="#1F4E79" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

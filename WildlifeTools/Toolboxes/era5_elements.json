@@ -1,0 +1,1744 @@
+{
+ "about": "What ERA5 Climate Data offers. Written by era5_climate.write_catalog from the engine's own lists and read by the add-in's window: do not edit it by hand.",
+ "datasets": [
+  {
+   "cell_degrees": 0.25,
+   "comment": "Global, land and ocean. Cells of a quarter of a degree. From 1940.",
+   "first_day": "1940-01-01",
+   "hourly_product": "reanalysis-era5-single-levels",
+   "monthly_product": "reanalysis-era5-single-levels-monthly-means",
+   "name": "ERA5"
+  },
+  {
+   "cell_degrees": 0.1,
+   "comment": "Land only. Cells of a tenth of a degree. From 1950.",
+   "first_day": "1950-01-01",
+   "hourly_product": "reanalysis-era5-land",
+   "monthly_product": "reanalysis-era5-land-monthly-means",
+   "name": "ERA5-Land"
+  }
+ ],
+ "default_dataset": "ERA5",
+ "default_max_gb": 5.0,
+ "default_time_step": "Daily",
+ "default_units": "Common units (degrees C, mm, hPa, MJ m-2)",
+ "default_wait_minutes": 120,
+ "elements": [
+  {
+   "caution": "",
+   "default": true,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Temperature",
+   "key": "t2m",
+   "label": "Air temperature at 2 m",
+   "not_offered": [],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "t2m",
+     "common_units": "degree_Celsius",
+     "hourly_note": "The value at that hour.",
+     "label": "Air temperature at 2 m",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "K"
+    }
+   ]
+  },
+  {
+   "caution": "Of a month, these are the mean of its days' highest and the mean of its days' lowest temperature. Copernicus's monthly means hold neither, so the tool fetches every hour of the month, which is a much larger request than other monthly values. They are values of days, so the days' clock applies to a month of them as it does to a day: the month of these two variables begins and ends at that clock's midnight, while every other monthly value is a month of UTC. With the same clock, a month's value is the mean of the values that the daily time step gives for the days of that month.",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Monthly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Monthly"
+    }
+   ],
+   "group": "Temperature",
+   "key": "t2m_extremes",
+   "label": "Highest and lowest air temperature of the day",
+   "not_offered": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly",
+     "why": "It is a value of a whole day: choose the daily or the monthly time step."
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly",
+     "why": "It is a value of a whole day: choose the daily or the monthly time step."
+    }
+   ],
+   "notes_where": [],
+   "of_days": true,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "t2m_max",
+     "common_units": "degree_Celsius",
+     "hourly_note": "",
+     "label": "Highest air temperature of the day at 2 m",
+     "monthly_product_note": "",
+     "note": "The highest of the day's 24 hourly temperatures, which is how ECMWF recommends that a day's highest and lowest be worked out. A peak between two hours is not in it.",
+     "time_steps": [
+      "Daily"
+     ],
+     "units": "K"
+    },
+    {
+     "code": "t2m_min",
+     "common_units": "degree_Celsius",
+     "hourly_note": "",
+     "label": "Lowest air temperature of the day at 2 m",
+     "monthly_product_note": "",
+     "note": "The lowest of the day's 24 hourly temperatures, which is how ECMWF recommends that a day's highest and lowest be worked out. A dip between two hours is not in it.",
+     "time_steps": [
+      "Daily"
+     ],
+     "units": "K"
+    },
+    {
+     "code": "t2m_max",
+     "common_units": "degree_Celsius",
+     "hourly_note": "",
+     "label": "Mean of the days' highest air temperature at 2 m",
+     "monthly_product_note": "",
+     "note": "The mean, over the days of the month, of the day's highest temperature. A day's highest is the highest of the day's 24 hourly temperatures, which is how ECMWF recommends that a day's highest and lowest be worked out. A peak between two hours is not in it.",
+     "time_steps": [
+      "Monthly"
+     ],
+     "units": "K"
+    },
+    {
+     "code": "t2m_min",
+     "common_units": "degree_Celsius",
+     "hourly_note": "",
+     "label": "Mean of the days' lowest air temperature at 2 m",
+     "monthly_product_note": "",
+     "note": "The mean, over the days of the month, of the day's lowest temperature. A day's lowest is the lowest of the day's 24 hourly temperatures, which is how ECMWF recommends that a day's highest and lowest be worked out. A dip between two hours is not in it.",
+     "time_steps": [
+      "Monthly"
+     ],
+     "units": "K"
+    }
+   ]
+  },
+  {
+   "caution": "",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Temperature",
+   "key": "d2m",
+   "label": "Dewpoint temperature at 2 m",
+   "not_offered": [],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "d2m",
+     "common_units": "degree_Celsius",
+     "hourly_note": "The value at that hour.",
+     "label": "Dewpoint temperature at 2 m",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "K"
+    }
+   ]
+  },
+  {
+   "caution": "",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Temperature",
+   "key": "skt",
+   "label": "Skin temperature (temperature of the surface itself)",
+   "not_offered": [],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "skt",
+     "common_units": "degree_Celsius",
+     "hourly_note": "The value at that hour.",
+     "label": "Skin temperature",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "K"
+    }
+   ]
+  },
+  {
+   "caution": "",
+   "default": true,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Water",
+   "key": "tp",
+   "label": "Total precipitation",
+   "not_offered": [],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "tp",
+     "common_units": "mm",
+     "hourly_note": "Rain and snow together, as a depth of water. The amount in the hour that ENDS at the time of the step, as in Copernicus's own files.",
+     "label": "Total precipitation",
+     "monthly_product_note": "Rain and snow together, as a depth of water. The total of the month: Copernicus's own monthly mean of the daily totals, multiplied by the number of days in the month.",
+     "note": "Rain and snow together, as a depth of water. The total of the day.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m"
+    }
+   ]
+  },
+  {
+   "caution": "The values are negative where water left the surface: that is Copernicus's own sign, and it is kept, so that precipitation plus evaporation is the water that was left. ERA5 calls the variable evaporation and ERA5-Land total evaporation; ECMWF gives both as the actual evaporation and transpiration together.",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Water",
+   "key": "e",
+   "label": "Evaporation",
+   "not_offered": [],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "e",
+     "common_units": "mm",
+     "hourly_note": "Copernicus's own sign is kept: a negative value is water that left the surface, a positive value water that settled on it. The amount in the hour that ENDS at the time of the step, as in Copernicus's own files.",
+     "label": "Evaporation",
+     "monthly_product_note": "Copernicus's own sign is kept: a negative value is water that left the surface, a positive value water that settled on it. The total of the month: Copernicus's own monthly mean of the daily totals, multiplied by the number of days in the month.",
+     "note": "Copernicus's own sign is kept: a negative value is water that left the surface, a positive value water that settled on it. The total of the day.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m"
+    }
+   ]
+  },
+  {
+   "caution": "Copernicus lists this variable under the name potential evaporation. ECMWF's documentation of each dataset gives it as that dataset's potential evapotranspiration, so that is the name used here, and the variable is written as pet (Copernicus's short name for it is pev); the file and its metadata give both names. ECMWF works it out differently in the two datasets: in ERA5 for farmland that is taken to be well watered, in ERA5-Land as the evaporation of open water (pan evaporation). In both, the air is taken as it was, unchanged by that wet surface. The two give very different values, and ECMWF asks users to make sure that the definition suits their work. ECMWF also lists a fault in ERA5's values: they are \"largely underestimated over deserts and high-forested areas\". The values are negative where water would leave the surface: that is Copernicus's own sign, and it is kept. ERA5's files also hold small positive values, and they are kept as they are.",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Water",
+   "key": "pet",
+   "label": "Potential evapotranspiration (named potential evaporation by Copernicus)",
+   "not_offered": [],
+   "notes_where": [
+    {
+     "code": "pet",
+     "dataset": "ERA5",
+     "note": "Copernicus's own sign is kept: a negative value is water that would leave the surface. The total of the day. This tool calls the variable potential evapotranspiration and writes it as pet. Copernicus's own name for it is potential evaporation (pev): ECMWF's documentation gives that variable as the potential evapotranspiration of the dataset (ECMWF, \"ERA5: data documentation\", section \"Actual and potential evapotranspiration\", https://confluence.ecmwf.int/spaces/CKB/pages/76414402/ERA5+data+documentation, read 5 December 2026). In ERA5 it is worked out for farmland that is taken to be well watered. ECMWF lists these values as \"largely underestimated over deserts and high-forested areas\".",
+     "time_step": "Daily"
+    },
+    {
+     "code": "pet",
+     "dataset": "ERA5",
+     "note": "Copernicus's own sign is kept: a negative value is water that would leave the surface. The total of the month: Copernicus's own monthly mean of the daily totals, multiplied by the number of days in the month. This tool calls the variable potential evapotranspiration and writes it as pet. Copernicus's own name for it is potential evaporation (pev): ECMWF's documentation gives that variable as the potential evapotranspiration of the dataset (ECMWF, \"ERA5: data documentation\", section \"Actual and potential evapotranspiration\", https://confluence.ecmwf.int/spaces/CKB/pages/76414402/ERA5+data+documentation, read 5 December 2026). In ERA5 it is worked out for farmland that is taken to be well watered. ECMWF lists these values as \"largely underestimated over deserts and high-forested areas\".",
+     "time_step": "Monthly"
+    },
+    {
+     "code": "pet",
+     "dataset": "ERA5",
+     "note": "Copernicus's own sign is kept: a negative value is water that would leave the surface. The amount in the hour that ENDS at the time of the step, as in Copernicus's own files. This tool calls the variable potential evapotranspiration and writes it as pet. Copernicus's own name for it is potential evaporation (pev): ECMWF's documentation gives that variable as the potential evapotranspiration of the dataset (ECMWF, \"ERA5: data documentation\", section \"Actual and potential evapotranspiration\", https://confluence.ecmwf.int/spaces/CKB/pages/76414402/ERA5+data+documentation, read 5 December 2026). In ERA5 it is worked out for farmland that is taken to be well watered. ECMWF lists these values as \"largely underestimated over deserts and high-forested areas\".",
+     "time_step": "Hourly"
+    },
+    {
+     "code": "pet",
+     "dataset": "ERA5-Land",
+     "note": "Copernicus's own sign is kept: a negative value is water that would leave the surface. The total of the day. This tool calls the variable potential evapotranspiration and writes it as pet. Copernicus's own name for it is potential evaporation (pev): ECMWF's documentation gives that variable as the potential evapotranspiration of the dataset (ECMWF, \"ERA5-Land: data documentation\", section \"Actual and potential evapotranspiration\", https://confluence.ecmwf.int/spaces/CKB/pages/140385202/ERA5-Land+data+documentation, read 5 December 2026). In ERA5-Land it is worked out as the evaporation of open water (pan evaporation).",
+     "time_step": "Daily"
+    },
+    {
+     "code": "pet",
+     "dataset": "ERA5-Land",
+     "note": "Copernicus's own sign is kept: a negative value is water that would leave the surface. The total of the month: Copernicus's own monthly mean of the daily totals, multiplied by the number of days in the month. This tool calls the variable potential evapotranspiration and writes it as pet. Copernicus's own name for it is potential evaporation (pev): ECMWF's documentation gives that variable as the potential evapotranspiration of the dataset (ECMWF, \"ERA5-Land: data documentation\", section \"Actual and potential evapotranspiration\", https://confluence.ecmwf.int/spaces/CKB/pages/140385202/ERA5-Land+data+documentation, read 5 December 2026). In ERA5-Land it is worked out as the evaporation of open water (pan evaporation).",
+     "time_step": "Monthly"
+    },
+    {
+     "code": "pet",
+     "dataset": "ERA5-Land",
+     "note": "Copernicus's own sign is kept: a negative value is water that would leave the surface. The amount in the hour that ENDS at the time of the step, as in Copernicus's own files. This tool calls the variable potential evapotranspiration and writes it as pet. Copernicus's own name for it is potential evaporation (pev): ECMWF's documentation gives that variable as the potential evapotranspiration of the dataset (ECMWF, \"ERA5-Land: data documentation\", section \"Actual and potential evapotranspiration\", https://confluence.ecmwf.int/spaces/CKB/pages/140385202/ERA5-Land+data+documentation, read 5 December 2026). In ERA5-Land it is worked out as the evaporation of open water (pan evaporation).",
+     "time_step": "Hourly"
+    }
+   ],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "pet",
+     "common_units": "mm",
+     "hourly_note": "Copernicus's own sign is kept: a negative value is water that would leave the surface. The amount in the hour that ENDS at the time of the step, as in Copernicus's own files.",
+     "label": "Potential evapotranspiration",
+     "monthly_product_note": "Copernicus's own sign is kept: a negative value is water that would leave the surface. The total of the month: Copernicus's own monthly mean of the daily totals, multiplied by the number of days in the month.",
+     "note": "Copernicus's own sign is kept: a negative value is water that would leave the surface. The total of the day.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m"
+    }
+   ]
+  },
+  {
+   "caution": "",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Water",
+   "key": "ro",
+   "label": "Runoff",
+   "not_offered": [],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "ro",
+     "common_units": "mm",
+     "hourly_note": "As a depth of water. The amount in the hour that ENDS at the time of the step, as in Copernicus's own files.",
+     "label": "Runoff",
+     "monthly_product_note": "As a depth of water. The total of the month: Copernicus's own monthly mean of the daily totals, multiplied by the number of days in the month.",
+     "note": "As a depth of water. The total of the day.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m"
+    }
+   ]
+  },
+  {
+   "caution": "",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Snow",
+   "key": "sf",
+   "label": "Snowfall",
+   "not_offered": [],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "sf",
+     "common_units": "mm",
+     "hourly_note": "As the depth of water the snow would make, not the depth of the snow. The amount in the hour that ENDS at the time of the step, as in Copernicus's own files.",
+     "label": "Snowfall",
+     "monthly_product_note": "As the depth of water the snow would make, not the depth of the snow. The total of the month: Copernicus's own monthly mean of the daily totals, multiplied by the number of days in the month.",
+     "note": "As the depth of water the snow would make, not the depth of the snow. The total of the day.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m"
+    }
+   ]
+  },
+  {
+   "caution": "",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Snow",
+   "key": "smlt",
+   "label": "Snowmelt",
+   "not_offered": [],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "smlt",
+     "common_units": "mm",
+     "hourly_note": "As a depth of water. The amount in the hour that ENDS at the time of the step, as in Copernicus's own files.",
+     "label": "Snowmelt",
+     "monthly_product_note": "As a depth of water. The total of the month: Copernicus's own monthly mean of the daily totals, multiplied by the number of days in the month.",
+     "note": "As a depth of water. The total of the day.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m"
+    }
+   ]
+  },
+  {
+   "caution": "Copernicus's name for this variable in ERA5 is snow depth, but its values there are metres of water equivalent (ECMWF's ERA5 documentation, table 2, and its section on the computation of snow cover, which calls it snow water equivalent). ERA5-Land holds the same variable under the name snow depth water equivalent, and keeps the name snow depth for the depth of the snow itself. This tool therefore labels it snow water equivalent in both, and writes it as swe.",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Snow",
+   "key": "swe",
+   "label": "Snow water equivalent",
+   "not_offered": [],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "swe",
+     "common_units": "mm",
+     "hourly_note": "The depth of water the snow on the ground would make, not the depth of the snow. The value at that hour.",
+     "label": "Snow water equivalent",
+     "monthly_product_note": "The depth of water the snow on the ground would make, not the depth of the snow. Copernicus's own monthly mean.",
+     "note": "The depth of water the snow on the ground would make, not the depth of the snow. The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m"
+    }
+   ]
+  },
+  {
+   "caution": "ERA5-Land holds the depth of the snow itself, and this is its own variable. ERA5 does not: its variable named snow depth is the snow water equivalent. For ERA5 this tool therefore works the depth out at every hour as 1000 x snow water equivalent / snow density, which is the depth of snow inside ECMWF's formula for ERA5's snow cover, a mean over the whole cell (ECMWF, \"ERA5: data documentation\", section \"Computation of snow cover\", https://confluence.ecmwf.int/spaces/CKB/pages/76414402/ERA5+data+documentation). ECMWF's page also gives a depth for the snow-covered part of a cell alone, which is that depth divided by the snow cover. The tool does not write that one: by ECMWF's formula it is 10 cm wherever the cell's mean depth is under 10 cm. Checked on Copernicus's files when this tool was written (Maine, 15 and 16 January 2025): ERA5-Land's own snow depth equalled the same formula applied to ERA5-Land's own snow water equivalent and density to within 3.1 percent, and to half a percent at the median. For ERA5 the values of a month are worked out from the month's hours, which is a larger request than most monthly ones.",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Monthly"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Snow",
+   "key": "sde",
+   "label": "Snow depth (the depth of the snow itself)",
+   "not_offered": [],
+   "notes_where": [
+    {
+     "code": "sde",
+     "dataset": "ERA5",
+     "note": "The depth of the snow itself. ERA5 holds no depth of the snow itself, so this tool works it out at every hour as RW x SD / RSN: the density of water (RW, 1000 kg m-3) times ERA5's snow water equivalent (SD, in metres of water), divided by ERA5's snow density (RSN, in kg m-3). That is the depth of snow inside ECMWF's formula for ERA5's snow cover, and it is a mean over the whole cell (ECMWF, \"ERA5: data documentation\", section \"Computation of snow cover\", https://confluence.ecmwf.int/spaces/CKB/pages/76414402/ERA5+data+documentation, read 5 December 2026). The mean of the day's 24 hourly depths.",
+     "time_step": "Daily"
+    },
+    {
+     "code": "sde",
+     "dataset": "ERA5",
+     "note": "The depth of the snow itself. ERA5 holds no depth of the snow itself, so this tool works it out at every hour as RW x SD / RSN: the density of water (RW, 1000 kg m-3) times ERA5's snow water equivalent (SD, in metres of water), divided by ERA5's snow density (RSN, in kg m-3). That is the depth of snow inside ECMWF's formula for ERA5's snow cover, and it is a mean over the whole cell (ECMWF, \"ERA5: data documentation\", section \"Computation of snow cover\", https://confluence.ecmwf.int/spaces/CKB/pages/76414402/ERA5+data+documentation, read 5 December 2026). The mean of the month's hourly depths.",
+     "time_step": "Monthly"
+    },
+    {
+     "code": "sde",
+     "dataset": "ERA5",
+     "note": "The depth of the snow itself. ERA5 holds no depth of the snow itself, so this tool works it out at every hour as RW x SD / RSN: the density of water (RW, 1000 kg m-3) times ERA5's snow water equivalent (SD, in metres of water), divided by ERA5's snow density (RSN, in kg m-3). That is the depth of snow inside ECMWF's formula for ERA5's snow cover, and it is a mean over the whole cell (ECMWF, \"ERA5: data documentation\", section \"Computation of snow cover\", https://confluence.ecmwf.int/spaces/CKB/pages/76414402/ERA5+data+documentation, read 5 December 2026). The value at that hour.",
+     "time_step": "Hourly"
+    }
+   ],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "sde",
+     "common_units": "m",
+     "hourly_note": "The depth of the snow itself. The value at that hour.",
+     "label": "Snow depth",
+     "monthly_product_note": "The depth of the snow itself. Copernicus's own monthly mean.",
+     "note": "The depth of the snow itself. The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m"
+    }
+   ]
+  },
+  {
+   "caution": "",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Snow",
+   "key": "snowc",
+   "label": "Snow cover",
+   "not_offered": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily",
+     "why": "ERA5 does not hold it."
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Monthly",
+     "why": "ERA5 does not hold it."
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly",
+     "why": "ERA5 does not hold it."
+    }
+   ],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "snowc",
+     "common_units": "%",
+     "hourly_note": "The value at that hour.",
+     "label": "Snow cover",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "%"
+    }
+   ]
+  },
+  {
+   "caution": "",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Snow",
+   "key": "rsn",
+   "label": "Snow density",
+   "not_offered": [],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "rsn",
+     "common_units": "kg m-3",
+     "hourly_note": "The value at that hour.",
+     "label": "Snow density",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "kg m-3"
+    }
+   ]
+  },
+  {
+   "caution": "",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Snow",
+   "key": "asn",
+   "label": "Snow albedo",
+   "not_offered": [],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "asn",
+     "common_units": "1",
+     "hourly_note": "The value at that hour.",
+     "label": "Snow albedo",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "1"
+    }
+   ]
+  },
+  {
+   "caution": "",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Snow",
+   "key": "tsn",
+   "label": "Temperature of the snow layer",
+   "not_offered": [],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "tsn",
+     "common_units": "degree_Celsius",
+     "hourly_note": "The value at that hour.",
+     "label": "Temperature of the snow layer",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "K"
+    }
+   ]
+  },
+  {
+   "caution": "A value is an amount of energy added up over the time step, not a rate. In the units of the source (joules on a square metre), a day's total divided by 86,400, the seconds of a day, is the day's mean in watts on a square metre.",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Sun and cloud",
+   "key": "ssrd",
+   "label": "Solar radiation reaching the surface",
+   "not_offered": [],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "ssrd",
+     "common_units": "MJ m-2",
+     "hourly_note": "The energy on a square metre of level ground. The amount in the hour that ENDS at the time of the step, as in Copernicus's own files.",
+     "label": "Surface solar radiation downwards",
+     "monthly_product_note": "The energy on a square metre of level ground. The total of the month: Copernicus's own monthly mean of the daily totals, multiplied by the number of days in the month.",
+     "note": "The energy on a square metre of level ground. The total of the day.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "J m-2"
+    }
+   ]
+  },
+  {
+   "caution": "",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Sun and cloud",
+   "key": "tcc",
+   "label": "Total cloud cover",
+   "not_offered": [
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily",
+     "why": "ERA5-Land does not hold it."
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Monthly",
+     "why": "ERA5-Land does not hold it."
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly",
+     "why": "ERA5-Land does not hold it."
+    }
+   ],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "tcc",
+     "common_units": "1",
+     "hourly_note": "The value at that hour.",
+     "label": "Total cloud cover",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "1"
+    }
+   ]
+  },
+  {
+   "caution": "",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Pressure",
+   "key": "sp",
+   "label": "Surface pressure",
+   "not_offered": [],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "sp",
+     "common_units": "hPa",
+     "hourly_note": "The value at that hour.",
+     "label": "Surface pressure",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "Pa"
+    }
+   ]
+  },
+  {
+   "caution": "",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Pressure",
+   "key": "msl",
+   "label": "Mean sea level pressure",
+   "not_offered": [
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily",
+     "why": "ERA5-Land does not hold it."
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Monthly",
+     "why": "ERA5-Land does not hold it."
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly",
+     "why": "ERA5-Land does not hold it."
+    }
+   ],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "msl",
+     "common_units": "hPa",
+     "hourly_note": "The value at that hour.",
+     "label": "Mean sea level pressure",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "Pa"
+    }
+   ]
+  },
+  {
+   "caution": "This is the wind of a whole cell, not of a place in it. A cell of ERA5 is a quarter of a degree across (about 28 km from north to south) and a cell of ERA5-Land a tenth of a degree (about 11 km), so gusts, sea breezes and the winds of single valleys and ridges are not in it. The direction of a day or a month is the direction of the mean wind over that time, worked out by this tool from the eastward and northward components. Where the steadiness is low the wind came from many directions, and that one direction says little.",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Monthly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Wind",
+   "key": "wind10",
+   "label": "Wind at 10 m (speed, direction, components, steadiness)",
+   "not_offered": [],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "ws10",
+     "common_units": "m s-1",
+     "hourly_note": "The wind speed at that hour, worked out from the eastward and northward wind.",
+     "label": "Wind speed at 10 m",
+     "monthly_product_note": "Copernicus's own monthly mean of the wind speed.",
+     "note": "The mean of the hourly wind speeds.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m s-1"
+    },
+    {
+     "code": "wd10",
+     "common_units": "degree",
+     "hourly_note": "The direction of the wind at that hour. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "label": "Wind direction at 10 m",
+     "monthly_product_note": "The direction of Copernicus's own monthly mean eastward and northward wind (the vector mean). The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "note": "The direction of the mean eastward and northward wind (the vector mean). The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "degree"
+    },
+    {
+     "code": "u10",
+     "common_units": "m s-1",
+     "hourly_note": "Positive where the air moves toward the east. The value at that hour.",
+     "label": "Eastward wind at 10 m",
+     "monthly_product_note": "Positive where the air moves toward the east. Copernicus's own monthly mean.",
+     "note": "Positive where the air moves toward the east. The mean of the hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m s-1"
+    },
+    {
+     "code": "v10",
+     "common_units": "m s-1",
+     "hourly_note": "Positive where the air moves toward the north. The value at that hour.",
+     "label": "Northward wind at 10 m",
+     "monthly_product_note": "Positive where the air moves toward the north. Copernicus's own monthly mean.",
+     "note": "Positive where the air moves toward the north. The mean of the hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m s-1"
+    },
+    {
+     "code": "steady10",
+     "common_units": "1",
+     "hourly_note": "",
+     "label": "Wind steadiness at 10 m",
+     "monthly_product_note": "",
+     "note": "The speed of the mean eastward and northward wind divided by the mean wind speed: 1 where the wind came from one direction throughout, near 0 where it came from all directions alike.",
+     "time_steps": [
+      "Daily",
+      "Monthly"
+     ],
+     "units": "1"
+    }
+   ]
+  },
+  {
+   "caution": "As for the wind at 10 m: this is the wind of a whole cell, and the direction of a day or a month is the direction of the mean wind. Copernicus's monthly means hold no wind speed at 100 m, so the values of a month are worked out from the month's hours, which is a larger request than a month of the wind at 10 m.",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Monthly"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Wind",
+   "key": "wind100",
+   "label": "Wind at 100 m (speed, direction, components, steadiness)",
+   "not_offered": [
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily",
+     "why": "ERA5-Land does not hold it."
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Monthly",
+     "why": "ERA5-Land does not hold it."
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly",
+     "why": "ERA5-Land does not hold it."
+    }
+   ],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "ws100",
+     "common_units": "m s-1",
+     "hourly_note": "The wind speed at that hour, worked out from the eastward and northward wind.",
+     "label": "Wind speed at 100 m",
+     "monthly_product_note": "Copernicus's own monthly mean of the wind speed.",
+     "note": "The mean of the hourly wind speeds.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m s-1"
+    },
+    {
+     "code": "wd100",
+     "common_units": "degree",
+     "hourly_note": "The direction of the wind at that hour. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "label": "Wind direction at 100 m",
+     "monthly_product_note": "The direction of Copernicus's own monthly mean eastward and northward wind (the vector mean). The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "note": "The direction of the mean eastward and northward wind (the vector mean). The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "degree"
+    },
+    {
+     "code": "u100",
+     "common_units": "m s-1",
+     "hourly_note": "Positive where the air moves toward the east. The value at that hour.",
+     "label": "Eastward wind at 100 m",
+     "monthly_product_note": "Positive where the air moves toward the east. Copernicus's own monthly mean.",
+     "note": "Positive where the air moves toward the east. The mean of the hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m s-1"
+    },
+    {
+     "code": "v100",
+     "common_units": "m s-1",
+     "hourly_note": "Positive where the air moves toward the north. The value at that hour.",
+     "label": "Northward wind at 100 m",
+     "monthly_product_note": "Positive where the air moves toward the north. Copernicus's own monthly mean.",
+     "note": "Positive where the air moves toward the north. The mean of the hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m s-1"
+    },
+    {
+     "code": "steady100",
+     "common_units": "1",
+     "hourly_note": "",
+     "label": "Wind steadiness at 100 m",
+     "monthly_product_note": "",
+     "note": "The speed of the mean eastward and northward wind divided by the mean wind speed: 1 where the wind came from one direction throughout, near 0 where it came from all directions alike.",
+     "time_steps": [
+      "Daily",
+      "Monthly"
+     ],
+     "units": "1"
+    }
+   ]
+  },
+  {
+   "caution": "The gusts come from ERA5's short forecasts and its hourly winds from its analysis, so, as ECMWF notes, the wind speed of an hour can be above the gust of that hour. Copernicus's monthly means hold no highest gust, so the value of a month is the highest of the month's hours, which is a larger request than most monthly ones.",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Monthly"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Wind",
+   "key": "gust10",
+   "label": "Wind gust at 10 m (the highest of the time step)",
+   "not_offered": [
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily",
+     "why": "ERA5-Land does not hold it."
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Monthly",
+     "why": "ERA5-Land does not hold it."
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly",
+     "why": "ERA5-Land does not hold it."
+    }
+   ],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "gust10",
+     "common_units": "m s-1",
+     "hourly_note": "The highest gust in the hour that ENDS at the time of the step, as in Copernicus's own files.",
+     "label": "Highest wind gust at 10 m",
+     "monthly_product_note": "",
+     "note": "The highest gust of the time step: of the day, or of the month.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m s-1"
+    }
+   ]
+  },
+  {
+   "caution": "",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Soil",
+   "key": "swvl",
+   "label": "Soil water, four layers",
+   "not_offered": [],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "swvl1",
+     "common_units": "m3 m-3",
+     "hourly_note": "The value at that hour.",
+     "label": "Soil water, layer 1 (0 to 7 cm)",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m3 m-3"
+    },
+    {
+     "code": "swvl2",
+     "common_units": "m3 m-3",
+     "hourly_note": "The value at that hour.",
+     "label": "Soil water, layer 2 (7 to 28 cm)",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m3 m-3"
+    },
+    {
+     "code": "swvl3",
+     "common_units": "m3 m-3",
+     "hourly_note": "The value at that hour.",
+     "label": "Soil water, layer 3 (28 to 100 cm)",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m3 m-3"
+    },
+    {
+     "code": "swvl4",
+     "common_units": "m3 m-3",
+     "hourly_note": "The value at that hour.",
+     "label": "Soil water, layer 4 (100 to 289 cm)",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m3 m-3"
+    }
+   ]
+  },
+  {
+   "caution": "",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Soil",
+   "key": "stl",
+   "label": "Soil temperature, four layers",
+   "not_offered": [],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "stl1",
+     "common_units": "degree_Celsius",
+     "hourly_note": "The value at that hour.",
+     "label": "Soil temperature, layer 1 (0 to 7 cm)",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "K"
+    },
+    {
+     "code": "stl2",
+     "common_units": "degree_Celsius",
+     "hourly_note": "The value at that hour.",
+     "label": "Soil temperature, layer 2 (7 to 28 cm)",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "K"
+    },
+    {
+     "code": "stl3",
+     "common_units": "degree_Celsius",
+     "hourly_note": "The value at that hour.",
+     "label": "Soil temperature, layer 3 (28 to 100 cm)",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "K"
+    },
+    {
+     "code": "stl4",
+     "common_units": "degree_Celsius",
+     "hourly_note": "The value at that hour.",
+     "label": "Soil temperature, layer 4 (100 to 289 cm)",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "K"
+    }
+   ]
+  },
+  {
+   "caution": "",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Ocean",
+   "key": "sst",
+   "label": "Sea surface temperature",
+   "not_offered": [
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily",
+     "why": "ERA5-Land does not hold it."
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Monthly",
+     "why": "ERA5-Land does not hold it."
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly",
+     "why": "ERA5-Land does not hold it."
+    }
+   ],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": false,
+   "variables": [
+    {
+     "code": "sst",
+     "common_units": "degree_Celsius",
+     "hourly_note": "A cell on land holds no value. The value at that hour.",
+     "label": "Sea surface temperature",
+     "monthly_product_note": "A cell on land holds no value. Copernicus's own monthly mean.",
+     "note": "A cell on land holds no value. The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "K"
+    }
+   ]
+  },
+  {
+   "caution": "Copernicus keeps the waves on cells of their own, half a degree across, so this tool writes them to a file of their own beside the output file, with _waves added to its name (or to the output file itself where the waves are the only choice). A cell on land holds no value. Wind waves are the waves the wind is still driving, and swell is all the rest (ECMWF's definition). A direction says where the waves come FROM. The direction of a day is the mean of its 24 hourly directions with each hour weighted by the square of its wave height, so an hour of high waves counts for more than an hour of low ones. No direction is written for a month.",
+   "default": false,
+   "from_hours": [
+    {
+     "dataset": "ERA5",
+     "time_step": "Daily"
+    },
+    {
+     "dataset": "ERA5",
+     "time_step": "Hourly"
+    }
+   ],
+   "group": "Ocean",
+   "key": "waves",
+   "label": "Ocean waves (height, direction and period)",
+   "not_offered": [
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Daily",
+     "why": "ERA5-Land does not hold it."
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Monthly",
+     "why": "ERA5-Land does not hold it."
+    },
+    {
+     "dataset": "ERA5-Land",
+     "time_step": "Hourly",
+     "why": "ERA5-Land does not hold it."
+    }
+   ],
+   "notes_where": [],
+   "of_days": false,
+   "own_file": true,
+   "variables": [
+    {
+     "code": "swh",
+     "common_units": "m",
+     "hourly_note": "The value at that hour.",
+     "label": "Significant height of all the waves together (wind waves and swell)",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m"
+    },
+    {
+     "code": "mwd",
+     "common_units": "degree",
+     "hourly_note": "The mean direction at that hour. The direction is the one the waves come FROM, in degrees clockwise from north (90 = from the east), as in Copernicus's own files.",
+     "label": "Mean direction of all the waves together (wind waves and swell)",
+     "monthly_product_note": "",
+     "note": "The mean of the day's 24 hourly directions, each hour weighted by the square of its wave height. The direction is the one the waves come FROM, in degrees clockwise from north (90 = from the east), as in Copernicus's own files. A cell without waves has no direction.",
+     "time_steps": [
+      "Hourly",
+      "Daily"
+     ],
+     "units": "degree"
+    },
+    {
+     "code": "mwp",
+     "common_units": "s",
+     "hourly_note": "The value at that hour.",
+     "label": "Mean period of all the waves together (wind waves and swell)",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "s"
+    },
+    {
+     "code": "pp1d",
+     "common_units": "s",
+     "hourly_note": "The value at that hour.",
+     "label": "Peak wave period",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "s"
+    },
+    {
+     "code": "shww",
+     "common_units": "m",
+     "hourly_note": "The value at that hour.",
+     "label": "Significant height of the wind waves",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m"
+    },
+    {
+     "code": "mdww",
+     "common_units": "degree",
+     "hourly_note": "The mean direction at that hour. The direction is the one the waves come FROM, in degrees clockwise from north (90 = from the east), as in Copernicus's own files.",
+     "label": "Mean direction of the wind waves",
+     "monthly_product_note": "",
+     "note": "The mean of the day's 24 hourly directions, each hour weighted by the square of its wave height. The direction is the one the waves come FROM, in degrees clockwise from north (90 = from the east), as in Copernicus's own files. A cell without waves has no direction.",
+     "time_steps": [
+      "Hourly",
+      "Daily"
+     ],
+     "units": "degree"
+    },
+    {
+     "code": "mpww",
+     "common_units": "s",
+     "hourly_note": "The value at that hour.",
+     "label": "Mean period of the wind waves",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "s"
+    },
+    {
+     "code": "shts",
+     "common_units": "m",
+     "hourly_note": "The value at that hour.",
+     "label": "Significant height of the swell",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "m"
+    },
+    {
+     "code": "mdts",
+     "common_units": "degree",
+     "hourly_note": "The mean direction at that hour. The direction is the one the waves come FROM, in degrees clockwise from north (90 = from the east), as in Copernicus's own files.",
+     "label": "Mean direction of the swell",
+     "monthly_product_note": "",
+     "note": "The mean of the day's 24 hourly directions, each hour weighted by the square of its wave height. The direction is the one the waves come FROM, in degrees clockwise from north (90 = from the east), as in Copernicus's own files. A cell without waves has no direction.",
+     "time_steps": [
+      "Hourly",
+      "Daily"
+     ],
+     "units": "degree"
+    },
+    {
+     "code": "mpts",
+     "common_units": "s",
+     "hourly_note": "The value at that hour.",
+     "label": "Mean period of the swell",
+     "monthly_product_note": "Copernicus's own monthly mean.",
+     "note": "The mean of the day's 24 hourly values.",
+     "time_steps": [
+      "Daily",
+      "Monthly",
+      "Hourly"
+     ],
+     "units": "s"
+    }
+   ]
+  }
+ ],
+ "long_wait_minutes": 15,
+ "time_steps": [
+  "Daily",
+  "Monthly",
+  "Hourly"
+ ],
+ "units": [
+  "Common units (degrees C, mm, hPa, MJ m-2)",
+  "Units of the source (K, m, Pa, J m-2)"
+ ],
+ "waves_suffix": "_waves"
+}

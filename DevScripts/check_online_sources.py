@@ -27,7 +27,8 @@ Run it once a month or so, and before every release:
 It needs an internet connection and nothing else: no ArcGIS license, no
 account, no password. It reads only. It never signs in, never requests a
 GBIF download, never asks the Burn Severity Portal for a data bundle, never
-accepts a Movebank study's license terms, never downloads a PRISM grid and
+accepts a Movebank study's license terms, never downloads a PRISM grid,
+never reads a Copernicus key or asks Copernicus's queue for anything, and
 never shows the Planetary Computer's reading token.
 
 Three kinds of check:
@@ -304,7 +305,72 @@ def tool_requests():
             return "HTTP 200 (no bundle was asked for)"
 
     prism_requests()
+    era5_requests()
     naip_requests()
+
+
+def era5_requests():
+    """Copernicus's Climate Data Store. Only its public catalogue is read: no key is read, nothing is asked
+    of its queue and no licence is touched. For each of the four datasets the tool reads: the record the
+    engine itself reads before a run (DOI, licence, last date), and the "Citation and attribution" block
+    of the dataset's page, whose wording the engine keeps a copy of (era5_climate.CITATIONS) and writes
+    into every output."""
+    print("\nERA5 (cds.climate.copernicus.eu: the public catalogue, no key)")
+    try:
+        import era5_climate as E
+    except Exception as e:                                       # noqa: BLE001
+        record("ERA5", "import era5_climate", "FAIL", str(e))
+        return
+    link = re.compile(r"\[([^\]]+)\]\([^)]+\)")                 # a markdown link: [words](address)
+
+    def citation_block(node):
+        if isinstance(node, dict):
+            if node.get("id") == "citation" and isinstance(node.get("content"), str):
+                return node["content"]
+            node = list(node.values())
+        if isinstance(node, list):
+            for child in node:
+                got = citation_block(child)
+                if got:
+                    return got
+        return None
+
+    for ds_id in sorted(E.CITATIONS):
+        seen = {}
+
+        @check("ERA5", "{}: the catalogue's record is as the engine reads it".format(ds_id))
+        def _(ds_id=ds_id, seen=seen):
+            code, body, _u = http(E.API + "/catalogue/v1/collections/" + ds_id)
+            assert code == 200, "HTTP {}".format(code)
+            rec = json.loads(body.decode("utf-8"))
+            seen.update(rec)
+            doi = str(rec.get("sci:doi") or "")
+            licences = [str(l.get("id")) for l in rec.get("links") or []
+                        if isinstance(l, dict) and l.get("rel") == "license" and l.get("id")]
+            ends = str(rec["extent"]["temporal"]["interval"][0][1])[:10]
+            assert doi and doi.lower() in E.CITATIONS[ds_id][0].lower(), (
+                "its DOI is {}, which is not the DOI of the citations the tool holds: a run now names the "
+                "dataset's page instead of citing. Read the page and bring era5_climate.CITATIONS up to "
+                "date".format(doi or "missing"))
+            assert licences, "it names no licence"
+            return "DOI {}, licence {}, values to {}".format(doi, ", ".join(licences), ends)
+
+        @check("ERA5", "{}: Copernicus's citations are worded as the tool writes them".format(ds_id))
+        def _(ds_id=ds_id, seen=seen):
+            pages = [l.get("href") for l in seen.get("links") or []
+                     if isinstance(l, dict) and l.get("rel") == "layout" and l.get("href")]
+            assert pages, "the record links to no layout of the dataset's page"
+            code, body, _u = http(pages[0])
+            assert code == 200, "HTTP {} for the layout of the dataset's page".format(code)
+            content = citation_block(json.loads(body.decode("utf-8")))
+            assert content, 'the page has no "Citation and attribution" block'
+            plain = " ".join(link.sub(lambda m: m.group(1), content).replace(chr(160), " ").split())
+            for which, words in zip(("catalogue entry", "data"), E.CITATIONS[ds_id]):
+                assert words in plain, (
+                    "Copernicus's citation of the {} is no longer the wording the tool holds (as of {}). Read "
+                    "the dataset's page and bring era5_climate.CITATIONS and CITED_AS_OF up to date".format(
+                        which, E.CITED_AS_OF))
+            return "both are in the page's block as the tool holds them (wording of {})".format(E.CITED_AS_OF)
 
 
 def prism_requests():
@@ -487,6 +553,31 @@ PAGES = [
     ("PRISM", "https://prism.oregonstate.edu/terms/", (200,)),
     ("PRISM", "https://prism.oregonstate.edu/documents/PRISM_datasets.pdf", (200,)),
     ("PRISM", "https://prism.oregonstate.edu/documents/PRISM_downloads_web_service.pdf", (200,)),
+    ("ERA5", "https://cds.climate.copernicus.eu/", (200,)),
+    ("ERA5", "https://cds.climate.copernicus.eu/how-to-api", (200,)),
+    ("ERA5", "https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels", (200,)),
+    ("ERA5", "https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels-monthly-means", (200,)),
+    ("ERA5", "https://cds.climate.copernicus.eu/datasets/reanalysis-era5-land", (200,)),
+    ("ERA5", "https://cds.climate.copernicus.eu/datasets/reanalysis-era5-land-monthly-means", (200,)),
+    ("ERA5", "https://climate.copernicus.eu/climate-reanalysis", (200,)),
+    ("ERA5", "https://confluence.ecmwf.int/spaces/CKB/pages/76414402/ERA5+data+documentation", (200,)),
+    ("ERA5", "https://confluence.ecmwf.int/spaces/CKB/pages/140385202/ERA5-Land+data+documentation", (200,)),
+    ("ERA5", "https://confluence.ecmwf.int/spaces/CKB/pages/197704114/How+to+acknowledge+and+cite+a+Climate+Data+"
+             "Store+CDS+catalogue+entry+and+the+data+published+as+part+of+it", (200,)),
+    ("ERA5", "https://doi.org/10.24381/cds.adbb2d47", (200,)),
+    ("ERA5", "https://doi.org/10.24381/cds.f17050d7", (200,)),
+    ("ERA5", "https://doi.org/10.24381/cds.e2161bac", (200,)),
+    ("ERA5", "https://doi.org/10.24381/cds.68d2bb30", (200,)),
+    ("ERA5", "https://doi.org/10.5194/essd-13-4349-2021", (200,)),
+    ("ERA5", "https://doi.org/10.1002/qj.3803", BROWSER_ONLY),
+    ("ERA5", "https://www.nist.gov/pml/time-and-frequency-division/popular-links/time-frequency-z/"
+             "time-and-frequency-z-ch-cy", (200,)),
+    ("ERA5", "https://www.nist.gov/pml/time-and-frequency-division/popular-links/time-frequency-z/"
+             "time-and-frequency-z-ti", (200,)),
+    ("ERA5", "https://www.iana.org/time-zones", (200,)),
+    ("ERA5", "https://creativecommons.org/licenses/by/4.0/", (200,)),
+    ("ERA5", "https://confluence.ecmwf.int/spaces/CKB/pages/85402030/ERA5+terminology+analysis+and+forecast+"
+             "time+and+steps+instantaneous+and+accumulated+and+mean+rates+and+min+max+parameters", (200,)),
     ("NAIP", "https://planetarycomputer.microsoft.com/dataset/naip", (200,)),
     ("NAIP", "https://planetarycomputer.microsoft.com/terms", (200,)),
     ("NAIP", "https://planetarycomputer.microsoft.com/docs/concepts/sas/", (200,)),

@@ -296,6 +296,11 @@ marked as windows have a window and a geoprocessing tool of the same name:
   Program for a study area, for any year from 2010 on that has imagery there,
   written to one raster of four bands (red, green, blue and near infrared),
   with NDVI and NDWI rasters if wanted.
+- **ERA5 Climate Data** *(window)* – values of the ERA5 and ERA5-Land climate
+  reanalyses for a study area anywhere in the world, from the Copernicus
+  Climate Data Store, by hour, day or month: temperature, precipitation,
+  snow, wind, soil water, ocean waves and more, written to one netCDF file
+  with a time dimension. Needs a free Copernicus account.
 
 ### Terrain Graphs
 

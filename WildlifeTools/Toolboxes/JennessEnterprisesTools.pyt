@@ -66,6 +66,7 @@ _HELP_PAGES = {
     "CriticalHabitatFeature": "corridor-designer-tools/critical-habitat-feature.html",
     "CumulativeSurface": "corridor-designer-tools/cumulative-surface.html",
     "DiversityIndices": "corridor-designer-tools/diversity-indices.html",
+    "ERA5ClimateData": "data-tools/era5-climate-data.html",
     "EnhancedHillshade": "cartography/enhanced-hillshade.html",
     "EstimatedShortestPath": "geometric-tools/estimated-shortest-path.html",
     "ExtractAspectValuesToPoints": "topographic-analysis/extract-aspect-values-to-points.html",
@@ -223,6 +224,7 @@ import burn_severity_bundle  # noqa: E402
 import prism_climate  # noqa: E402
 import prism_summary  # noqa: E402
 import naip_imagery  # noqa: E402
+import era5_climate  # noqa: E402
 import tool_metadata  # noqa: E402
 import error_report   # noqa: E402
 
@@ -1165,7 +1167,8 @@ class Toolbox(object):
                       INaturalistObservations, MTBSBurnSeverity,
                       RAVGBurnSeverity, BAERBurnSeverity,
                       LoadBurnSeverityBundle, PRISMClimateData,
-                      SummarizePRISMData, NAIPImagery]
+                      SummarizePRISMData, NAIPImagery,
+                      ERA5ClimateData]
 
 
 class LoCoHStandard(object):
@@ -21323,6 +21326,458 @@ class NAIPImagery(object):
             messages.addWarningMessage(
                 "Cancelled. No raster was written.")
         except naip_imagery.NaipError as e:
+            # a failure the user can act on: an error message and a clean
+            # return fail the tool without a traceback
+            messages.addErrorMessage(str(e))
+        except arcpy.ExecuteError as e:
+            messages.addErrorMessage(str(e) or arcpy.GetMessages(2))
+        except Exception:
+            importlib.reload(error_report)
+            error_report.report(messages, self.label, parameters)
+
+
+class ERA5ClimateData(object):
+    """ERA5 Climate Data -- values of the ERA5 and ERA5-Land reanalyses for
+    a study area, from the Copernicus Climate Data Store, as one netCDF
+    file with a time dimension. See ``era5_climate.run``.
+
+    The ribbon's button opens the add-in's own ERA5 Climate Data window,
+    which keeps the user's Copernicus key and runs THIS tool. The tool has
+    no parameter for the key: it reads the one the window saved in Windows
+    Credential Manager, so a key is never in a model, a script or the
+    Geoprocessing History."""
+
+    _MONTHS = ("January", "February", "March", "April", "May", "June",
+               "July", "August", "September", "October", "November",
+               "December")
+
+    def __init__(self):
+        self.label = "ERA5 Climate Data"
+        self.description = (
+            "Gets climate values of the ERA5 and ERA5-Land reanalyses for a "
+            "study area from the Copernicus Climate Data Store and writes "
+            "them to one netCDF file with a time dimension, by hour, day or "
+            "month, for any span of dates: air, dewpoint and surface "
+            "temperature, a day's highest and lowest temperature (by the "
+            "month, the mean of the days' highest and of the days' lowest), "
+            "precipitation, evaporation, runoff, snow (its water "
+            "equivalent, its depth, cover, density, albedo and "
+            "temperature), sunlight, cloud, "
+            "pressure, wind at 10 m and at 100 m, gusts, soil water and soil "
+            "temperature, sea surface temperature and ocean waves. The "
+            "values are written in common units (degrees Celsius, "
+            "millimetres, hectopascals, megajoules on a square metre) or in "
+            "the units of the source; the file and its metadata say of "
+            "every variable that was converted what its original units "
+            "were. The ocean waves are on larger cells "
+            "of their own, so they are written to a second file, the output "
+            "file's name with _waves added. ERA5 "
+            "covers the whole globe, land and ocean, on cells of a quarter "
+            "of a degree, from 1940. ERA5-Land covers the land on cells of a "
+            "tenth of a degree, from 1950. A reanalysis is a weather model's "
+            "reconstruction of the past, steered by observations: its values "
+            "are not measurements. A free account of the Copernicus Climate "
+            "Data Store is needed. Its key is saved once in the ERA5 Climate "
+            "Data window of the Wildlife and Forestry Tools ribbon, and the "
+            "licence of each dataset is accepted once on Copernicus's own "
+            "page, which the tool names when it is needed. Every request "
+            "waits its turn in Copernicus's queue, so a run takes minutes at "
+            "the least and can take much longer. Works at every license "
+            "level.")
+        self.category = "Data Tools"
+        self.canRunInBackground = False
+
+    @classmethod
+    def _long_date(cls, d):
+        return "{} {} {}".format(d.day, cls._MONTHS[d.month - 1], d.year)
+
+    def getParameterInfo(self):
+        C = era5_climate
+        study_area = arcpy.Parameter(
+            displayName="Study area features (points, lines or polygons; "
+                        "selection honored)",
+            name="study_area", datatype=["GPFeatureLayer", "DEFeatureClass"],
+            parameterType="Optional", direction="Input")
+        extent = arcpy.Parameter(
+            displayName="Or a rectangle as the study area",
+            name="extent", datatype="GPExtent", parameterType="Optional",
+            direction="Input")
+        dataset = arcpy.Parameter(
+            displayName="Dataset", name="dataset", datatype="GPString",
+            parameterType="Required", direction="Input")
+        dataset.filter.type = "ValueList"
+        dataset.filter.list = list(C.DATASETS)
+        dataset.value = C.SET_ERA5
+        variables = arcpy.Parameter(
+            displayName="Climate variables", name="variables",
+            datatype="GPString", parameterType="Required", direction="Input",
+            multiValue=True)
+        variables.filter.type = "ValueList"
+        variables.filter.list = list(C.LABELS)
+        variables.values = list(C.DEFAULT_LABELS)
+        time_step = arcpy.Parameter(
+            displayName="Time step", name="time_step", datatype="GPString",
+            parameterType="Required", direction="Input")
+        time_step.filter.type = "ValueList"
+        time_step.filter.list = list(C.TIME_STEPS)
+        time_step.value = C.STEP_DAILY
+        date_from = arcpy.Parameter(
+            displayName="First day", name="date_from", datatype="GPDate",
+            parameterType="Optional", direction="Input")
+        date_to = arcpy.Parameter(
+            displayName="Last day", name="date_to", datatype="GPDate",
+            parameterType="Optional", direction="Input")
+        offset = arcpy.Parameter(
+            displayName="Hours the days' clock is ahead of UTC (empty: the "
+                        "local standard time of the study area's longitude)",
+            name="day_utc_offset", datatype="GPLong",
+            parameterType="Optional", direction="Input")
+        units = arcpy.Parameter(
+            displayName="Units of the values", name="units",
+            datatype="GPString", parameterType="Optional", direction="Input")
+        units.filter.type = "ValueList"
+        units.filter.list = list(C.UNIT_CHOICES)
+        units.value = C.UNITS_COMMON
+        out_nc = arcpy.Parameter(
+            displayName="Output netCDF file", name="out_netcdf",
+            datatype="DEFile", parameterType="Optional", direction="Output")
+        try:
+            out_nc.filter.list = ["nc"]
+        except Exception:
+            pass
+        max_gb = arcpy.Parameter(
+            displayName="Largest output file allowed (GB, before "
+                        "compression)",
+            name="max_output_gb", datatype="GPDouble",
+            parameterType="Optional", direction="Input")
+        max_gb.value = C.DEFAULT_MAX_GB
+        max_wait = arcpy.Parameter(
+            displayName="Longest wait for one request (minutes)",
+            name="max_wait_minutes", datatype="GPLong",
+            parameterType="Optional", direction="Input")
+        max_wait.value = C.DEFAULT_WAIT_MINUTES
+        plan_only = arcpy.Parameter(
+            displayName="Only report what would be asked of Copernicus "
+                        "(nothing is downloaded)",
+            name="plan_only", datatype="GPBoolean",
+            parameterType="Optional", direction="Input")
+        plan_only.value = False
+        for p in (max_gb, max_wait, plan_only):
+            p.category = "Limits, and a look before the run"
+        written = arcpy.Parameter(
+            displayName="Time steps written", name="time_steps_written",
+            datatype="GPLong", parameterType="Derived", direction="Output")
+        summary = arcpy.Parameter(
+            displayName="Run summary", name="run_summary",
+            datatype="GPString", parameterType="Derived", direction="Output")
+        layers = arcpy.Parameter(
+            displayName="Layers", name="out_layers", datatype="GPRasterLayer",
+            parameterType="Derived", direction="Output", multiValue=True)
+        waves = arcpy.Parameter(
+            displayName="The ocean waves' netCDF file",
+            name="out_waves_netcdf", datatype="DEFile",
+            parameterType="Derived", direction="Output")
+        return [study_area, extent, dataset, variables, time_step, date_from,
+                date_to, offset, units, out_nc, max_gb, max_wait, plan_only,
+                written, summary, layers, waves]
+
+    def isLicensed(self):
+        return True
+
+    @staticmethod
+    def _days_clock_applies(P):
+        """True where the days' clock means something: the daily time
+        step, and the monthly one when a choice of days is among the
+        variables (the highest and lowest temperature of the day)."""
+        C = era5_climate
+        step = P["time_step"].valueAsText or C.STEP_DAILY
+        if step == C.STEP_DAILY:
+            return True
+        if step != C.STEP_MONTHLY:
+            return False
+        try:
+            chosen = C.elements_from(
+                [str(v) for v in (P["variables"].values or [])])
+        except C.Era5Error:
+            return False
+        return any(e.of_days for e in chosen)
+
+    def updateParameters(self, parameters):
+        C = era5_climate
+        P = {p.name: p for p in parameters}
+        # only a day has a clock of its own: hours are hours of UTC, and
+        # so is every month. The one exception is a monthly value of days
+        # (the mean of the days' highest and lowest temperature), whose
+        # days are days of this clock.
+        P["day_utc_offset"].enabled = self._days_clock_applies(P)
+        plan = bool(P["plan_only"].value)
+        outp = P["out_netcdf"]
+        outp.enabled = not plan
+        if plan:
+            # a look writes no file. ArcGIS deletes the file an output
+            # parameter names before the tool's code runs, and a hidden
+            # parameter keeps its value: so it is emptied, always.
+            if outp.valueAsText:
+                outp.value = None
+        elif not outp.altered and not outp.valueAsText:
+            try:
+                where = _file_output_folder()
+                if where:
+                    name, i = "ERA5_climate.nc", 2
+                    while os.path.exists(os.path.join(where, name)):
+                        name = "ERA5_climate_{}.nc".format(i)
+                        i += 1
+                    outp.value = os.path.join(where, name)
+            except Exception:
+                pass
+        return
+
+    def updateMessages(self, parameters):
+        C = era5_climate
+        P = {p.name: p for p in parameters}
+        import datetime as _dt
+        today = _dt.date.today()
+        if P["study_area"].valueAsText and P["extent"].valueAsText:
+            P["extent"].setErrorMessage(
+                "Give a study area layer or a rectangle, not both.")
+        elif not P["study_area"].valueAsText and not P["extent"].valueAsText:
+            P["study_area"].setErrorMessage(
+                "Give a study area: a layer of points, lines or polygons, or "
+                "a rectangle. The tool asks Copernicus for the cells that "
+                "hold it, and one more cell all round.")
+        dataset = P["dataset"].valueAsText or C.SET_ERA5
+        step = P["time_step"].valueAsText or C.STEP_DAILY
+        labels = [str(v) for v in (P["variables"].values or [])]
+        chosen = []
+        if labels and dataset in C.SETS and step in C.TIME_STEPS:
+            try:
+                chosen = C.elements_from(labels)
+                why = ["{}: {}".format(e.label, e.reason(dataset, step))
+                       for e in chosen if e.reason(dataset, step)]
+                if why:
+                    P["variables"].setErrorMessage(
+                        "Not offered for {} with the {} time step. {}".format(
+                            dataset, step.lower(), " ".join(why)))
+            except C.Era5Error as e:
+                P["variables"].setErrorMessage(str(e))
+        begins = C.SETS[dataset]["first"] if dataset in C.SETS \
+            else C.SETS[C.SET_ERA5]["first"]
+        d0 = d1 = None
+        try:
+            if P["date_from"].value is not None:
+                d0 = C.as_date(P["date_from"].value)
+        except C.Era5Error:
+            d0 = None
+        try:
+            if P["date_to"].value is not None:
+                d1 = C.as_date(P["date_to"].value)
+        except C.Era5Error:
+            d1 = None
+        monthly = step == C.STEP_MONTHLY
+        if d0 is None:
+            P["date_from"].setErrorMessage(
+                "Give the first day{}. {} begins on {}.".format(
+                    " (with the monthly time step, any day of the first "
+                    "month)" if monthly else "", dataset,
+                    self._long_date(begins)))
+        if d1 is None:
+            P["date_to"].setErrorMessage(
+                "Give the last day{}.".format(
+                    " (with the monthly time step, any day of the last "
+                    "month)" if monthly else ""))
+        if d0 is not None and d1 is not None:
+            if d0 > d1:
+                P["date_to"].setErrorMessage(
+                    "The first day is later than the last day.")
+            elif d0 < begins:
+                P["date_from"].setErrorMessage(
+                    "{} begins on {}: give a first day no earlier than "
+                    "that.".format(dataset, self._long_date(begins)))
+            else:
+                if monthly:
+                    before = today.replace(day=1) - _dt.timedelta(days=1)
+                    newest = (d1.year, d1.month) >= (before.year, before.month)
+                else:
+                    newest = d1 >= today - _dt.timedelta(days=10)
+                if newest:
+                    P["date_to"].setWarningMessage(
+                        "Copernicus adds a day to {0} some days after it has "
+                        "passed, and a month to its monthly values only "
+                        "after the month is over. Time steps that {0} does "
+                        "not hold yet are left out, and the run says which."
+                        .format(dataset))
+        off = P["day_utc_offset"].value
+        if P["day_utc_offset"].enabled and off is not None \
+                and not -12 <= int(off) <= 14:
+            P["day_utc_offset"].setErrorMessage(
+                "Give a whole number of hours from -12 to 14 (0 is UTC), or "
+                "leave this empty for the local standard time of the study "
+                "area's longitude.")
+        outp = P["out_netcdf"]
+        if not bool(P["plan_only"].value):
+            if not outp.valueAsText:
+                outp.setErrorMessage(
+                    "Give the netCDF file to write: a name that ends in .nc, "
+                    "in a folder.")
+            else:
+                why = C.P.check_output(outp.valueAsText)
+                if why:
+                    outp.setErrorMessage(why)
+                elif os.path.isfile(outp.valueAsText):
+                    # measured (claude_tests/era5_dialog_test.py): ArcGIS
+                    # removes the file before the tool's code runs
+                    outp.setWarningMessage(
+                        "This file exists. ArcGIS removes it when the run "
+                        "starts, before anything is asked of Copernicus: if "
+                        "the run then fails, or is cancelled during the "
+                        "wait, the file is gone. Give another name to keep "
+                        "it.")
+                else:
+                    # the ocean waves, chosen with other things, go to a
+                    # second file, which is one of the run's outputs too
+                    grids = set(e.grid for e in chosen)
+                    side = C.waves_path(outp.valueAsText)
+                    if len(grids) > 1 and side and os.path.isfile(side):
+                        if arcpy.env.overwriteOutput:
+                            outp.setWarningMessage(
+                                "The ocean waves are written to a file of "
+                                "their own, {}, and that file exists. It is "
+                                "replaced when the run ends well. Give "
+                                "another name here to keep it.".format(side))
+                        else:
+                            outp.setErrorMessage(
+                                "The ocean waves are written to a file of "
+                                "their own, {}, and that file exists. Give "
+                                "another name here, or move that file "
+                                "away.".format(side))
+        g = P["max_output_gb"].value
+        if g is not None and float(g) <= 0:
+            P["max_output_gb"].setErrorMessage(
+                "Give a number of gigabytes greater than zero.")
+        w = P["max_wait_minutes"].value
+        if w is not None and not 1 <= int(w) <= 1440:
+            P["max_wait_minutes"].setErrorMessage(
+                "Give a number of minutes from 1 to 1,440 (one day).")
+        return
+
+    @staticmethod
+    def _summary(out):
+        """What a run did, or would do, as a line of JSON for the add-in's
+        window (the derived parameter run_summary)."""
+        import json as _json
+        keep = ("dataset", "time_step", "cols", "rows", "periods", "first",
+                "last", "requests", "variables", "elements", "path", "bytes",
+                "bytes_before_compression", "downloaded_bytes", "waited",
+                "licence_pages", "licences", "clock", "units",
+                "expected_seconds")
+        got = {k: out[k] for k in keep if k in out}
+        # file by file (the ocean waves are in a file of their own)
+        got["files"] = [
+            {k: f[k] for k in ("path", "grid", "cols", "rows", "variables",
+                               "bytes", "bytes_before_compression")
+             if k in f} for f in (out.get("files") or [])]
+        got["planned_only"] = bool(out.get("planned_only"))
+        got["missing"] = len(out.get("missing") or [])
+        got["preliminary"] = len(out.get("preliminary") or [])
+        w = out.get("window")
+        if w is not None:
+            got.update({"west": w.west, "east": w.east, "south": w.south,
+                        "north": w.north})
+        if "clock" not in got and out.get("offset") is not None:
+            got["clock"] = era5_climate.offset_words(out["offset"])
+        return _json.dumps(got, sort_keys=True)
+
+    def execute(self, parameters, messages):
+        P = {p.name: p for p in parameters}
+        plan = bool(P["plan_only"].value)
+        try:
+            _scripting_hint(messages, type(self).__name__)
+            importlib.reload(gbif_occurrences)
+            importlib.reload(prism_climate)
+            importlib.reload(era5_climate)
+            C = era5_climate
+            layer = None
+            area_words = None
+            sa = P["study_area"]
+            if sa.valueAsText:
+                layer = sa.value or sa.valueAsText
+                area_words = "the features of " + os.path.basename(
+                    str(sa.valueAsText))
+            ext = None
+            if P["extent"].valueAsText:
+                ext = _extent_arg(P["extent"])
+                if not isinstance(ext, arcpy.Extent):
+                    raise C.Era5Error("The rectangle could not be read.")
+                area_words = "a rectangle"
+            if layer is not None and ext is not None:
+                raise C.Era5Error(
+                    "Give a study area layer or a rectangle, not both.")
+            g, w = P["max_output_gb"].value, P["max_wait_minutes"].value
+            out = C.run(
+                None if plan else P["out_netcdf"].valueAsText,
+                study_area=layer, extent=ext,
+                dataset=P["dataset"].valueAsText or C.SET_ERA5,
+                time_step=P["time_step"].valueAsText or C.STEP_DAILY,
+                elements=[str(v) for v in (P["variables"].values or [])],
+                date_from=P["date_from"].value, date_to=P["date_to"].value,
+                # a hidden parameter keeps its value: the clock is handed
+                # on only where it means something
+                day_offset=P["day_utc_offset"].value
+                if self._days_clock_applies(P) else None,
+                units=P["units"].valueAsText,
+                max_gb=C.DEFAULT_MAX_GB if g is None else float(g),
+                max_wait_minutes=C.DEFAULT_WAIT_MINUTES if w is None
+                else int(w),
+                plan_only=plan, messages=messages, area_words=area_words)
+            try:
+                P["run_summary"].value = self._summary(out)
+            except Exception:
+                pass
+            if out.get("planned_only"):
+                P["time_steps_written"].value = 0
+                return
+            P["time_steps_written"].value = int(out.get("periods") or 0)
+            files = out.get("files") or [out]
+            for f in files[1:]:
+                try:
+                    P["out_waves_netcdf"].value = f["path"]
+                except Exception:
+                    pass
+            # one layer for each variable, for the map (a courtesy: the
+            # files are the result). Pro takes each layer's stretch from
+            # the statistics file the engine wrote beside the netCDF
+            # file, which holds every time step, not only the first.
+            # Jeff, 5 December 2026: a layer for EVERY variable that
+            # was asked for, however many (a cap of 12 was taken out).
+            names, left = [], []
+            for f in files:
+                stem = os.path.splitext(os.path.basename(f["path"]))[0]
+                for code in f.get("variables") or []:
+                    try:
+                        name = "{}_{}".format(stem, code)
+                        arcpy.md.MakeMultidimensionalRasterLayer(
+                            f["path"], name, [code])
+                        names.append(name)
+                    except Exception:
+                        left.append(code)
+            if left:
+                messages.addMessage(
+                    "A layer could not be made for {} of the {} variables "
+                    "({}). Their values are in the {} all the same: add "
+                    "them to a map with Add Multidimensional Raster Layer."
+                    .format(len(left), len(left) + len(names),
+                            ", ".join(left),
+                            "file" if len(files) == 1 else "files"))
+            if names:
+                try:
+                    P["out_layers"].values = names
+                except Exception:
+                    pass
+        except era5_climate.Cancelled:
+            messages.addWarningMessage(
+                "Cancelled. No netCDF file was written. If a request was "
+                "waiting at Copernicus, it was taken out of its queue.")
+        except era5_climate.Era5Error as e:
             # a failure the user can act on: an error message and a clean
             # return fail the tool without a traceback
             messages.addErrorMessage(str(e))

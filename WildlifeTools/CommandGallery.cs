@@ -219,6 +219,7 @@ namespace WildlifeTools
             ("Climate", new[]
             {
                 "WildlifeTools_PRISMClimateData",
+                "WildlifeTools_ERA5ClimateData",
             }),
             ("Imagery", new[]
             {

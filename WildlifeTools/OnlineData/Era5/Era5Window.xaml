@@ -1,0 +1,11 @@
+<controls:ProWindow x:Class="WildlifeTools.OnlineData.Era5.Era5Window"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:ArcGIS.Desktop.Framework.Controls;assembly=ArcGIS.Desktop.Framework"
+        xmlns:local="clr-namespace:WildlifeTools.OnlineData.Era5"
+        Title="ERA5 Climate Data"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        Width="940" Height="720" MinWidth="780" MinHeight="600"
+        ResizeMode="CanResizeWithGrip">
+  <local:Era5Panel x:Name="panel" />
+</controls:ProWindow>

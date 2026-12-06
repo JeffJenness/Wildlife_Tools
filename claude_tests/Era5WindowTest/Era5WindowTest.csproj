@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The ERA5 Climate Data window, without ArcGIS Pro and without
+       Copernicus.
+       1. The Copernicus account class and the catalog class are compiled
+          in from the add-in's own source (no ArcGIS types in them) and
+          tried against a stand-in for Copernicus on this computer, with a
+          stand-in key. The user's real key is never read.
+       2. The panel is made from the BUILT add-in DLL and laid out at the
+          sizes of a laptop screen and of a large one, and every tab is
+          measured. No button is clicked and nothing is sent.
+       Build the add-in first (Release, ArcGIS Pro closed); see the top of
+       Program.cs. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>disable</Nullable>
+    <RootNamespace>Era5WindowTest</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\WildlifeTools\OnlineData\Era5\CopernicusAccount.cs" Link="CopernicusAccount.cs" />
+    <Compile Include="..\..\WildlifeTools\OnlineData\Era5\Era5Catalog.cs" Link="Era5Catalog.cs" />
+    <Compile Include="..\..\WildlifeTools\OnlineData\CredentialStore.cs" Link="CredentialStore.cs" />
+  </ItemGroup>
+</Project>

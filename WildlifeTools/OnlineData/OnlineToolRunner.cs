@@ -41,9 +41,12 @@ namespace WildlifeTools.OnlineData
         /// severity (0 information, 1 warning, 2 error);
         /// <paramref name="onProgress"/> the progress label and percent as
         /// they change (either may be null / -1). Both may be called on a
-        /// background thread.</summary>
+        /// background thread. With <paramref name="record"/> false the run
+        /// is not put in the Geoprocessing History and nothing is added to
+        /// the map: for a run that only reports (a look at what a request
+        /// would ask for), which writes nothing.</summary>
         internal static async Task<IGPResult> RunAsync(string toolName, IReadOnlyList<string> args,
-            Action<string, int> onMessage, Action<string, int> onProgress, CancellationToken ct)
+            Action<string, int> onMessage, Action<string, int> onProgress, CancellationToken ct, bool record = true)
         {
             string toolPath = global::WildlifeTools.ToolboxPaths.ToolPath(toolName)
                 ?? throw new InvalidOperationException("Could not find JennessEnterprisesTools.pyt next to the add-in.");
@@ -81,7 +84,7 @@ namespace WildlifeTools.OnlineData
             try
             {
                 return await Geoprocessing.ExecuteToolAsync(toolPath, args, env, ct, callback,
-                    GPExecuteToolFlags.Default | GPExecuteToolFlags.AddToHistory);
+                    record ? GPExecuteToolFlags.Default | GPExecuteToolFlags.AddToHistory : GPExecuteToolFlags.GPThread);
             }
             catch (NullReferenceException)
             {
