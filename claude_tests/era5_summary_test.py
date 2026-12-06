@@ -1,0 +1,816 @@
+# Wildlife and Forestry Tools for ArcGIS Pro
+# Copyright (C) 2000-2026 Jeff Jenness, Jenness Enterprises, Flagstaff, Arizona
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version, together with the additional terms
+# in LICENSE-ADDITIONAL-TERMS.md (preservation of the Lois Engelman
+# Memorial Award notice, marking of modified versions, use of names,
+# and an additional permission to link with ArcGIS Pro).
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Summarize ERA5 Data for Features (era5_summary.py).
+
+The test files are made by ERA5 Climate Data's own engine (era5_climate.build) from the made-up weather of
+its stand-in for Copernicus (era5_stand_in.py), as the ERA5 suites make theirs: nothing touches Copernicus and
+no key is read. The numbers are checked against the engine's own files (a day summarized from a file of hours
+must be the engine's day) and against sums worked out here by hand from the file's own values. Jeff's two
+real files in Pro_Test_Project are read too, read-only.
+
+Run with Pro's Python:
+  "C:\\Program Files\\ArcGIS\\Pro\\bin\\Python\\envs\\arcgispro-py3\\python.exe" era5_summary_test.py
+"""
+import datetime
+import importlib.machinery
+import importlib.util
+import math
+import os
+import shutil
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+import netCDF4
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOLBOXES = os.path.join(HERE, "..", "WildlifeTools", "Toolboxes")
+sys.path.insert(0, TOOLBOXES)
+sys.path.insert(0, HERE)
+from stand_in_service import no_internet  # noqa: E402
+
+guard = no_internet()
+import era5_climate as E  # noqa: E402
+import era5_summary as S  # noqa: E402
+import prism_summary as PS  # noqa: E402
+from era5_stand_in import Fake, write_nc  # noqa: E402
+
+E.stored_key = lambda: (_ for _ in ()).throw(AssertionError("the test must never read the stored key"))
+REAL_ERA5 = r"D:\ArcGIS_stuff\general_tools\Pro_Wildlife\Pro_Test_Project\ERA5_climate.nc"
+REAL_LAND = r"D:\ArcGIS_stuff\general_tools\Pro_Wildlife\Pro_Test_Project\ERA5_climate_2.nc"
+
+passed = failed = 0
+
+
+def check(name, ok, detail=""):
+    global passed, failed
+    if ok:
+        passed += 1
+    else:
+        failed += 1
+        print("FAIL  %s  %s" % (name, str(detail)[:400]))
+
+
+def raises(name, kind, fn, has=None):
+    try:
+        fn()
+        check(name, False, "nothing was raised")
+    except kind as e:
+        check(name, has is None or has in str(e), str(e)[:300])
+
+
+def near(a, b, tol=1e-6):
+    a, b = np.asarray(a, dtype="float64"), np.asarray(b, dtype="float64")
+    return a.shape == b.shape and bool(np.all(np.isclose(a, b, rtol=tol, atol=tol, equal_nan=True)))
+
+
+def deg(a):
+    return np.degrees(a)
+
+
+def ang_diff(a, b):
+    return abs((float(a) - float(b) + 180.0) % 360.0 - 180.0)
+
+
+work = tempfile.mkdtemp(prefix="era5_summary_test_")
+H = E.hour_number
+kw = dict(say=lambda t: None, warn=lambda t: None, step=lambda p, t: None, today=datetime.date(2026, 12, 4))
+BOX = (-96.9, 38.3, -96.2, 38.6)                               # near Topeka: its days' clock is UTC-6
+LAND_BOX = (10.0, 45.0, 10.45, 45.25)                          # ERA5-Land, tenths of a degree
+ALL_DAILY = ["t2m", "t2m_extremes", "tp", "gust10", "wind10", "waves"]
+
+
+def build(name, dataset, step, elements, first, last, box=BOX, **more):
+    path = os.path.join(work, name)
+    E.build(path, box, dataset, step, elements, first, last, service=Fake(**more.pop("fake", {})), **dict(kw, **more))
+    return path
+
+
+def read(path, code):
+    ds = netCDF4.Dataset(path)
+    a = np.ma.filled(np.ma.asarray(ds.variables[code][:]).astype("float64"), np.nan)
+    ds.close()
+    return a
+
+
+def pt(oid, lon, lat, ident=None):
+    return PS.Feature(oid, ident, "point", [(np.array([lon]), np.array([lat]))])
+
+
+def poly(oid, ring, ident=None):
+    xs, ys = zip(*ring)
+    return PS.Feature(oid, ident, "polygon", [(np.array(xs), np.array(ys))])
+
+
+def cell_of(src, lon, lat):
+    lt = src.lattice
+    return int(math.floor((lt.north - lat) / lt.cell)), int(math.floor((lon - lt.west) / lt.cell))
+
+
+def center(src, r, c):
+    lt = src.lattice
+    return lt.west + (c + 0.5) * lt.cell, lt.north - (r + 0.5) * lt.cell
+
+
+def csd_of(r):
+    return float(np.degrees(np.sqrt(-2.0 * np.log(min(1.0, r)))))
+
+
+# ==========================================================================================================
+#  A. the files: what the engine of ERA5 Climate Data writes, and how this tool reads it
+# ==========================================================================================================
+hours_nc = build("hours.nc", E.SET_ERA5, E.STEP_HOURLY, ["t2m", "tp", "gust10", "wind10", "waves"],
+                 "2025-02-01", "2025-02-03")
+days_nc = build("days.nc", E.SET_ERA5, E.STEP_DAILY, ALL_DAILY, "2025-01-01", "2025-02-28", day_offset=-6)
+hours_waves, days_waves = E.waves_path(hours_nc), E.waves_path(days_nc)
+months_nc = build("months.nc", E.SET_ERA5, E.STEP_MONTHLY, ["t2m", "t2m_extremes", "tp", "gust10", "wind10"],
+                  "2023-01-01", "2024-12-31", day_offset=-6)
+land_nc = build("land_days.nc", E.SET_LAND, E.STEP_DAILY, ["t2m", "tp", "snowc", "wind10"], "2025-01-10",
+                "2025-01-20", box=LAND_BOX, day_offset=1)
+check("the stand-in made every file", all(os.path.isfile(p) for p in (hours_nc, days_nc, hours_waves, days_waves,
+                                                                         months_nc, land_nc)))
+
+h = S.Era5File(hours_nc)
+check("a file of hours: what it is, read from the file",
+      h.time_step == S.HOURLY and h.dataset == E.SET_ERA5 and len(h.stamps) == 72
+      and h.stamps[0] == datetime.datetime(2025, 2, 1) and h.stamps[-1] == datetime.datetime(2025, 2, 3, 23), h.stamps[:2])
+roles = {c: (h.vars[c].role, h.vars[c].ending) for c in h.codes}
+check("the variables' roles come from their cell_methods and standard names",
+      roles["t2m"] == (S.R_MEAN, False) and roles["tp"] == (S.R_SUM, True) and roles["gust10"] == (S.R_MAX, True)
+      and roles["wd10"] == (S.R_WIND_DIR, False) and roles["u10"] == (S.R_MEAN, False), roles)
+check("a file of hours offers a steadiness the tool works out from the hours (it is not in the file)",
+      "steady10" in h.codes and h.vars["steady10"].made and h.vars["steady10"].role == S.R_STEADY
+      and h.vars["steady10"].partners == {"u": "u10", "v": "v10", "speed": "ws10"})
+check("a variable is labeled by the file's own long name, with its code", h.vars["t2m"].label ==
+      "Air temperature at 2 m above the surface (t2m)", h.vars["t2m"].label)
+check("the default clock of a file of hours is ERA5 Climate Data's own arithmetic on its longitude",
+      h.default_offset() == -6 and h.clock_for(None) == (-6, True) and h.clock_for(0) == (0, False))
+raises("a clock beyond -12 to 14 hours is refused", S.Era5SummaryError, lambda: h.clock_for(15), "-12 to 14")
+d = S.Era5File(days_nc)
+check("a file of days keeps the clock its days were made on", d.clock_text == "UTC-6" and d.clock_for(3) == (-6, False)
+      and "steady10" in d.codes and not d.vars["steady10"].made and d.vars["t2m_max"].role == S.R_MEAN
+      and d.vars["gust10"].role == S.R_MAX, (d.clock_text, d.vars["t2m_max"].methods))
+m = S.Era5File(months_nc)
+check("a file of months: months of UTC; the monthly extremes (mean over days) are averages",
+      m.time_step == S.MONTHLY and m.clock_for(5) == (0, False) and m.vars["t2m_max"].role == S.R_MEAN
+      and "mean over days" in m.vars["t2m_max"].methods and len(m.stamps) == 24 and m.step_weight(1) == 28.0)
+hw = S.Era5File(hours_waves)
+check("a waves file: each direction is weighted by the height of the same waves",
+      {c: hw.vars[c].partners.get("height") for c in ("mwd", "mdww", "mdts")} == {"mwd": "swh", "mdww": "shww", "mdts": "shts"}
+      and hw.lattice.cell == 0.5)
+check("a file names the waves' file beside it", d.companion() == days_waves and S.Era5File(days_waves).companion() == days_nc)
+
+# files this tool must not read
+plain = os.path.join(work, "plain.nc")
+ds = netCDF4.Dataset(plain, "w")
+ds.createDimension("time", 1)
+ds.close()
+raises("a netCDF file that ERA5 Climate Data did not write is refused", S.Era5SummaryError, lambda: S.Era5File(plain),
+       "not written by the ERA5 Climate Data tool")
+raw = os.path.join(work, "copernicus.nc")
+write_nc(raw, [H(datetime.datetime(2025, 1, 1, k)) for k in range(3)], [38.5, 38.25], [-96.5, -96.25],
+         [("t2m", 167, np.zeros((3, 2, 2)) + 280.0)])
+raises("a file that came from Copernicus itself is refused, and the user is told why", S.Era5SummaryError,
+       lambda: S.Era5File(raw), "came from Copernicus itself")
+raises("a file that is not there", S.Era5SummaryError, lambda: S.Era5File(os.path.join(work, "none.nc")), "no file")
+raises("a variable the file does not hold is named with what it holds", S.Era5SummaryError,
+       lambda: d.codes_from(["snow depth (sde)"]), "It holds")
+check("a variable is found by its label or by its code", d.codes_from(["tp", "Air temperature at 2 m above the "
+                                                                       "surface (t2m)"]) == ["t2m", "tp"])
+
+# ==========================================================================================================
+#  B. a day from a file of hours is the engine's own day
+# ==========================================================================================================
+P1 = pt(1, -96.55, 38.45, "a")
+G1 = poly(2, [(-96.9, 38.3), (-96.2, 38.3), (-96.2, 38.6), (-96.9, 38.6)], "b")
+rh = S.summarize(h, [P1, G1], summary=S.S_DAY, day_offset=-6)
+rd = S.summarize(d, [P1, G1], summary=S.S_EACH, date_from="2025-02-01", date_to="2025-02-02")
+check("the days of a file of hours on the clock UTC-6: the two whole days; the first and last are left out",
+      [r.label for r in rh["rows"]] == ["2025-02-01", "2025-02-02"] and rh["left_out"]["t2m"] == ["2025-01-31", "2025-02-03"]
+      and rh["offset"] == -6 and not rh["chosen_clock"], [r.label for r in rh["rows"]])
+same = []
+for code in ("t2m", "tp", "gust10", "ws10", "wd10", "u10", "v10", "steady10"):
+    same.append((code, near(rh["values"][code]["mean"], rd["values"][code]["mean"], 2e-5)))
+check("every variable of those days is the engine's own (average, total, gust, speed, direction, u, v, steadiness)",
+      all(ok for _c, ok in same), same)
+check("and the circular standard deviation of the hours is the engine's day's", near(
+    rh["values"]["wd10"]["csd"], rd["values"]["wd10"]["csd"], 2e-4))
+st = rd["values"]["steady10"]["mean"][0]
+check("for one cell the circular standard deviation of the hours is sqrt(-2 ln steadiness) (Fisher 1993)",
+      near(rd["values"]["wd10"]["csd"][0], np.degrees(np.sqrt(-2 * np.log(st))), 1e-9))
+rhw = S.summarize(hw, [pt(1, -96.5, 38.5)], summary=S.S_DAY, day_offset=-6)
+dw = S.Era5File(days_waves)
+rdw = S.summarize(dw, [pt(1, -96.5, 38.5)], summary=S.S_EACH, date_from="2025-02-01", date_to="2025-02-02")
+check("a day's wave directions from the hours, weighted by the square of the wave height, are the engine's",
+      all(near(rhw["values"][c]["mean"], rdw["values"][c]["mean"], 2e-4) for c in ("mwd", "mdww", "mdts", "swh", "mwp")),
+      [(rhw["values"][c]["mean"], rdw["values"][c]["mean"]) for c in ("mwd", "mdts")])
+
+# the clock of UTC, by hand from the file's own hours
+r0 = S.summarize(h, [P1], variables=["t2m", "tp", "gust10"], summary=S.S_DAY, day_offset=0)
+rr, cc = cell_of(h, -96.55, 38.45)
+T, TP, GU = read(hours_nc, "t2m")[:, rr, cc], read(hours_nc, "tp")[:, rr, cc], read(hours_nc, "gust10")[:, rr, cc]
+check("days of UTC: three whole days of temperature; an amount's last day needs the stamp of the next midnight",
+      [r.label for r in r0["rows"]] == ["2025-02-01", "2025-02-02", "2025-02-03"]
+      and r0["left_out"]["tp"] == ["2025-01-31", "2025-02-03"] and r0["left_out"]["t2m"] == [],
+      ([r.label for r in r0["rows"]], r0["left_out"]))
+check("a value of the moment takes the stamps 00:00 to 23:00", near(r0["values"]["t2m"]["mean"][0],
+                                                                    [T[0:24].mean(), T[24:48].mean(), T[48:72].mean()]))
+check("an amount takes the hours that END from 01:00 to 24:00, and a gust the highest of them; the day it lacks is "
+      "empty", near(r0["values"]["tp"]["mean"][0], [TP[1:25].sum(), TP[25:49].sum(), np.nan])
+      and near(r0["values"]["gust10"]["mean"][0], [GU[1:25].max(), GU[25:49].max(), np.nan]))
+
+# each hour on its own
+re_ = S.summarize(h, [P1], variables=["t2m", "tp", "steady10"], summary=S.S_EACH, warn=lambda t: said.append(t)) \
+    if False else None
+said = []
+re_ = S.summarize(h, [P1], variables=["t2m", "tp", "steady10"], summary=S.S_EACH, warn=said.append)
+check("each hour of a file of hours: a row for each stamp, in UTC, with the file's own values",
+      len(re_["rows"]) == 72 and re_["rows"][13].label == "2025-02-01 13:00 UTC" and re_["rows"][13].hour == 13
+      and re_["hourly_each"] and near(re_["values"]["tp"]["mean"][0], TP) and near(re_["values"]["t2m"]["mean"][0], T))
+check("a steadiness worked out from hours is left out of a table of single hours, and the run says why",
+      "steady10" not in re_["codes"] and any("an hour on its own has none" in t for t in said), said)
+check("with no direction spread over a single hour", "csd" not in S.summarize(h, [P1], variables=["wd10"],
+                                                                                 summary=S.S_EACH)["values"]["wd10"])
+
+# ==========================================================================================================
+#  C. by hand, from a file of days
+# ==========================================================================================================
+rr, cc = cell_of(d, -96.55, 38.45)
+jan = slice(0, 31)
+A = {c: read(days_nc, c)[jan, rr, cc] for c in ("t2m", "t2m_max", "tp", "gust10", "u10", "v10", "ws10")}
+rm = S.summarize(d, [P1], summary=S.S_MONTH)
+check("months of a file of days: January and February whole", [r.label for r in rm["rows"]] == ["2025-01", "2025-02"]
+      and rm["rows"][0].steps == 31 and rm["rows"][0].expected == 31)
+v = {c: rm["values"][c]["mean"][0, 0] for c in rm["codes"]}
+U, V, SP = A["u10"].mean(), A["v10"].mean(), A["ws10"].mean()
+check("a month: the average of its days, the total, the highest gust, the mean of the days' highs",
+      near(v["t2m"], A["t2m"].mean()) and near(v["tp"], A["tp"].sum()) and near(v["gust10"], A["gust10"].max())
+      and near(v["t2m_max"], A["t2m_max"].mean()), v)
+check("a month's wind: the direction of the mean u and v (where it comes from), steadiness, its spread",
+      ang_diff(v["wd10"], deg(np.arctan2(-U, -V)) % 360) < 1e-6 and near(v["steady10"], math.hypot(U, V) / SP)
+      and near(rm["values"]["wd10"]["csd"][0, 0], csd_of(math.hypot(U, V) / SP)), (v["wd10"], v["steady10"]))
+# a wave direction over a month: the days as observations, each weighted by the square of its mean height
+wr, wc = cell_of(dw, -96.5, 38.5)
+hgt, dirs = read(days_waves, "swh")[jan, wr, wc], read(days_waves, "mwd")[jan, wr, wc]
+a_, b_, c_ = (hgt ** 2 * np.sin(np.radians(dirs))).sum(), (hgt ** 2 * np.cos(np.radians(dirs))).sum(), (hgt ** 2).sum()
+rmw = S.summarize(dw, [pt(1, -96.5, 38.5)], variables=["mwd"], summary=S.S_MONTH)
+check("a month's wave direction from a file of days: the days weighted by the square of their mean height",
+      ang_diff(rmw["values"]["mwd"]["mean"][0, 0], deg(np.arctan2(a_, b_)) % 360) < 1e-6
+      and near(rmw["values"]["mwd"]["csd"][0, 0], csd_of(math.hypot(a_, b_) / c_)),
+      (rmw["values"]["mwd"]["mean"][0, 0], deg(np.arctan2(a_, b_)) % 360))
+hr_, hc_ = cell_of(hw, -96.5, 38.5)
+hdir = read(hours_waves, "mwd")[6:30, hr_, hc_]                # the hours of 1 February on the clock UTC-6
+check("the stand-in's hourly wave directions swing across north, so an average of degrees would be far off",
+      hdir.max() - hdir.min() > 300 and ang_diff(rhw["values"]["mwd"]["mean"][0, 0], hdir.mean()) > 60,
+      (hdir.min(), hdir.max(), rhw["values"]["mwd"]["mean"][0, 0]))
+
+# a polygon: the cells whose centers lie inside it, each by the file's own cell area; time before space
+cells = [(1, 1), (1, 2), (2, 1), (2, 2)]
+xs = [center(d, r, c) for r, c in cells]
+ring = [(min(x for x, _ in xs) - 0.1, min(y for _, y in xs) - 0.1), (max(x for x, _ in xs) + 0.1, min(y for _, y in xs) - 0.1),
+        (max(x for x, _ in xs) + 0.1, max(y for _, y in xs) + 0.1), (min(x for x, _ in xs) - 0.1, max(y for _, y in xs) + 0.1)]
+G2 = poly(3, ring)
+ds = netCDF4.Dataset(days_nc)
+area = np.asarray(ds.variables["cell_area"][:], dtype="float64")
+ds.close()
+rp = S.summarize(d, [G2], summary=S.S_MONTH, statistics=S.STATISTICS)
+w_ = np.array([area[r, c] for r, c in cells])
+by = {code: np.array([read(days_nc, code)[jan, r, c] for r, c in cells]) for code in ("t2m", "tp", "u10", "v10", "ws10")}
+t_cells = by["t2m"].mean(axis=1)
+check("a polygon: its four cells, each weighted by the file's own area, after each cell's month is made",
+      near(rp["values"]["t2m"]["mean"][0, 0], (w_ * t_cells).sum() / w_.sum())
+      and near(rp["values"]["tp"]["mean"][0, 0], (w_ * by["tp"].sum(axis=1)).sum() / w_.sum())
+      and rp["counts"][0, 0] == 4 and near(rp["values"]["t2m"]["min"][0, 0], t_cells.min()))
+Ui, Vi, Si = by["u10"].mean(axis=1), by["v10"].mean(axis=1), by["ws10"].mean(axis=1)
+Uf, Vf, Sf = (w_ * Ui).sum() / w_.sum(), (w_ * Vi).sum() / w_.sum(), (w_ * Si).sum() / w_.sum()
+cd = np.radians(deg(np.arctan2(-Ui, -Vi)))
+Rc = math.hypot((w_ * np.sin(cd)).sum(), (w_ * np.cos(cd)).sum()) / w_.sum()
+check("a polygon's wind: the direction of its cells' mean wind; the spread of the hours; the spread of its cells",
+      ang_diff(rp["values"]["wd10"]["mean"][0, 0], deg(np.arctan2(-Uf, -Vf)) % 360) < 1e-6
+      and near(rp["values"]["steady10"]["mean"][0, 0], math.hypot(Uf, Vf) / Sf)
+      and near(rp["values"]["wd10"]["csd"][0, 0], csd_of(math.hypot(Uf, Vf) / Sf))
+      and near(rp["values"]["wd10"]["sd"][0, 0], csd_of(Rc)), rp["values"]["wd10"])
+check("a direction has no lowest or highest cell, and steadiness none of the cells' statistics",
+      set(rp["values"]["wd10"]) == {"mean", "csd", "sd"} and set(rp["values"]["steady10"]) == {"mean"})
+# seasons: DJF 2025 lacks its December
+rk = S.summarize(d, [P1], variables=["t2m"], summary=S.S_SEASON, keep_incomplete=True)
+check("a season that lacks its December is kept when asked, with its count of days",
+      rk["rows"][0].label == "2025 DJF" and rk["rows"][0].steps == 59 and rk["rows"][0].expected == 90
+      and rk["partial"]["t2m"] == [("2025 DJF", 59, 90)], [r.label for r in rk["rows"]])
+raises("and with nothing whole the run says what to do", S.Era5SummaryError,
+       lambda: S.summarize(d, [P1], variables=["t2m"], summary=S.S_SEASON), "Keep periods")
+
+# ==========================================================================================================
+#  D. a file of months: seasons, water years, the average across the years
+# ==========================================================================================================
+mr, mc = cell_of(m, -96.55, 38.45)
+M = {c: read(months_nc, c)[:, mr, mc] for c in ("t2m", "t2m_max", "tp", "gust10", "u10", "v10", "ws10")}
+days_in = np.array([31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31], float)
+rs = S.summarize(m, [P1], summary=S.S_SEASON)
+mam = slice(2, 5)
+row = [i for i, r in enumerate(rs["rows"]) if r.label == "2023 MAM"][0]
+check("a season of months: each month counts for its days; amounts are added up",
+      near(rs["values"]["t2m"]["mean"][0, row], (M["t2m"][mam] * days_in[mam]).sum() / days_in[mam].sum())
+      and near(rs["values"]["tp"]["mean"][0, row], M["tp"][mam].sum())
+      and near(rs["values"]["t2m_max"]["mean"][0, row], (M["t2m_max"][mam] * days_in[mam]).sum() / days_in[mam].sum())
+      and near(rs["values"]["gust10"]["mean"][0, row], M["gust10"][mam].max()))
+Um = (M["u10"][mam] * days_in[mam]).sum() / days_in[mam].sum()
+Vm = (M["v10"][mam] * days_in[mam]).sum() / days_in[mam].sum()
+check("a season's wind direction from the months' mean u and v, each month counting for its days",
+      ang_diff(rs["values"]["wd10"]["mean"][0, row], deg(np.arctan2(-Um, -Vm)) % 360) < 1e-6)
+rw = S.summarize(m, [P1], variables=["tp"], summary=S.S_WATER)
+check("water years: 2024 whole (October 2023 to September 2024); 2023 lacks its October to December",
+      [r.label for r in rw["rows"]] == ["Water year 2024"] and near(rw["values"]["tp"]["mean"][0, 0], M["tp"][9:21].sum())
+      and rw["left_out"]["tp"] == ["Water year 2023", "Water year 2025"], [r.label for r in rw["rows"]])
+ra = S.summarize(m, [P1], variables=["t2m", "wd10", "steady10"], summary=S.S_MONTH, across_years=True)
+jan_vals = M["t2m"][[0, 12]]
+check("the average January across the years, with its lowest and highest year and their spread",
+      ra["rows"][0].label == "January" and ra["rows"][0].years == 2
+      and near(ra["values"]["t2m"]["mean"][0, 0], jan_vals.mean())
+      and near(ra["values"]["t2m"]["ylo"][0, 0], jan_vals.min()) and near(ra["values"]["t2m"]["yhi"][0, 0], jan_vals.max())
+      and near(ra["values"]["t2m"]["ysd"][0, 0], np.std(jan_vals, ddof=1)))
+yd = deg(np.arctan2(-M["u10"][[0, 12]], -M["v10"][[0, 12]]))
+Ry = math.hypot(np.sin(np.radians(yd)).sum(), np.cos(np.radians(yd)).sum()) / 2.0
+Ua, Va = M["u10"][[0, 12]].mean(), M["v10"][[0, 12]].mean()
+check("across the years a direction is that of the years' mean wind, and its spread the circular SD of the years",
+      ang_diff(ra["values"]["wd10"]["mean"][0, 0], deg(np.arctan2(-Ua, -Va)) % 360) < 1e-6
+      and near(ra["values"]["wd10"]["ysd"][0, 0], csd_of(Ry)) and "ylo" not in ra["values"]["wd10"]
+      and "ylo" in ra["values"]["steady10"])
+fields_, make_, lead_ = S.table_plan(ra, S.L_WIDE, None, False)
+check("averages across the years with a row for each feature: a direction's mean, its spread over the hours and "
+      "over the years", [f_[0] for f_ in fields_][1:6] == ["t2m_Jan", "t2m_Jan_ylo", "t2m_Jan_yhi", "t2m_Jan_ysd",
+                                                         "t2m_Feb"]
+      and "wd10_Jan" in [f_[0] for f_ in fields_] and "wd10_Jan_csd" in [f_[0] for f_ in fields_]
+      and "wd10_Jan_ysd" in [f_[0] for f_ in fields_] and "wd10_Jan_ylo" not in [f_[0] for f_ in fields_],
+      [f_[0] for f_ in fields_][:12])
+fields_, make_, lead_ = S.table_plan(ra, S.L_WIDE, None, True)
+check("and in a dBASE table", "WD_Jan" in [f_[0] for f_ in fields_] and "WZ_Jan" in [f_[0] for f_ in fields_]
+      and "WD_Jan_ysd" in [f_[0] for f_ in fields_] and all(len(f_[0]) <= 10 for f_ in fields_),
+      [f_[0] for f_ in fields_][:12])
+raw_ = S.summarize(dw, [pt(1, -96.5, 38.5)], variables=["mwd"], summary=S.S_MONTH)
+acr_ = S.summarize(dw, [pt(1, -96.5, 38.5)], variables=["mwd"], summary=S.S_MONTH, across_years=True)
+check("a wave direction averaged across a single year is that year's, and has no spread of years",
+      near(acr_["values"]["mwd"]["mean"], raw_["values"]["mwd"]["mean"]) and np.all(np.isnan(acr_["values"]["mwd"]["ysd"]))
+      and near(acr_["values"]["mwd"]["csd"], raw_["values"]["mwd"]["csd"]))
+raises("the whole span cannot be averaged across the years", S.Era5SummaryError,
+       lambda: S.summarize(m, [P1], summary=S.S_ALL, across_years=True), "nothing to average")
+raises("a file of months cannot be summarized by day", S.Era5SummaryError,
+       lambda: S.summarize(m, [P1], summary=S.S_DAY), "cannot be summarized by day")
+check("estimate: the rows and time steps of a run, from the times alone",
+      S.estimate(m, ["t2m"], summary=S.S_YEAR)[:2] == (2, 24) and S.estimate(m, ["wd10"], summary=S.S_YEAR)[1] == 72)
+
+# ==========================================================================================================
+#  E. cells without a value (ERA5-Land over the sea), and bilinear interpolation
+# ==========================================================================================================
+L = S.Era5File(land_nc)
+coast = os.path.join(work, "coast.nc")
+shutil.copy(land_nc, coast)
+ds = netCDF4.Dataset(coast, "a")
+for code in L.codes:
+    if not L.vars[code].made:
+        a = ds.variables[code][:]
+        a[:, :, 0:2] = np.ma.masked                              # the two westernmost columns: "sea"
+        ds.variables[code][:] = a
+ds.close()
+C = S.Era5File(coast)
+sea_pt = pt(1, *center(C, 1, 0))
+land_pt = pt(2, *center(C, 1, 3))
+edge = [(center(C, 1, 0)[0] - 0.04, center(C, 2, 0)[1] - 0.04), (center(C, 1, 3)[0] + 0.04, center(C, 2, 0)[1] - 0.04),
+        (center(C, 1, 3)[0] + 0.04, center(C, 1, 0)[1] + 0.04), (center(C, 1, 0)[0] - 0.04, center(C, 1, 0)[1] + 0.04)]
+rc = S.summarize(C, [sea_pt, land_pt, poly(3, edge)], variables=["t2m"], summary=S.S_ALL, statistics=[S.ST_COUNT])
+T2 = read(coast, "t2m")
+cells_land = [(r, c) for r in (1, 2) for c in (2, 3)]
+ds = netCDF4.Dataset(coast)
+area = np.asarray(ds.variables["cell_area"][:], dtype="float64")
+ds.close()
+wl = np.array([area[r, c] for r, c in cells_land])
+vl = np.array([T2[:, r, c].mean() for r, c in cells_land])
+check("a point on a cell without a value has none; a polygon's mean is of its cells that have one",
+      np.isnan(rc["values"]["t2m"]["mean"][0, 0]) and near(rc["values"]["t2m"]["mean"][1, 0], T2[:, 1, 3].mean())
+      and near(rc["values"]["t2m"]["mean"][2, 0], (wl * vl).sum() / wl.sum()) and rc["counts"][2, 0] == 4
+      and rc["no_value"]["t2m"] == [1], (rc["values"]["t2m"]["mean"][:, 0], rc["counts"][:, 0]))
+x0, y0 = center(C, 1, 1)
+bx, by_ = x0 + 0.03, y0 - 0.03                                  # among two "sea" cells and two land cells
+bp = pt(4, bx, by_)
+rb = S.summarize(C, [bp], variables=["t2m"], summary=S.S_ALL, point_method=S.PT_BILINEAR)
+rows_, cols_, ww = PS.point_cells([bx], [by_], C.lattice, bilinear=True)
+vals = np.array([T2[:, r, c].mean() for r, c in zip(rows_, cols_)])
+ok = np.isfinite(vals)
+check("bilinear: a cell without a value is left out and the others count for more",
+      len(vals) == 4 and ok.sum() == 2 and np.isfinite(rb["values"]["t2m"]["mean"][0, 0])
+      and near(rb["values"]["t2m"]["mean"][0, 0], (ww[ok] * vals[ok]).sum() / ww[ok].sum()), (vals, ww))
+
+# ==========================================================================================================
+#  F. preliminary values, names of columns, small things
+# ==========================================================================================================
+prelim_nc = build("prelim.nc", E.SET_ERA5, E.STEP_DAILY, ["t2m"], "2025-02-20", "2025-02-28", day_offset=-6,
+                  fake={"prelim_from": H(datetime.datetime(2025, 2, 26))})
+pr = S.Era5File(prelim_nc)
+ds = netCDF4.Dataset(prelim_nc)
+said_ = str(getattr(ds, "preliminary_values", ""))
+ds.close()
+check("the steps the file says are preliminary are its newest ones", pr.prelim == {6, 7, 8} or pr.prelim == {5, 6, 7, 8},
+      (pr.prelim, said_))
+rpr = S.summarize(pr, [P1], summary=S.S_ALL)
+check("and a period counts them", rpr["rows"][0].prelim == len(pr.prelim) and rpr["prelim_known"])
+check("the sentence ERA5 Climate Data writes is read in each of its forms",
+      S.preliminary_steps("All 3 time steps hold preliminary values: x", [1, 2, 3], S.DAILY) == {0, 1, 2}
+      and S.preliminary_steps("The time step holds preliminary values: x", [datetime.datetime(2025, 1, 1)], S.MONTHLY) == {0}
+      and S.preliminary_steps("2 of the 4 time steps (the first of them 2025-01-03) hold preliminary values",
+                              [datetime.datetime(2025, 1, k) for k in (1, 2, 3, 4)], S.DAILY) == {2, 3}
+      and S.preliminary_steps("", [1], S.DAILY) is None)
+codes = list(S.CODE2)
+dbf_ok = []
+for code in codes:
+    # periods of their own year, and (with ylo, yhi, ysd) the same period of every year
+    for tok, across_ in (("_202501", False), ("20250115", False), ("_2025DJF", False), ("_2025", False),
+                         ("_WY2025", False), ("_Y2025", False), ("_S2025", False), ("_all", False), ("_Jan", True),
+                         ("_DJF", True), ("_mean", True), ("_d0115", True)):
+        r = S.Row()
+        r.short, r.token = tok, "mean" if tok == "_mean" else "x"
+        names = [S.wide_field(code, r, "mean", True)]
+        if across_:
+            names += [S.wide_field(code, r, k, True) for k in ("ylo", "yhi", "ysd")]
+        if code in S.CSD2:
+            names.append(S.wide_field(code, r, "csd", True))
+        dbf_ok.append(all(len(n_) <= 10 for n_ in names))
+    for key in ("min", "max", "sd", "csd", "ylo", "yhi", "ysd"):
+        dbf_ok.append(len(S.stat_field(code, key, True)) <= 10)
+check("every column name of a dBASE table fits in ten letters, for every variable ERA5 Climate Data writes",
+      all(dbf_ok) and len(set(S.CODE2.values())) == len(set(S.CODE2)) - 1)
+check("every variable ERA5 Climate Data can write has a two-letter code",
+      all(v.code in S.CODE2 for e in E.ELEMENTS for v in e._vars), [v.code for e in E.ELEMENTS for v in e._vars
+                                                                    if v.code not in S.CODE2])
+check("the circular standard deviation: 0 for one direction, sqrt(-2 ln R) in degrees, none for R = 0",
+      S.circular_sd(1.0) == 0.0 and near(S.circular_sd(0.5), np.degrees(math.sqrt(-2 * math.log(0.5))))
+      and np.isnan(S.circular_sd(0.0)))
+check("Fisher's angular deviation follows from the same R (as the help says): within 5% for R above 0.82",
+      abs(np.degrees(math.sqrt(2 * (1 - 0.83))) / S.circular_sd(0.83) - 1) < 0.05)
+
+# ==========================================================================================================
+#  G. with ArcGIS: features, the table, its metadata, charts
+# ==========================================================================================================
+import arcpy  # noqa: E402
+
+arcpy.env.overwriteOutput = True
+gdb = os.path.join(work, "scratch.gdb")
+arcpy.management.CreateFileGDB(work, "scratch.gdb")
+wgs = arcpy.SpatialReference(4326)
+utm = arcpy.SpatialReference(32614)
+nad83 = arcpy.SpatialReference(4269)
+
+
+class Msgs(object):
+    def __init__(self):
+        self.info, self.warn = [], []
+
+    def addMessage(self, t):
+        self.info.append(t)
+
+    def addWarningMessage(self, t):
+        self.warn.append(t)
+
+    def addErrorMessage(self, t):
+        self.warn.append("ERROR " + t)
+
+
+def table_rows(path):
+    names = [f.name for f in arcpy.ListFields(path) if f.type not in ("OID",)]
+    with arcpy.da.SearchCursor(path, names) as cur:
+        return names, [list(r_) for r_ in cur]
+
+
+pts = os.path.join(gdb, "pts_utm")
+arcpy.management.CreateFeatureclass(gdb, "pts_utm", "POINT", spatial_reference=utm)
+arcpy.management.AddFields(pts, [["Name", "TEXT", "", 20, "", ""], ["Site", "LONG", "", "", "", ""]])
+want = [(1, 2), (0, 0), (2, 4)]
+with arcpy.da.InsertCursor(pts, ["SHAPE@", "Name", "Site"]) as cur:
+    for i, (r, c) in enumerate(want):
+        x, y = center(d, r, c)
+        cur.insertRow([arcpy.PointGeometry(arcpy.Point(x + 0.03, y - 0.02), wgs).projectAs(utm), "site %d" % i, 10 + i])
+feats, kind, words = S.read_features(pts, "Name", d.lattice)
+got = [tuple(int(v_[0]) for v_ in S.feature_cells(f, d)[:2]) for f in feats]
+check("points in UTM are taken to WGS 84 and fall in their cells", kind == "point" and got == want and words == "3 points",
+      got)
+lines = os.path.join(gdb, "lines")
+arcpy.management.CreateFeatureclass(gdb, "lines", "POLYLINE", spatial_reference=nad83)
+line = arcpy.Polyline(arcpy.Array([arcpy.Point(-96.85, 38.35), arcpy.Point(-96.3, 38.57)]), nad83)
+with arcpy.da.InsertCursor(lines, ["SHAPE@"]) as cur:
+    cur.insertRow([line])
+lf, _k, _w = S.read_features(lines, None, d.lattice)
+_r, _c, lw, _h = S.feature_cells(lf[0], d)
+geo = line.projectAs(wgs).getLength("GEODESIC", "METERS")
+check("a line's cells are weighted by the length inside each; together they are the line's length on WGS 84",
+      abs(lw.sum() - geo) / geo < 1e-4 and len(lw) >= 3, (lw.sum(), geo))
+polys = os.path.join(gdb, "polys")
+arcpy.management.CreateFeatureclass(gdb, "polys", "POLYGON", spatial_reference=nad83)
+with arcpy.da.InsertCursor(polys, ["SHAPE@"]) as cur:
+    cur.insertRow([arcpy.PointGeometry(arcpy.Point(*center(d, 1, 2)), nad83).buffer(0.3)])
+pf, _k, _w = S.read_features(polys, None, d.lattice)
+n_v = sum(len(p_[0]) for p_ in pf[0].parts) - 1
+check("a geodatabase circle (a true curve) becomes straight pieces within a four-hundredth of a cell of it",
+      n_v > 36 and 0.3 * (1 - math.cos(math.pi / n_v)) <= d.lattice.cell / 400.0 + 1e-9, n_v)
+
+m_ = Msgs()
+out = os.path.join(gdb, "by_month")
+res = S.run(pts, days_nc, out, id_field="Name", summary=S.S_MONTH, messages=m_, layer_name="pts_utm")
+names, rows = table_rows(out)
+check("a run: a row for each point and month, with the file's names for the columns",
+      names[:9] == ["Feat_OID", "Name", "Period", "Start_Date", "End_Date", "Year", "N_Steps", "N_Expected", "t2m"]
+      and "wd10_csd" in names and "steady10" in names and len(rows) == 6 and res["written"] == 6, names)
+r1 = [r_ for r_ in rows if r_[1] == "site 0" and r_[2] == "2025-01"][0]
+check("and the engine's numbers, to seven significant digits", abs(r1[names.index("t2m")] - read(days_nc, "t2m")[jan, 1, 2].mean()) < 1e-4)
+check("the run tells of the waves' file beside the main one",
+      any("summarize it in a run of its own" in t for t in m_.info), m_.info[:3])
+md = arcpy.metadata.Metadata(out)
+root = ET.fromstring(md.xml)
+attrs = {a.findtext("attrlabl"): a.findtext("attrdef") or "" for a in root.findall("eainfo/detailed/attr")}
+check("the table's metadata defines every column, with its units (Jeff, 6 December 2026)",
+      all(n_ in attrs and attrs[n_] for n_ in names) and "Units: degrees Celsius" in attrs["t2m"]
+      and "Units: millimeters" in attrs["tp"] and "circular standard deviation" in attrs["wd10_csd"]
+      and "Units: degrees" in attrs["wd10_csd"] and "The columns" in (md.description or ""),
+      [n_ for n_ in names if not attrs.get(n_)])
+check("and says how to cite the data", "Copernicus" in (md.credits or "") and "Neither the European Commission"
+      in (md.accessConstraints or ""))
+specs = res["charts"]
+check("charts for every variable but the direction", [s_["code"] for s_ in specs] ==
+      [c for c in res["codes"] if c != "wd10"] and res["no_charts"] is None)
+png = os.path.join(work, "month_chart.png")
+ch = S.build_charts(specs[:1], data_source=out)[0]
+ch.exportToPNG(png, 600, 400)
+check("a chart draws outside ArcGIS Pro", os.path.isfile(png) and os.path.getsize(png) > 2000)
+
+# a dBASE table, short names, -999
+folder = os.path.join(work, "out_folder")
+os.makedirs(folder)
+m_ = Msgs()
+res = S.run(lines, days_nc, os.path.join(folder, "lines"), summary=S.S_ALL, statistics=S.STATISTICS,
+            variables=["t2m", "steady10", "wd10"], messages=m_)
+names, rows = table_rows(res["table"])
+check("a dBASE table: .dbf, and the statistics' names cut to ten letters",
+      res["table"].endswith(".dbf") and all(len(n_) <= 10 for n_ in names) and "wd10_csd" in names and "wd10_sd" in names
+      and "t2m_min" in names, names)
+# comma-separated text
+m_ = Msgs()
+res = S.run(pts, days_nc, os.path.join(folder, "points.csv"), summary=S.S_ALL, messages=m_)
+check("comma-separated text", res["table"].lower().endswith("points.csv") and os.path.isfile(res["table"]))
+# the format with a row for each feature
+m_ = Msgs()
+res = S.run(pts, days_nc, os.path.join(gdb, "wide"), id_field="Site", layout=S.L_WIDE, summary=S.S_MONTH,
+            variables=["t2m", "wd10"], messages=m_)
+names, rows = table_rows(os.path.join(gdb, "wide"))
+check("a row for each feature: t2m_2025_01, wd10_2025_01_csd", names == ["Feat_OID", "Site", "t2m_2025_01", "t2m_2025_02",
+                                                                        "wd10_2025_01", "wd10_2025_01_csd",
+                                                                        "wd10_2025_02", "wd10_2025_02_csd"], names)
+res = S.run(pts, days_nc, os.path.join(folder, "wide.dbf"), layout=S.L_WIDE, summary=S.S_MONTH, variables=["t2m", "wd10"],
+            messages=Msgs())
+names, rows = table_rows(res["table"])
+check("and in a dBASE table: two-letter codes", names == ["Feat_OID", "T2_202501", "T2_202502", "WD_202501",
+                                                          "WZ_202501", "WD_202502", "WZ_202502"], names)
+raises("hours do not fit a dBASE table with a row for each feature", S.Era5SummaryError,
+       lambda: S.run(pts, hours_nc, os.path.join(folder, "hours_wide.dbf"), layout=S.L_WIDE, variables=["t2m"],
+                     messages=Msgs()), "ten letters")
+# an hourly table: the hour in a column of its own; a chart by the hour
+res = S.run(pts, hours_nc, os.path.join(gdb, "hours"), variables=["t2m", "tp"], messages=Msgs())
+names, rows = table_rows(os.path.join(gdb, "hours"))
+check("each hour: Start_Date holds the hour, and Hour_UTC says it", "Hour_UTC" in names and len(rows) == 216
+      and rows[13][names.index("Hour_UTC")] == 13 and rows[13][names.index("Start_Date")].hour == 13)
+ch = S.build_charts(res["charts"][:1], data_source=os.path.join(gdb, "hours"))[0]
+png = os.path.join(work, "hour_chart.png")
+ch.exportToPNG(png, 600, 400)
+check("a chart along the hours draws", res["charts"][0]["interval"] == ("HOURS", 1) and os.path.getsize(png) > 2000)
+# Jeff's ERA5-Land file: the sea
+m_ = Msgs()
+sea = os.path.join(gdb, "sea")
+arcpy.management.CreateFeatureclass(gdb, "sea", "POINT", spatial_reference=nad83)
+with arcpy.da.InsertCursor(sea, ["SHAPE@"]) as cur:
+    for x, y in ((-123.1, 37.6), (-121.49, 38.58)):
+        cur.insertRow([arcpy.PointGeometry(arcpy.Point(x, y), nad83)])
+res = S.run(sea, REAL_LAND, os.path.join(gdb, "sea_out"), summary=S.S_ALL, messages=m_)
+names, rows = table_rows(os.path.join(gdb, "sea_out"))
+check("Jeff's ERA5-Land file: a point at sea has no value, and the run names it and points to bilinear",
+      rows[0][names.index("t2m")] is None and rows[1][names.index("t2m")] is not None
+      and any("ERA5-Land holds no value over the sea" in t and "bilinear" in t for t in m_.warn), m_.warn)
+check("and the last day's preliminary values are counted", rows[1][names.index("N_Prelim")] == 1)
+
+# Jeff's two real files by hand: the whole month at a point
+for path_ in (REAL_ERA5, REAL_LAND):
+    src = S.Era5File(path_)
+    x, y = -121.49, 38.58                                       # Sacramento
+    r, c = cell_of(src, x, y)
+    rr_ = S.summarize(src, [pt(1, x, y)], summary=S.S_ALL)
+    vals = {code: read(path_, code)[:, r, c] for code in ("t2m", "tp", "u10", "v10", "ws10")}
+    U, V = vals["u10"].mean(), vals["v10"].mean()
+    check("Jeff's {} file at Sacramento, by hand: September's mean, total, wind direction and steadiness".format(src.dataset),
+          near(rr_["values"]["t2m"]["mean"][0, 0], vals["t2m"].mean(), 1e-6)
+          and near(rr_["values"]["tp"]["mean"][0, 0], vals["tp"].sum(), 1e-6)
+          and ang_diff(rr_["values"]["wd10"]["mean"][0, 0], deg(np.arctan2(-U, -V)) % 360) < 1e-6
+          and near(rr_["values"]["steady10"]["mean"][0, 0], math.hypot(U, V) / vals["ws10"].mean(), 1e-6),
+          (rr_["values"]["t2m"]["mean"][0, 0], vals["t2m"].mean()))
+    src.close()
+
+# ==========================================================================================================
+#  H. the tool in the toolbox: its dialog pass by pass, and a run through arcpy (from a COPY of the toolbox)
+# ==========================================================================================================
+copy_dir = os.path.join(work, "Toolboxes_copy")
+shutil.copytree(TOOLBOXES, copy_dir, ignore=shutil.ignore_patterns("__pycache__"))
+pyt_copy = os.path.join(copy_dir, "JennessEnterprisesTools.pyt")
+loader = importlib.machinery.SourceFileLoader("jenness_pyt_copy_e5s", pyt_copy)
+spec = importlib.util.spec_from_loader("jenness_pyt_copy_e5s", loader)
+pyt = importlib.util.module_from_spec(spec)
+loader.exec_module(pyt)
+tool = pyt.SummarizeERA5Data()
+real = tool.getParameterInfo()
+check("the tool's parameters, in the order a script gives them",
+      [p_.name for p_ in real] == ["in_features", "id_field", "era5_data", "variables", "date_from", "date_to",
+                                   "summarize_by", "first_month", "last_month", "day_utc_offset", "across_years",
+                                   "keep_incomplete", "layout", "point_method", "statistics", "out_table", "open_chart",
+                                   "rows_written"], [p_.name for p_ in real])
+check("the tool is in the toolbox's list, in the Ecological Analysis toolset, with its help page",
+      pyt.SummarizeERA5Data in pyt.Toolbox().tools and tool.category == "Ecological Analysis Tools"
+      and tool.label == S.TOOL and pyt._HELP_PAGES.get("SummarizeERA5Data") ==
+      "ecological-analysis/summarize-era5-data-for-features.html")
+
+
+class Filter(object):
+    def __init__(self):
+        self.list, self.type = [], ""
+
+
+class Box(object):
+    def __init__(self, name, value=None):
+        self.name, self.value = name, value
+        self.hasBeenValidated, self.altered, self.enabled = True, False, True
+        self.derived, self.in_model = False, False
+        self.filter = Filter()
+        self.error = self.warning = None
+
+    @property
+    def values(self):
+        return self.value if isinstance(self.value, list) else None if self.value in (None, "") else [self.value]
+
+    @values.setter
+    def values(self, v):
+        self.value = list(v) if v else None
+
+    @property
+    def valueAsText(self):
+        if self.value in (None, "", []):
+            return None
+        return ";".join(str(v) for v in self.value) if isinstance(self.value, list) else str(self.value)
+
+    def isInputValueDerived(self):
+        return self.derived
+
+    def setErrorMessage(self, text):
+        self.error, self.warning = text, None
+
+    def setWarningMessage(self, text):
+        self.error, self.warning = None, text
+
+    def hasError(self):
+        return self.error is not None
+
+
+class Dialog(object):
+    def __init__(self):
+        self.tool = pyt.SummarizeERA5Data()
+        self.boxes = [Box(p_.name, p_.value) for p_ in self.tool.getParameterInfo()]
+        self.b = {b.name: b for b in self.boxes}
+
+    def opened(self, **given):
+        for name, value in given.items():
+            self.b[name].value, self.b[name].altered = value, True
+        for b in self.boxes:
+            b.hasBeenValidated = False
+        self.tool.updateParameters(self.boxes)
+        for b in self.boxes:
+            b.hasBeenValidated = True
+        return self
+
+    def sets(self, name, value):
+        box = self.b[name]
+        box.value, box.altered, box.hasBeenValidated = value, value not in (None, "", []), False
+        self.tool.updateParameters(self.boxes)
+        box.hasBeenValidated = True
+        return self
+
+    def messages(self):
+        for b in self.boxes:
+            b.error = b.warning = None
+        data = self.b["era5_data"]
+        if data.valueAsText and not arcpy.Exists(data.valueAsText) and not (data.in_model or data.derived):
+            data.error = "ERROR 000732"
+        self.tool.updateMessages(self.boxes)
+        return {b.name: b.error for b in self.boxes if b.error}, {b.name: b.warning for b in self.boxes if b.warning}
+
+
+arcpy.env.workspace = gdb
+dlg = Dialog().opened()
+check("the dialog opens with every variable ERA5 Climate Data can write, and no clock",
+      dlg.b["variables"].filter.list == S.catalog_labels() and not dlg.b["day_utc_offset"].enabled)
+dlg.sets("in_features", pts)
+check("choosing the features suggests a table named after them", os.path.basename(dlg.b["out_table"].valueAsText or "")
+      == "pts_utm_ERA5", dlg.b["out_table"].valueAsText)
+dlg.sets("era5_data", days_nc)
+d_labels = S.outline(days_nc).labels()
+check("choosing a file of days: its own variables, its first and last day, and no 'Each day'",
+      dlg.b["variables"].filter.list == d_labels and dlg.b["variables"].value == d_labels
+      and dlg.b["date_from"].value == datetime.datetime(2025, 1, 1) and dlg.b["date_to"].value == datetime.datetime(2025, 2, 28)
+      and S.S_DAY not in dlg.b["summarize_by"].filter.list and not dlg.b["day_utc_offset"].enabled)
+errs, warns = dlg.messages()
+check("and the dialog has no complaint", errs == {} and warns == {}, (errs, warns))
+dlg.sets("summarize_by", S.S_SEASON)
+errs, warns = dlg.messages()
+check("seasons of January and February: DJF lacks its December, and the dialog says nothing is whole",
+      "summarize_by" in errs and "Keep periods" in errs["summarize_by"], errs)
+dlg.sets("summarize_by", S.S_MONTH).sets("variables", [d_labels[0]])
+dlg.sets("era5_data", hours_nc)
+h_labels = S.outline(hours_nc).labels()
+check("choosing a file of hours: 'Each day', the clock, and the variable the user checked kept by its code",
+      S.S_DAY in dlg.b["summarize_by"].filter.list and dlg.b["day_utc_offset"].enabled
+      and dlg.b["variables"].value == [h_labels[0]] and dlg.b["variables"].filter.list == h_labels)
+dlg.sets("summarize_by", S.S_EACH)
+check("each hour on its own needs no clock", not dlg.b["day_utc_offset"].enabled)
+dlg.sets("summarize_by", S.S_DAY).sets("day_utc_offset", 20)
+errs, warns = dlg.messages()
+check("a clock beyond -12 to 14 is refused", "day_utc_offset" in errs, errs)
+dlg.sets("day_utc_offset", None)
+gone = os.path.join(work, "to_come.nc")
+dlg.b["era5_data"].in_model = True
+dlg.sets("era5_data", gone)
+errs, warns = dlg.messages()
+check("in a model, a file that an earlier step will write is a warning, and every variable is offered",
+      "era5_data" in warns and "Nothing is at" in warns["era5_data"] and "era5_data" not in errs
+      and dlg.b["variables"].filter.list == S.catalog_labels(), (errs, warns))
+
+arcpy.ImportToolbox(pyt_copy)
+out = os.path.join(gdb, "by_arcpy")
+got = arcpy.jenness.SummarizeERA5Data(in_features=pts, id_field="Name", era5_data=days_nc, variables=["t2m", "wd10"],
+                                      summarize_by=S.S_MONTH, out_table=out)
+names, rows = table_rows(out)
+check("a run through arcpy, with variables named by their codes alone: the table and its count of rows",
+      got.getOutput(0) == out and int(got.getOutput(1)) == 6 and names[3:] == ["Start_Date", "End_Date", "Year", "N_Steps",
+                                                                             "N_Expected", "t2m", "wd10", "wd10_csd"],
+      names)
+check("its messages give the help page and the lines a script needs",
+      "summarize-era5-data-for-features.html" in got.getMessages() and "arcpy.jenness.SummarizeERA5Data" in got.getMessages())
+try:
+    arcpy.jenness.SummarizeERA5Data(pts, None, plain, out_table=os.path.join(gdb, "never"))
+    check("a file ERA5 Climate Data did not write fails the tool, without a traceback", False, "it ran")
+except arcpy.ExecuteError as e:
+    check("a file ERA5 Climate Data did not write fails the tool, without a traceback",
+          "not written by the ERA5 Climate Data tool" in str(e) and "Traceback" not in str(e), str(e)[:300])
+
+out = os.path.join(gdb, "by_arcpy_hours")
+got = arcpy.jenness.SummarizeERA5Data(in_features=pts, id_field="Name", era5_data=hours_nc,
+                                      variables="t2m;tp;wd10;steady10", summarize_by="Each day", day_utc_offset=0,
+                                      point_method=S.PT_BILINEAR, out_table=out)
+names, rows = table_rows(out)
+check("the help's second example: codes in one text, days of UTC from a file of hours, the steadiness worked out",
+      names[-5:] == ["t2m", "tp", "wd10", "wd10_csd", "steady10"] and len(rows) == 9
+      and "The days' clock: UTC" in got.getMessages(), names)
+
+# the tool's help (sidecar) against the tool
+side = ET.parse(os.path.join(TOOLBOXES, "JennessEnterprisesTools.SummarizeERA5Data.pyt.xml")).getroot()
+ps_ = side.findall("tool/parameters/param")
+check("the help file lists the tool's parameters in order, with their labels, kinds and directions",
+      [(p_.get("name"), p_.get("displayname"), p_.get("type"), p_.get("direction")) for p_ in ps_]
+      == [(p_.name, p_.displayName, p_.parameterType, p_.direction) for p_ in real],
+      [(p_.get("name"), p_.get("displayname")) for p_ in ps_])
+summary_text = ET.tostring(side.find("tool/summary"), encoding="unicode")
+samples = "".join(c_.text or "" for c_ in side.findall("tool/scriptExamples/scriptExample/code"))
+usage = side.find("tool/usage").text or ""
+usage_all = ET.tostring(side.find("tool/usage"), encoding="unicode")
+check("its summary links the help page and repeats the tool's description",
+      "summarize-era5-data-for-features.html" in summary_text and tool.description in summary_text.replace("\n", " "))
+check("every way to summarize is listed in the first example, as the dialog words it",
+      all("'{}'".format(s_) in samples for s_ in S.SUMMARIES))
+check("the help says how to draw the directions with Polar Plots, and defines the two-letter codes",
+      "Polar Plots" in usage_all and "From attribute field" in usage_all and "Exclude negative values" in usage_all
+      and all("{} {}".format(v_, k_) in usage_all for k_, v_ in S.CODE2.items() if k_ != "pev"))
+check("and never says a hidden parameter is greyed out", "grey" not in ET.tostring(side, encoding="unicode").lower()
+      and "gray" not in ET.tostring(side, encoding="unicode").lower())
+
+for x in (h, d, m, hw, dw, L, C, pr):
+    x.close()
+print("\n%d passed, %d failed" % (passed, failed))
+sys.exit(1 if failed else 0)

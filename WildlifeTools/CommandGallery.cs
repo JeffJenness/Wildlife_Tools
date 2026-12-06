@@ -185,6 +185,7 @@ namespace WildlifeTools
             ("Climate", new[]
             {
                 "WildlifeTools_SummarizePRISMData",
+                "WildlifeTools_SummarizeERA5Data",
             }),
         })
         {

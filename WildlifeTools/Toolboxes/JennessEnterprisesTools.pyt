@@ -106,6 +106,7 @@ _HELP_PAGES = {
     "LoadBurnSeverityBundle": "data-tools/load-burn-severity-bundle.html",
     "PRISMClimateData": "data-tools/prism-climate-data.html",
     "SummarizePRISMData": "ecological-analysis/summarize-prism-data-for-features.html",
+    "SummarizeERA5Data": "ecological-analysis/summarize-era5-data-for-features.html",
     "NAIPImagery": "data-tools/naip-imagery.html",
     "MultiSunHillshade": "cartography/multi-sun-hillshade.html",
     "NormalizeExistingHSM": "corridor-designer-tools/normalize-existing-hsm.html",
@@ -225,6 +226,7 @@ import prism_climate  # noqa: E402
 import prism_summary  # noqa: E402
 import naip_imagery  # noqa: E402
 import era5_climate  # noqa: E402
+import era5_summary  # noqa: E402
 import tool_metadata  # noqa: E402
 import error_report   # noqa: E402
 
@@ -1168,7 +1170,7 @@ class Toolbox(object):
                       RAVGBurnSeverity, BAERBurnSeverity,
                       LoadBurnSeverityBundle, PRISMClimateData,
                       SummarizePRISMData, NAIPImagery,
-                      ERA5ClimateData]
+                      ERA5ClimateData, SummarizeERA5Data]
 
 
 class LoCoHStandard(object):
@@ -21786,6 +21788,495 @@ class ERA5ClimateData(object):
         except Exception:
             importlib.reload(error_report)
             error_report.report(messages, self.label, parameters)
+
+
+class SummarizeERA5Data(object):
+    """Summarize ERA5 Data for Features -- a table of ERA5 or ERA5-Land
+    climate data for the points, lines or polygons of a layer, from a
+    netCDF file of ERA5 Climate Data. See ``era5_summary.run``."""
+
+    def __init__(self):
+        self.label = "Summarize ERA5 Data for Features"
+        self.description = (
+            "Makes a table of ERA5 or ERA5-Land climate data for the points, "
+            "lines or polygons of a layer, from the netCDF file that the ERA5 "
+            "Climate Data tool writes: the variables the file holds, for "
+            "every time step in a span or summarized by day, month, season, "
+            "calendar year, water year or a season of your own, and "
+            "optionally averaged across the years. Amounts are added up, "
+            "other values are averaged and a gust gives the period's "
+            "highest; a wind or wave direction is a vector mean, never an "
+            "average of degrees, with its circular standard deviation. A "
+            "point has the value of its cell or a value interpolated from "
+            "the four nearest cells; a line is summarized by the cells it "
+            "crosses, weighted by the length of line in each; a polygon by "
+            "the cells whose centers lie inside it, weighted by their true "
+            "areas. The table has a row for each feature and period, or a "
+            "row for each feature with a column for each variable and "
+            "period. Works at every license level.")
+        self.category = "Ecological Analysis Tools"
+        self.canRunInBackground = False
+
+    def getParameterInfo(self):
+        S = era5_summary
+        feats = arcpy.Parameter(
+            displayName="Features (points, lines or polygons; selection "
+                        "honored)",
+            name="in_features", datatype="GPFeatureLayer",
+            parameterType="Required", direction="Input")
+        feats.filter.list = ["Point", "Multipoint", "Polyline", "Polygon"]
+        idf = arcpy.Parameter(
+            displayName="Field that names each feature (the table always "
+                        "has the object ID)",
+            name="id_field", datatype="Field", parameterType="Optional",
+            direction="Input")
+        idf.parameterDependencies = [feats.name]
+        # A raster layer is taken as well, so that a layer of the map that
+        # shows the netCDF file can be dragged into the box (as in Summarize
+        # PRISM Data for Features).
+        data = arcpy.Parameter(
+            displayName="ERA5 data: the netCDF file from ERA5 Climate Data",
+            name="era5_data", datatype=["DEFile", "GPRasterLayer"],
+            parameterType="Required", direction="Input")
+        variables = arcpy.Parameter(
+            displayName="Variables (empty for all the file holds)",
+            name="variables", datatype="GPString", parameterType="Optional",
+            direction="Input", multiValue=True)
+        variables.filter.type = "ValueList"
+        variables.filter.list = S.catalog_labels()
+        date_from = arcpy.Parameter(
+            displayName="First day (empty for the first in the file)",
+            name="date_from", datatype="GPDate", parameterType="Optional",
+            direction="Input")
+        date_to = arcpy.Parameter(
+            displayName="Last day (empty for the last in the file)",
+            name="date_to", datatype="GPDate", parameterType="Optional",
+            direction="Input")
+        summary = arcpy.Parameter(
+            displayName="Summarize by", name="summarize_by",
+            datatype="GPString", parameterType="Required", direction="Input")
+        summary.filter.type = "ValueList"
+        summary.filter.list = list(S.SUMMARIES)
+        summary.value = S.S_EACH
+        first_month = arcpy.Parameter(
+            displayName="First month of the year or of the season",
+            name="first_month", datatype="GPString",
+            parameterType="Optional", direction="Input")
+        first_month.filter.type = "ValueList"
+        first_month.filter.list = list(S.MONTHS)
+        first_month.enabled = False
+        last_month = arcpy.Parameter(
+            displayName="Last month of the season", name="last_month",
+            datatype="GPString", parameterType="Optional", direction="Input")
+        last_month.filter.type = "ValueList"
+        last_month.filter.list = list(S.MONTHS)
+        last_month.enabled = False
+        clock = arcpy.Parameter(
+            displayName="Hours the days' clock is ahead of UTC (empty: the "
+                        "local standard time of the file's longitude)",
+            name="day_utc_offset", datatype="GPLong",
+            parameterType="Optional", direction="Input")
+        clock.enabled = False
+        across = arcpy.Parameter(
+            displayName="Then average each period across the years (the "
+                        "mean January, the mean water year)",
+            name="across_years", datatype="GPBoolean",
+            parameterType="Optional", direction="Input")
+        across.value = False
+        keep = arcpy.Parameter(
+            displayName="Keep periods that lack some of their time steps",
+            name="keep_incomplete", datatype="GPBoolean",
+            parameterType="Optional", direction="Input")
+        keep.value = False
+        layout = arcpy.Parameter(
+            displayName="Layout of the table", name="layout",
+            datatype="GPString", parameterType="Required", direction="Input")
+        layout.filter.type = "ValueList"
+        layout.filter.list = list(S.LAYOUTS)
+        layout.value = S.L_LONG
+        point_method = arcpy.Parameter(
+            displayName="Value at a point", name="point_method",
+            datatype="GPString", parameterType="Optional", direction="Input")
+        point_method.filter.type = "ValueList"
+        point_method.filter.list = list(S.POINT_METHODS)
+        point_method.value = S.PT_CELL
+        stats = arcpy.Parameter(
+            displayName="Also, for the cells of each line or polygon",
+            name="statistics", datatype="GPString", parameterType="Optional",
+            direction="Input", multiValue=True)
+        stats.filter.type = "ValueList"
+        stats.filter.list = list(S.STATISTICS)
+        out_table = arcpy.Parameter(
+            displayName="Output table", name="out_table", datatype="DETable",
+            parameterType="Required", direction="Output")
+        open_chart = arcpy.Parameter(
+            displayName="Open the charts of the table (one for each "
+                        "variable but the directions)",
+            name="open_chart", datatype="GPBoolean",
+            parameterType="Optional", direction="Input")
+        open_chart.value = False
+        written = arcpy.Parameter(
+            displayName="Rows written", name="rows_written",
+            datatype="GPLong", parameterType="Derived", direction="Output")
+        return [feats, idf, data, variables, date_from, date_to, summary,
+                first_month, last_month, clock, across, keep, layout,
+                point_method, stats, out_table, open_chart, written]
+
+    def isLicensed(self):
+        return True
+
+    @staticmethod
+    def _path(P):
+        """(the file the tool is given, a sentence when a layer stood for
+        it). A raster layer that shows the file is replaced by the file."""
+        p = P["era5_data"]
+        item = None
+        try:
+            item = p.value
+        except Exception:
+            item = None
+        if item is None:
+            item = p.valueAsText
+        return era5_summary.data_path(item, SummarizePRISMData._map_layer)
+
+    @staticmethod
+    def _outline(P):
+        """(what the file holds, None) or (None, why it could not be read);
+        (None, None) when no file is given yet."""
+        S = era5_summary
+        if not P["era5_data"].valueAsText:
+            return None, None
+        try:
+            path, _note = SummarizeERA5Data._path(P)
+            return S.outline(path), None
+        except S.Era5SummaryError as e:
+            if SummarizePRISMData._derived(P["era5_data"]):
+                return None, None
+            return None, str(e)
+        except Exception as e:
+            if SummarizePRISMData._derived(P["era5_data"]):
+                return None, None
+            return None, "The file could not be read: {}".format(e)
+
+    @staticmethod
+    def _not_yet(P):
+        """A sentence when the file is not on disk yet and its name is that
+        of a netCDF file (an earlier step of a model writes it), else None.
+        See SummarizePRISMData._not_yet: updateMessages gives it as a
+        warning, which leaves the tool ready to run."""
+        try:
+            path, _note = SummarizeERA5Data._path(P)
+        except Exception:
+            return None
+        if not path or os.path.exists(path):
+            return None
+        if not prism_summary.absent([path]):
+            return None
+        if not path.lower().endswith(".nc"):
+            return None
+        return ("Nothing is at {} yet. When an earlier step of a model "
+                "writes it, this tool reads it as the model runs, and checks "
+                "the variables, the dates and the other choices then."
+                .format(path))
+
+    @staticmethod
+    def _clock_applies(P, o):
+        """The days' clock is asked for only of a file of hours, and only
+        when the periods are longer than its hours."""
+        S = era5_summary
+        summary = P["summarize_by"].valueAsText or S.S_EACH
+        return o is not None and o.time_step == S.HOURLY and summary != S.S_EACH
+
+    def updateParameters(self, parameters):
+        S = era5_summary
+        P = {p.name: p for p in parameters}
+        first = _first_validation_cycle(parameters)
+        data_new = not first and not P["era5_data"].hasBeenValidated
+        o, _err = self._outline(P)
+        vp = P["variables"]
+        if o is not None:
+            labels = o.labels()
+            vp.filter.list = labels
+            by_code = {S.code_of(l): l for l in labels}
+            current = [str(v) for v in (vp.values or [])]
+            if data_new:
+                # What the USER checked stays checked where this file holds
+                # it; what the tool had checked for another file gives way to
+                # every variable of this one (as in Summarize PRISM Data).
+                kept = [by_code[S.code_of(v)] for v in current
+                        if S.code_of(v) in by_code]
+                vp.values = kept if (vp.altered and kept) else labels
+            elif any(v not in labels for v in current):
+                # a variable named by its code alone (a script), or by the
+                # label of another file: the label this file gives it
+                vp.values = [by_code.get(S.code_of(v), v) for v in current]
+            if data_new and o.stamps:
+                import datetime as _dt
+                span = (o.stamps[0].date(), o.stamps[-1].date())
+                for p, day in ((P["date_from"], span[0]),
+                               (P["date_to"], span[1])):
+                    inside = False
+                    try:
+                        have = S._as_date(p.value)
+                        inside = have is not None and span[0] <= have <= span[1]
+                    except Exception:
+                        pass
+                    if not (p.altered and inside):
+                        p.value = _dt.datetime(day.year, day.month, day.day)
+            allowed = [s for s in S.SUMMARIES
+                       if S.summary_allowed(s, o.time_step) is None
+                       and not (s == S.S_DAY and o.time_step != S.HOURLY)]
+            sp = P["summarize_by"]
+            sp.filter.list = allowed
+            if not first and sp.valueAsText not in allowed:
+                sp.value = S.S_EACH
+        else:
+            # no file chosen yet, or one an earlier step of a model has yet
+            # to write: every variable ERA5 Climate Data can write
+            vp.filter.list = S.catalog_labels()
+            P["summarize_by"].filter.list = list(S.SUMMARIES)
+            if data_new and P["era5_data"].valueAsText:
+                if not vp.altered:
+                    vp.values = None
+                for p in (P["date_from"], P["date_to"]):
+                    if not p.altered:
+                        p.value = None
+        summary = P["summarize_by"].valueAsText or S.S_EACH
+        P["first_month"].enabled = summary in (S.S_YEAR_FROM, S.S_OWN)
+        P["last_month"].enabled = summary == S.S_OWN
+        P["day_utc_offset"].enabled = self._clock_applies(P, o)
+        P["across_years"].enabled = summary != S.S_ALL
+        kind = SummarizePRISMData._kind(P)
+        layout = P["layout"].valueAsText or S.L_LONG
+        P["point_method"].enabled = kind in (None, "point")
+        P["statistics"].enabled = kind != "point" and layout == S.L_LONG
+        P["open_chart"].enabled = (layout == S.L_LONG and summary != S.S_ALL)
+        outp = P["out_table"]
+        # a name the tool suggests is one that is free now, and follows the
+        # features; a name the user gave is never touched (as in Summarize
+        # PRISM Data)
+        if not outp.altered and P["in_features"].valueAsText:
+            try:
+                ws = str(arcpy.env.workspace or arcpy.env.scratchGDB or "")
+                if ws and not mahalanobis.is_memory_workspace(ws):
+                    stem = os.path.splitext(os.path.basename(
+                        str(P["in_features"].valueAsText)))[0]
+                    name = arcpy.ValidateTableName(stem + "_ERA5", ws)
+                    sug = _unique_name(name, ws)
+                    if not _same_suggestion(outp.valueAsText, sug):
+                        outp.value = sug
+            except Exception:
+                pass
+        return
+
+    def updateMessages(self, parameters):
+        S = era5_summary
+        P = {p.name: p for p in parameters}
+        try:
+            given = P["out_table"].valueAsText
+            nowhere = (None if mahalanobis.has_model_variable(given)
+                       else S.output_problem(given))
+        except Exception:
+            nowhere = None
+        if nowhere:
+            P["out_table"].setErrorMessage(nowhere)
+        try:
+            refused = bool(P["era5_data"].hasError())
+        except Exception:
+            refused = True
+        o, err = self._outline(P)
+        if err:
+            later = None if refused else self._not_yet(P)
+            if not later:
+                P["era5_data"].setErrorMessage(err)
+                return
+            P["era5_data"].setWarningMessage(later)
+        summary = P["summarize_by"].valueAsText or S.S_EACH
+        fm, lm = P["first_month"].valueAsText, P["last_month"].valueAsText
+        ok = True
+        if summary == S.S_YEAR_FROM and not fm:
+            P["first_month"].setErrorMessage(
+                "Choose the month the year starts in.")
+            ok = False
+        if summary == S.S_OWN:
+            if not fm:
+                P["first_month"].setErrorMessage(
+                    "Choose the first month of the season.")
+                ok = False
+            if not lm:
+                P["last_month"].setErrorMessage(
+                    "Choose the last month of the season. A season may run "
+                    "across the new year: November to March, for example.")
+                ok = False
+        d0 = d1 = None
+        try:
+            d0 = S._as_date(P["date_from"].value)
+            d1 = S._as_date(P["date_to"].value)
+        except Exception:
+            ok = False
+        if d0 is not None and d1 is not None and d0 > d1:
+            P["date_to"].setErrorMessage(
+                "The first day is later than the last day.")
+            ok = False
+        clock = P["day_utc_offset"].value \
+            if self._clock_applies(P, o) else None
+        if clock is not None and not -12 <= int(clock) <= 14:
+            P["day_utc_offset"].setErrorMessage(
+                "Give a whole number of hours from -12 to 14 (0 is UTC), or "
+                "leave this empty for the local standard time of the file's "
+                "longitude.")
+            ok = False
+        across = bool(P["across_years"].value) and summary != S.S_ALL
+        keep = bool(P["keep_incomplete"].value)
+        layout = P["layout"].valueAsText or S.L_LONG
+        if o is None or not ok:
+            return
+        why = S.summary_allowed(summary, o.time_step)
+        if why:
+            P["summarize_by"].setErrorMessage(why)
+            return
+        try:
+            if o.stamps:
+                a, b = o.stamps[0].date(), o.stamps[-1].date()
+                if (d1 is not None and d1 < a) or (d0 is not None and d0 > b):
+                    P["date_from"].setErrorMessage(
+                        "The file runs from {} to {}: no time step lies in the "
+                        "span of dates asked for.".format(a.isoformat(),
+                                                          b.isoformat()))
+                    return
+            labels = [str(v) for v in (P["variables"].values or [])]
+            if labels and not any(S.code_of(v) in o.codes for v in labels):
+                return
+            rows_each, _steps, left = S.estimate(
+                o, labels or None, d0, d1, summary, fm, lm, across, keep,
+                clock)
+            if rows_each == 0:
+                P["summarize_by"].setErrorMessage(
+                    "No period of these dates has all its time steps, so "
+                    "there is nothing to summarize. Check \"Keep periods "
+                    "that lack some of their time steps\", choose a longer "
+                    "span of dates, or summarize another way."
+                    if left else
+                    "The file holds no time step in the span of dates asked "
+                    "for.")
+                return
+            if left:
+                P["keep_incomplete"].setWarningMessage(
+                    "{} period(s) lack some of their time steps and will be "
+                    "left out (counted once for each variable). The run's "
+                    "messages name them.".format(S.n0(left)))
+            outp = P["out_table"].valueAsText or ""
+            dbf = bool(outp) and mahalanobis.is_dbf_table(outp)
+            if layout == S.L_WIDE:
+                codes, _dropped = S.codes_for(o, labels or None, summary)
+                kf = {c: S.keys_of(o.vars[c].role, [], across,
+                                   S.time_spread_given(o, o.vars[c].role,
+                                                       summary))
+                      for c in codes}
+                why = S.too_wide(S.columns_needed(
+                    rows_each, kf, layout,
+                    bool(P["id_field"].valueAsText)), dbf)
+                if why:
+                    P["layout"].setErrorMessage(why)
+                    return
+            elif rows_each >= 500 and P["in_features"].valueAsText:
+                try:
+                    f = P["in_features"]
+                    n = int(arcpy.management.GetCount(
+                        f.value or f.valueAsText)[0])
+                    if n * rows_each >= 2000000:
+                        P["layout"].setWarningMessage(
+                            "This will write {} rows: {} for each of {} "
+                            "features.".format(S.n0(n * rows_each),
+                                               S.n0(rows_each), S.n0(n)))
+                except Exception:
+                    pass
+        except S.Era5SummaryError as e:
+            P["summarize_by"].setErrorMessage(str(e))
+        except Exception:
+            pass
+        return
+
+    def execute(self, parameters, messages):
+        P = {p.name: p for p in parameters}
+        try:
+            _scripting_hint(messages, type(self).__name__)
+            importlib.reload(gbif_occurrences)
+            importlib.reload(era5_climate)
+            importlib.reload(prism_summary)
+            importlib.reload(era5_summary)
+            S = era5_summary
+            feats = P["in_features"]
+            layer = feats.value or feats.valueAsText
+            summary = P["summarize_by"].valueAsText or S.S_EACH
+            path, note = self._path(P)
+            if note:
+                messages.addMessage(note)
+            # a hidden parameter keeps its value: the clock is handed on only
+            # where it means something (a file of hours); the engine itself
+            # uses the file's own clock otherwise
+            clock = P["day_utc_offset"].value
+            out = S.run(
+                layer, path,
+                P["out_table"].valueAsText,
+                id_field=P["id_field"].valueAsText or None,
+                variables=[str(v) for v in (P["variables"].values or [])],
+                date_from=P["date_from"].value, date_to=P["date_to"].value,
+                summary=summary,
+                first_month=P["first_month"].valueAsText or None,
+                last_month=P["last_month"].valueAsText or None,
+                across_years=bool(P["across_years"].value)
+                and summary != S.S_ALL,
+                layout=P["layout"].valueAsText or S.L_LONG,
+                point_method=P["point_method"].valueAsText or S.PT_CELL,
+                statistics=[str(v) for v in (P["statistics"].values or [])],
+                keep_incomplete=bool(P["keep_incomplete"].value),
+                day_offset=clock if summary != S.S_EACH else None,
+                messages=messages,
+                layer_name=os.path.basename(str(feats.valueAsText)))
+            P["rows_written"].value = int(out.get("written") or 0)
+            if out.get("table") and out["table"] != P["out_table"].valueAsText:
+                try:
+                    P["out_table"].value = out["table"]
+                except Exception:
+                    pass
+            if P["open_chart"].value:
+                specs = out.get("charts") or []
+                if specs:
+                    try:
+                        P["out_table"].charts = S.build_charts(specs)
+                        messages.addMessage(
+                            "{} chart(s) of the table were made, one for "
+                            "each variable but the directions. In ArcGIS Pro "
+                            "they are opened, and listed under the table in "
+                            "the Contents pane: {}.".format(len(specs), "; ".join(
+                                s["title"] for s in specs)))
+                    except Exception as e:
+                        messages.addWarningMessage(
+                            "The charts could not be made: {}".format(e))
+                else:
+                    messages.addWarningMessage("No chart was made. {}".format(
+                        out.get("no_charts") or "").strip())
+        except era5_summary.Cancelled:
+            messages.addWarningMessage("Cancelled. No table was written.")
+        except (era5_summary.Era5SummaryError, prism_summary.PrismError) as e:
+            messages.addErrorMessage(str(e))
+        except arcpy.ExecuteError as e:
+            messages.addErrorMessage(str(e) or arcpy.GetMessages(2))
+        except Exception:
+            importlib.reload(error_report)
+            error_report.report(messages, self.label, parameters)
+
+    def postExecute(self, parameters):
+        """After ArcGIS Pro has put the table in the map: opens its charts,
+        when charts were asked for (as Summarize PRISM Data does)."""
+        try:
+            P = {p.name: p for p in parameters}
+            if P["open_chart"].value and P["out_table"].valueAsText:
+                era5_summary.open_charts(P["out_table"].valueAsText)
+        except Exception:
+            pass
+        return
 
 
 # Every tool of the toolbox checks where it is asked to write

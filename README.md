@@ -210,6 +210,12 @@ inside ArcGIS Pro.
   across the years. Reads the netCDF file that PRISM Climate Data writes, and
   PRISM grids already on the computer as BIL or TIFF files or geodatabase
   rasters.
+- **Summarize ERA5 Data for Features** – a table of ERA5 or ERA5-Land climate
+  data for the points, lines or polygons of a layer, from the netCDF file that
+  ERA5 Climate Data writes: for every time step, or by day, month, season,
+  calendar year, water year or a season of your own, and averaged across the
+  years. Wind and wave directions are vector means, with their circular
+  standard deviations.
 
 ### Geometric Tools
 
