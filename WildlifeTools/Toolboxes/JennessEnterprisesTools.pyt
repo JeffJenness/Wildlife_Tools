@@ -132,6 +132,7 @@ _HELP_PAGES = {
     "UnionCorridors": "corridor-designer-tools/union-corridors.html",
     "VRM": "topographic-analysis/vector-ruggedness-measure.html",
     "VoronoiPolygons": "geometric-tools/voronoi-polygons.html",
+    "WeatherStationData": "data-tools/weather-station-data.html",
     "WeightedSummaryStatistics": "corridor-designer-tools/weighted-summary-statistics.html",
 }
 if _HERE not in sys.path:
@@ -227,6 +228,7 @@ import prism_summary  # noqa: E402
 import naip_imagery  # noqa: E402
 import era5_climate  # noqa: E402
 import era5_summary  # noqa: E402
+import weather_stations  # noqa: E402
 import tool_metadata  # noqa: E402
 import error_report   # noqa: E402
 
@@ -1170,7 +1172,8 @@ class Toolbox(object):
                       RAVGBurnSeverity, BAERBurnSeverity,
                       LoadBurnSeverityBundle, PRISMClimateData,
                       SummarizePRISMData, NAIPImagery,
-                      ERA5ClimateData, SummarizeERA5Data]
+                      ERA5ClimateData, SummarizeERA5Data,
+                      WeatherStationData]
 
 
 class LoCoHStandard(object):
@@ -20185,9 +20188,12 @@ class PRISMClimateData(object):
                     fold.setWarningMessage(
                         "No folder has been chosen yet, so the files will go "
                         "to {}. They are whole-country grids and can take "
-                        "many gigabytes: to keep them somewhere else, choose "
-                        "a folder here. The tool remembers the folder for "
-                        "every project.".format(where))
+                        "many gigabytes. You may choose any folder here, and "
+                        "the tool remembers it for every project. If other "
+                        "people who use this tool share a network drive with "
+                        "you, it is best that all of you choose the same "
+                        "folder on that drive: each grid is then downloaded "
+                        "once for everyone.".format(where))
                 elif how == C.HOW_REMADE:
                     fold.setWarningMessage(
                         "The folder remembered from an earlier run, {}, is "
@@ -21790,6 +21796,7 @@ class ERA5ClimateData(object):
             error_report.report(messages, self.label, parameters)
 
 
+@_folder_tables
 class SummarizeERA5Data(object):
     """Summarize ERA5 Data for Features -- a table of ERA5 or ERA5-Land
     climate data for the points, lines or polygons of a layer, from a
@@ -22277,6 +22284,373 @@ class SummarizeERA5Data(object):
         except Exception:
             pass
         return
+
+
+def _meters_of(param):
+    """A GPLinearUnit's value in meters, or None when it is empty, has no
+    unit, or is in degrees (a distance on the ground is wanted)."""
+    parts = (param.valueAsText or "").strip().split()
+    if not parts:
+        return None
+    try:
+        value = float(parts[0].replace(",", "."))
+    except ValueError:
+        return None
+    unit = parts[1] if len(parts) > 1 else "Unknown"
+    if unit.lower() in ("unknown", "decimaldegrees"):
+        return None
+    try:
+        return value * arcpy.LinearUnitConversionFactor(unit, "Meters")
+    except Exception:
+        return None
+
+
+@_folder_tables
+class WeatherStationData(object):
+    """Weather Station Data -- daily, monthly or hourly records of NOAA's
+    weather stations (GHCN-Daily and GHCNh) for a study area, as a point
+    feature class of the stations and a table of their values. See
+    ``weather_stations.run``.
+
+    The ribbon's button opens the add-in's own Weather Station Data window,
+    which lists the stations before anything else is downloaded (a run of
+    THIS tool with a list file) and then runs this tool."""
+
+    def __init__(self):
+        self.label = "Weather Station Data"
+        self.description = (
+            "Gets the records of NOAA's weather stations for a study area, "
+            "anywhere in the world, and writes a point feature class of the "
+            "stations and a table of their values by day, month or hour: "
+            "every element a station records (temperature, precipitation, "
+            "snow, wind, humidity, pressure, weather types and more). The "
+            "data come from NOAA's National Centers for Environmental "
+            "Information: the Global Historical Climatology Network - Daily "
+            "(GHCN-Daily) and - hourly (GHCNh). Where a station's daily "
+            "record stops (in Kenya, India, Brazil and other countries, on "
+            "24 August 2025), its days "
+            "go on from the hourly reports NOAA files under the same station "
+            "ID, where there are any; every other hourly record is a station "
+            "of its own. Months are made from the "
+            "days by NOAA's own rules for its Global Summary of the Month. "
+            "The downloaded files are kept in a folder outside every project "
+            "and reused. No account is needed. Works at every license "
+            "level.")
+        self.category = "Data Tools"
+        self.canRunInBackground = False
+
+    def getParameterInfo(self):
+        W = weather_stations
+        study_area = arcpy.Parameter(
+            displayName="Study area features (points, lines or polygons; "
+                        "selection honored)",
+            name="study_area", datatype=["GPFeatureLayer", "DEFeatureClass"],
+            parameterType="Optional", direction="Input")
+        distance = arcpy.Parameter(
+            displayName="Stations within this distance of the features",
+            name="distance", datatype="GPLinearUnit",
+            parameterType="Optional", direction="Input")
+        distance.value = "0 Kilometers"
+        extent = arcpy.Parameter(
+            displayName="Or a rectangle as the study area",
+            name="extent", datatype="GPExtent", parameterType="Optional",
+            direction="Input")
+        ids = arcpy.Parameter(
+            displayName="Or NOAA station IDs (separated by commas)",
+            name="station_ids", datatype="GPString",
+            parameterType="Optional", direction="Input")
+        time_step = arcpy.Parameter(
+            displayName="Time step", name="time_step", datatype="GPString",
+            parameterType="Required", direction="Input")
+        time_step.filter.type = "ValueList"
+        time_step.filter.list = list(W.TIME_STEPS)
+        time_step.value = W.STEP_DAILY
+        date_from = arcpy.Parameter(
+            displayName="First day", name="date_from", datatype="GPDate",
+            parameterType="Optional", direction="Input")
+        date_to = arcpy.Parameter(
+            displayName="Last day", name="date_to", datatype="GPDate",
+            parameterType="Optional", direction="Input")
+        clock = arcpy.Parameter(
+            displayName="Clock of the days built from hourly reports",
+            name="clock", datatype="GPString", parameterType="Optional",
+            direction="Input")
+        clock.filter.type = "ValueList"
+        clock.filter.list = list(W.CLOCKS)
+        clock.value = W.CLOCK_LOCAL
+        out_fc = arcpy.Parameter(
+            displayName="Output station feature class", name="out_stations",
+            datatype="DEFeatureClass", parameterType="Optional",
+            direction="Output")
+        out_table = arcpy.Parameter(
+            displayName="Output table of values", name="out_table",
+            datatype="DETable", parameterType="Optional", direction="Output")
+        folder = arcpy.Parameter(
+            displayName="Folder for the downloaded NOAA files (remembered "
+                        "for every project)",
+            name="download_folder", datatype="DEFolder",
+            parameterType="Optional", direction="Input")
+        keep = arcpy.Parameter(
+            displayName="Keep the downloaded files for later runs",
+            name="keep_downloads", datatype="GPBoolean",
+            parameterType="Optional", direction="Input")
+        keep.value = True
+        flagged = arcpy.Parameter(
+            displayName="Keep values that failed NOAA's quality checks "
+                        "(marked in the table)",
+            name="keep_flagged", datatype="GPBoolean",
+            parameterType="Optional", direction="Input")
+        flagged.value = False
+        max_gb = arcpy.Parameter(
+            displayName="Largest download allowed (GB)",
+            name="max_download_gb", datatype="GPDouble",
+            parameterType="Optional", direction="Input")
+        max_gb.value = W.DEFAULT_MAX_GB
+        list_file = arcpy.Parameter(
+            displayName="Only list the stations, to this file (JSON)",
+            name="list_file", datatype="DEFile", parameterType="Optional",
+            direction="Output")
+        try:
+            list_file.filter.list = ["json"]
+        except Exception:
+            pass
+        for p in (keep, flagged, max_gb, list_file):
+            p.category = "Quality checks and downloading"
+        written = arcpy.Parameter(
+            displayName="Rows written", name="rows_written",
+            datatype="GPLong", parameterType="Derived", direction="Output")
+        return [study_area, distance, extent, ids, time_step, date_from,
+                date_to, clock, out_fc, out_table, folder, keep, flagged,
+                max_gb, list_file, written]
+
+    def isLicensed(self):
+        return True
+
+    def updateParameters(self, parameters):
+        W = weather_stations
+        P = {p.name: p for p in parameters}
+        listing = bool(P["list_file"].valueAsText)
+        for name in ("out_stations", "out_table"):
+            p = P[name]
+            p.enabled = not listing
+            # a hidden output keeps its value, and ArcGIS deletes what an
+            # output names before the run: so it is emptied, always
+            if listing and p.valueAsText:
+                p.value = None
+        if not listing:
+            where = arcpy.env.workspace
+            for name, stem in (("out_stations", "Weather_Stations"),
+                               ("out_table", "Weather_Station_Records")):
+                p = P[name]
+                if not p.altered and not p.valueAsText and where:
+                    try:
+                        p.value = arcpy.CreateUniqueName(stem, where)
+                    except Exception:
+                        pass
+        P["distance"].enabled = bool(P["study_area"].valueAsText)
+        fold = P["download_folder"]
+        if not fold.altered and not fold.valueAsText:
+            try:
+                offer = W.folder_to_offer()
+                if offer:
+                    fold.value = offer
+            except Exception:
+                pass
+        return
+
+    def updateMessages(self, parameters):
+        W = weather_stations
+        P = {p.name: p for p in parameters}
+        import datetime as _dt
+        given = [n for n in ("study_area", "extent", "station_ids")
+                 if P[n].valueAsText]
+        if len(given) > 1:
+            P[given[1]].setErrorMessage(
+                "Give one study area: a layer, a rectangle, or station IDs.")
+        elif not given:
+            P["study_area"].setErrorMessage(
+                "Give a study area: a layer of points, lines or polygons (with "
+                "a distance for points and lines), a rectangle, or NOAA "
+                "station IDs.")
+        if P["study_area"].valueAsText:
+            m = _meters_of(P["distance"])
+            if P["distance"].valueAsText and m is None:
+                P["distance"].setErrorMessage(
+                    "Give a distance on the ground, with its unit (for "
+                    "example 10 Kilometers).")
+            elif m is not None and m < 0:
+                P["distance"].setErrorMessage("Give a distance of 0 or more.")
+            else:
+                try:
+                    shape = arcpy.Describe(P["study_area"].value).shapeType
+                except Exception:
+                    shape = ""
+                if shape in ("Point", "Multipoint", "Polyline") and not m:
+                    P["distance"].setErrorMessage(
+                        "Points and lines hold no stations of their own: give "
+                        "the distance around them in which stations are "
+                        "used.")
+        if P["extent"].valueAsText and len(given) == 1:
+            # ArcGIS puts a rectangle's lesser longitude first: 170 to -170
+            # arrives as -170 to 170, 340 degrees wide and not the 20 across
+            # 180 degrees that was meant (Jeff, 7 December 2026)
+            try:
+                e = _extent_arg(P["extent"])
+                sr = getattr(e, "spatialReference", None)
+                degrees = sr is None or getattr(sr, "type", "") in (
+                    "Geographic", "Unknown", "") or not getattr(sr, "name", "")
+                wide = float(e.XMax) - float(e.XMin)
+                if (degrees and 180.0 < wide < 360.0
+                        and -180.0 <= e.XMin and e.XMax <= 180.0):
+                    P["extent"].setWarningMessage(
+                        "This rectangle is {:g} degrees of longitude wide, "
+                        "from {:g} to {:g}. If you meant the {:g} degrees "
+                        "that lie across 180 degrees of longitude, give its "
+                        "longitudes as {:g} to {:g}. ArcGIS puts the lesser "
+                        "longitude first, so that 170 to -170 is read as "
+                        "-170 to 170; a longitude counted past 180 is kept "
+                        "as it is typed.".format(
+                            wide, e.XMin, e.XMax, 360.0 - wide, e.XMax,
+                            e.XMin + 360.0))
+            except Exception:
+                pass
+        d0 = d1 = None
+        try:
+            d0 = W.as_date(P["date_from"].value)
+        except W.StationError:
+            d0 = None
+        try:
+            d1 = W.as_date(P["date_to"].value)
+        except W.StationError:
+            d1 = None
+        if d0 is None:
+            P["date_from"].setErrorMessage("Give the first day.")
+        if d1 is None:
+            P["date_to"].setErrorMessage("Give the last day.")
+        if d0 is not None and d1 is not None:
+            if d0 > d1:
+                P["date_to"].setErrorMessage(
+                    "The first day is later than the last day.")
+            elif d1 >= _dt.date.today() - _dt.timedelta(days=5):
+                P["date_to"].setWarningMessage(
+                    "NOAA's newest days reach its files a few days after they "
+                    "pass (in some countries a month or more): the run says, "
+                    "country by country, how far the files reach.")
+        if not P["list_file"].valueAsText:
+            for name, what in (("out_stations", "the station feature class"),
+                               ("out_table", "the table of values")):
+                if P[name].enabled and not P[name].valueAsText:
+                    P[name].setErrorMessage("Give " + what + ".")
+            t = P["out_table"].valueAsText
+            if t and os.path.splitext(os.path.basename(t))[0].strip().lower() in (
+                    "values", "select", "table", "from", "where", "order",
+                    "group", "date", "day", "month", "year"):
+                P["out_table"].setErrorMessage(
+                    "\"{}\" is a word that geodatabases keep for themselves: "
+                    "give the table another name.".format(
+                        os.path.splitext(os.path.basename(t))[0]))
+        fold = P["download_folder"]
+        try:
+            if fold.valueAsText:
+                why = W.check_folder(fold.valueAsText)
+                kept = W.remembered_folder()
+                if why:
+                    fold.setErrorMessage(why)
+                elif (P["keep_downloads"].value is not False and kept
+                        and os.path.isdir(kept)
+                        and not W.same_folder(kept, fold.valueAsText)):
+                    fold.setWarningMessage(
+                        "The tool remembers another folder from an earlier "
+                        "run: {}. Running with this folder makes it the one "
+                        "remembered. A file that is in the other folder and "
+                        "not in this one will be downloaded again; to avoid "
+                        "that, move the contents of that folder into this "
+                        "one first.".format(kept))
+            else:
+                where, how, lost = W.choose_folder(None)
+                if how == W.HOW_DEFAULT:
+                    fold.setWarningMessage(
+                        "No folder has been chosen yet, so the files will go "
+                        "to {}. You may choose any folder here, and the tool "
+                        "remembers it for every project. The first run "
+                        "downloads NOAA's station lists (about {} MB), and "
+                        "every run adds the files of its stations. If other "
+                        "people who use this tool share a network drive with "
+                        "you, it is best that all of you choose the same "
+                        "folder on that drive: each file is then downloaded "
+                        "once for everyone.".format(where, W.CATALOG_MB))
+                elif how == W.HOW_LOST:
+                    fold.setWarningMessage(
+                        "The folder remembered from an earlier run, {}, "
+                        "cannot be found. If it is on a drive that is not "
+                        "connected, connect the drive and open this tool "
+                        "again. Otherwise the files will go to {}.".format(
+                            lost, where))
+        except Exception:
+            pass
+        g = P["max_download_gb"].value
+        if g is not None and float(g) <= 0:
+            P["max_download_gb"].setErrorMessage(
+                "Give a number of gigabytes greater than zero.")
+        return
+
+    def execute(self, parameters, messages):
+        P = {p.name: p for p in parameters}
+        try:
+            _scripting_hint(messages, type(self).__name__)
+            importlib.reload(gbif_occurrences)
+            importlib.reload(weather_stations)
+            W = weather_stations
+            layer = None
+            area_words = None
+            sa = P["study_area"]
+            if sa.valueAsText:
+                layer = sa.value or sa.valueAsText
+                m = _meters_of(P["distance"]) or 0.0
+                area_words = "the features of {}{}".format(
+                    os.path.basename(str(sa.valueAsText)),
+                    " and {} around them".format(P["distance"].valueAsText)
+                    if m else "")
+            ext = None
+            if P["extent"].valueAsText:
+                ext = _extent_arg(P["extent"])
+                if not isinstance(ext, arcpy.Extent):
+                    raise W.StationError("The rectangle could not be read.")
+                area_words = "a rectangle"
+            g = P["max_download_gb"].value
+            out = W.run(
+                P["out_stations"].valueAsText or None,
+                P["out_table"].valueAsText or None,
+                layer=layer, distance_m=_meters_of(P["distance"]) or 0.0,
+                extent=ext, station_ids=P["station_ids"].valueAsText,
+                time_step=P["time_step"].valueAsText or W.STEP_DAILY,
+                date_from=P["date_from"].value, date_to=P["date_to"].value,
+                clock=P["clock"].valueAsText or W.CLOCK_LOCAL,
+                keep_flagged=bool(P["keep_flagged"].value),
+                download_folder=P["download_folder"].valueAsText or None,
+                keep_downloads=P["keep_downloads"].value is not False,
+                max_download_gb=W.DEFAULT_MAX_GB if g is None else float(g),
+                list_file=P["list_file"].valueAsText or None,
+                messages=messages, area_words=area_words)
+            P["rows_written"].value = int(out.get("written") or 0)
+        except weather_stations.Cancelled:
+            messages.addWarningMessage(
+                "Cancelled. Nothing was written."
+                + (" The files already downloaded are kept, so the next run "
+                   "will not fetch them again."
+                   if P["keep_downloads"].value is not False else
+                   " The station files this run had downloaded were deleted; "
+                   "files kept from earlier runs, and NOAA's station lists, "
+                   "stay in the folder."))
+        except weather_stations.StationError as e:
+            # a failure the user can act on: an error message and a clean
+            # return fail the tool without a traceback
+            messages.addErrorMessage(str(e))
+        except arcpy.ExecuteError as e:
+            messages.addErrorMessage(str(e) or arcpy.GetMessages(2))
+        except Exception:
+            importlib.reload(error_report)
+            error_report.report(messages, self.label, parameters)
 
 
 # Every tool of the toolbox checks where it is asked to write

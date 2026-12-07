@@ -668,6 +668,15 @@ check("folder: the default folder is used and made",
 check("folder: the run says where the files go and that a folder can be given",
       any("none is remembered" in s and TEST_DEFAULT in s and "remembers it for every project" in s for s in lA.said),
       lA.said)
+check("folder: and that people who share a network drive should give the same folder",
+      any("none is remembered" in s and "share a network drive" in s and "the same folder" in s for s in lA.said)
+      and not any("network drive" in s for s in lA.warned), lA.said)
+check("folder: the same is said when the default folder is the one given, and nothing of another folder given",
+      P.folder_notes("given", TEST_DEFAULT)[0] is not None and TEST_DEFAULT in P.folder_notes("given", TEST_DEFAULT)[0]
+      and "share a network drive" in P.folder_notes("given", TEST_DEFAULT)[0]
+      and P.folder_notes("given", TEST_DEFAULT)[1] is False
+      and P.folder_notes("given", os.path.join(work, "elsewhere")) == (None, False),
+      P.folder_notes("given", TEST_DEFAULT))
 check("folder: using the default writes no settings file", not os.path.exists(TEST_SETTINGS))
 check("folder: the dialog is offered the default folder once it is there", P.folder_to_offer() == TEST_DEFAULT)
 

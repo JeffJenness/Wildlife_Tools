@@ -285,6 +285,14 @@
     <Content Include="Images\ERA5ClimateData_32.png" />
     <Content Include="DarkImages\ERA5ClimateData_16.png" />
     <Content Include="DarkImages\ERA5ClimateData_32.png" />
+    <Content Include="Images\SummarizeERA5Data_16.png" />
+    <Content Include="Images\SummarizeERA5Data_32.png" />
+    <Content Include="DarkImages\SummarizeERA5Data_16.png" />
+    <Content Include="DarkImages\SummarizeERA5Data_32.png" />
+    <Content Include="Images\WeatherStationData_16.png" />
+    <Content Include="Images\WeatherStationData_32.png" />
+    <Content Include="DarkImages\WeatherStationData_16.png" />
+    <Content Include="DarkImages\WeatherStationData_32.png" />
     <Content Include="Images\NAIPImagery_16.png" />
     <Content Include="Images\NAIPImagery_32.png" />
     <Content Include="DarkImages\NAIPImagery_16.png" />

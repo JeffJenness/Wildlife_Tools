@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+<!-- Summarize ERA5 Data for Features: a globe with its graticule and a streak of wind across it (as ERA5 Climate Data), and a table -->
+<rect x="1.5" y="1.5" width="24" height="24" rx="3" fill="#E6F1FA" stroke="#1F4E79" stroke-width="1.2"/>
+<circle cx="11.6" cy="11.6" r="7.8" fill="#9FD0F2" stroke="#1F4E79" stroke-width="1.2"/>
+<ellipse cx="11.6" cy="11.6" rx="3.5" ry="7.8" fill="none" stroke="#1F4E79" stroke-width="0.8"/>
+<path d="M3.8 11.6 H19.4 M5.3 7.5 H17.9 M5.3 15.7 H17.9" fill="none" stroke="#1F4E79" stroke-width="0.8"/>
+<path d="M2.8 9.5 H13.8 C17.1 9.5 17.1 5 14 5.4" fill="none" stroke="#E8730C" stroke-width="1.9" stroke-linecap="round"/>
+<path d="M2.8 13.7 H10.6" fill="none" stroke="#E8730C" stroke-width="1.9" stroke-linecap="round"/>
+<rect x="15.5" y="16.5" width="15" height="14" rx="1.5" fill="#FFFFFF" stroke="#1F4E79" stroke-width="1.2"/>
+<path d="M16.1 17.1 H29.9 V21 H16.1 Z" fill="#1F4E79"/>
+<path d="M16.1 24 H29.9 M16.1 27 H29.9 M20.5 21 V29.9 M25.2 21 V29.9" fill="none" stroke="#1F4E79" stroke-width="1"/>
+</svg>

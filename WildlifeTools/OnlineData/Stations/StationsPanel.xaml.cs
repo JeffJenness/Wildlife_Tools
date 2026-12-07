@@ -1,0 +1,444 @@
+// Wildlife and Forestry Tools for ArcGIS Pro
+// Copyright (C) 2000-2026 Jeff Jenness, Jenness Enterprises, Flagstaff, Arizona
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version, together with the additional terms
+// in LICENSE-ADDITIONAL-TERMS.md (preservation of the Lois Engelman
+// Memorial Award notice, marking of modified versions, use of names,
+// and an additional permission to link with ArcGIS Pro).
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Documents;
+using System.Windows.Threading;
+using ArcGIS.Desktop.Core.Geoprocessing;
+
+namespace WildlifeTools.OnlineData.Stations
+{
+    /// <summary>The whole content of the Weather Station Data window.</summary>
+    public partial class StationsPanel : UserControl
+    {
+        internal const string HelpPage = "data-tools/weather-station-data.html";
+        internal const string CloseQuestion =
+            "The tool is still running. Close the window and stop it? Nothing is written. The files already downloaded are kept, "
+            + "unless \"Keep the downloaded files for later runs\" is unchecked: then the files this run downloaded are deleted.";
+
+        private readonly ObservableCollection<StationRow> _rows = new ObservableCollection<StationRow>();
+        private CancellationTokenSource _workCts;
+        private bool _busy;
+        private int _toolMessages;
+        private bool _toolSaidCancelled;
+        private StationsActions.Request _listed;     // the request the list on tab 2 answers
+
+        public event EventHandler CloseRequested;
+
+        public StationsPanel()
+        {
+            InitializeComponent();
+            StationGrid.ItemsSource = _rows;
+            ReportCopy.Attach(CopyReportButton, LogBox);
+            DateTime today = DateTime.Today;
+            LastDay.SelectedDate = today.AddDays(-5);
+            FirstDay.SelectedDate = new DateTime(today.Year - 1, 1, 1);
+            Loaded += OnLoaded;
+            Unloaded += (_, _) => _workCts?.Cancel();
+        }
+
+        internal bool IsRunning => _busy;
+
+        private async void OnLoaded(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                List<StationArea> areas = await StationsActions.ListAreasAsync();
+                AreaBox.ItemsSource = areas;
+                AreaBox.SelectedIndex = 0;
+                string gdb = StationsActions.DefaultGeodatabase();
+                if (!string.IsNullOrEmpty(gdb))
+                {
+                    StationsPathBox.Text = await StationsActions.FreeNameAsync(gdb, "Weather_Stations");
+                    TablePathBox.Text = await StationsActions.FreeNameAsync(gdb, "Weather_Station_Records");
+                }
+            }
+            catch (Exception ex)
+            {
+                SetStatus("The map's layers could not be listed: " + ex.Message);
+            }
+        }
+
+        private StationArea Area => AreaBox.SelectedItem as StationArea;
+
+        private void OnAreaChanged(object sender, SelectionChangedEventArgs e)
+        {
+            StationArea a = Area;
+            AreaNote.Text = a?.Note ?? "";
+            DistancePanel.Visibility = a != null && a.Kind == StationArea.KindLayer ? Visibility.Visible : Visibility.Collapsed;
+            IdsBox.Visibility = a != null && a.Kind == StationArea.KindIds ? Visibility.Visible : Visibility.Collapsed;
+            if (a != null && a.NeedsDistance && (DistanceBox.Text ?? "").Trim() == "0")
+            {
+                DistanceBox.Text = "10";
+            }
+        }
+
+        private string TimeStep => StepMonthly.IsChecked == true ? StationsActions.StepMonthly
+            : StepHourly.IsChecked == true ? StationsActions.StepHourly : StationsActions.StepDaily;
+
+        /// <summary>The request of tab 1, or null with the reason shown.</summary>
+        private StationsActions.Request RequestOfTab1()
+        {
+            StationArea a = Area;
+            if (a == null)
+            {
+                SetStatus("Choose a study area.");
+                return null;
+            }
+            if (FirstDay.SelectedDate == null || LastDay.SelectedDate == null)
+            {
+                SetStatus("Give the first and last days.");
+                return null;
+            }
+            if (FirstDay.SelectedDate > LastDay.SelectedDate)
+            {
+                SetStatus("The first day is later than the last day.");
+                return null;
+            }
+            var r = new StationsActions.Request
+            {
+                Area = a,
+                TimeStep = TimeStep,
+                First = FirstDay.SelectedDate.Value,
+                Last = LastDay.SelectedDate.Value,
+                Clock = ClockUtc.IsChecked == true ? StationsActions.ClockUtc : StationsActions.ClockLocal,
+            };
+            if (a.Kind == StationArea.KindIds)
+            {
+                if (string.IsNullOrWhiteSpace(IdsBox.Text))
+                {
+                    SetStatus("Give one or more NOAA station IDs, separated by commas.");
+                    return null;
+                }
+                r.Ids = IdsBox.Text.Trim();
+            }
+            if (a.Kind == StationArea.KindLayer)
+            {
+                if (!double.TryParse((DistanceBox.Text ?? "").Trim(), NumberStyles.Float, CultureInfo.CurrentCulture, out double km)
+                    || km < 0)
+                {
+                    SetStatus("Give the distance in kilometers: 0 or more.");
+                    return null;
+                }
+                if (a.NeedsDistance && km <= 0)
+                {
+                    SetStatus("Points and lines hold no stations of their own: give the distance around them in which stations are used.");
+                    return null;
+                }
+                r.DistanceKm = km;
+            }
+            return r;
+        }
+
+        private async void OnList(object sender, RoutedEventArgs e)
+        {
+            if (_busy)
+            {
+                return;
+            }
+            StationsActions.Request r = RequestOfTab1();
+            if (r == null)
+            {
+                return;
+            }
+            r.Folder = (FolderBox.Text ?? "").Trim();
+            r.ListFile = Path.Combine(Path.GetTempPath(), "WildlifeTools_stations_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".json");
+            SetBusy(true);
+            try
+            {
+                bool ok = await RunToolAsync(r);
+                if (!ok)
+                {
+                    return;
+                }
+                StationListing listing = StationListing.Read(r.ListFile);
+                _rows.Clear();
+                foreach (StationRow row in listing.Rows)
+                {
+                    _rows.Add(row);
+                }
+                _listed = r;
+                CultureInfo cc = CultureInfo.CurrentCulture;
+                ListSummary.Text = listing.Rows.Count == 0
+                    ? "No station of this study area has data for these dates."
+                    : listing.Rows.Count.ToString("N0", cc) + " station" + (listing.Rows.Count == 1 ? "" : "s") + " with data from "
+                      + listing.From + " to " + listing.To + ". About " + Size(listing.EstimateBytes)
+                      + " to download for them all (files already kept count nothing)."
+                      + (string.IsNullOrEmpty(listing.InventoryEnds) ? ""
+                         : " NOAA's inventory of hourly records ends in " + listing.InventoryEnds + ": records active then are listed, and their files say how far they reach.")
+                      + (listing.LeftOut.Count == 0 ? ""
+                         : " " + listing.LeftOut.Count.ToString("N0", cc) + " hourly record" + (listing.LeftOut.Count == 1 ? " is" : "s are")
+                           + " left out: NOAA's two station lists place the ID more than 5 km apart, so the hourly reports are not taken to continue the daily record of that ID (the report names each one).")
+                      // Jeff, 7 December 2026: nothing is removed for being near; the user sees the pairs
+                      + (listing.NearCount == 0 ? ""
+                         : " " + listing.NearCount.ToString("N0", cc) + " of the stations listed " + (listing.NearCount == 1 ? "has" : "have")
+                           + " another record of the list within " + listing.NearKm.ToString("0.##", cc) + " km (the last column names "
+                           + "it). NOAA lists some places under more than one ID, and separate instruments can stand at one place: "
+                           + "its lists do not say which. To count such a place once, uncheck one of the two.");
+                foreach (string line in listing.LeftOut)
+                {
+                    Log("Left out: " + line);
+                }
+                GetButton.IsEnabled = listing.Rows.Count > 0;
+                Step(100, "Listed. Only NOAA's station lists were downloaded.");
+                Tabs.SelectedIndex = 1;
+            }
+            catch (Exception ex)
+            {
+                SetStatus("The list could not be read: " + ex.Message);
+            }
+            finally
+            {
+                try { File.Delete(r.ListFile); } catch { }
+                SetBusy(false);
+            }
+        }
+
+        private async void OnGet(object sender, RoutedEventArgs e)
+        {
+            if (_busy || _listed == null)
+            {
+                return;
+            }
+            List<string> ids = _rows.Where(x => x.Use).Select(x => x.Id).ToList();
+            if (ids.Count == 0)
+            {
+                SetStatus("Check at least one station.");
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(StationsPathBox.Text) || string.IsNullOrWhiteSpace(TablePathBox.Text))
+            {
+                SetStatus("Give the station feature class and the table of values.");
+                return;
+            }
+            var r = new StationsActions.Request
+            {
+                Area = _listed.Area,
+                Ids = string.Join(", ", ids),
+                TimeStep = _listed.TimeStep,
+                First = _listed.First,
+                Last = _listed.Last,
+                Clock = _listed.Clock,
+                StationsPath = StationsPathBox.Text.Trim(),
+                TablePath = TablePathBox.Text.Trim(),
+                Folder = (FolderBox.Text ?? "").Trim(),
+                KeepDownloads = KeepDownloadsBox.IsChecked == true,
+                KeepFlagged = KeepFlaggedBox.IsChecked == true,
+            };
+            SetBusy(true);
+            try
+            {
+                if (await RunToolAsync(r))
+                {
+                    Log("This run is recorded in the Geoprocessing History (Analysis tab, History). Right-click its entry there "
+                        + "and choose Copy Python Command to repeat it from a script. ArcGIS Pro does not record where the "
+                        + "toolbox is for a run started from a window, so the first line of the copied command names the wrong "
+                        + "toolbox. Replace that line with this one:");
+                    Log("    arcpy.ImportToolbox(r\"" + StationsActions.ToolboxPath + "\")");
+                    Step(100, "Done.");
+                }
+            }
+            finally
+            {
+                SetBusy(false);
+            }
+        }
+
+        /// <summary>Runs the tool and shows its messages and progress as they
+        /// come. True when it ended well.</summary>
+        private async Task<bool> RunToolAsync(StationsActions.Request r)
+        {
+            SetStatus(null);
+            Tabs.SelectedIndex = 2;
+            var cts = _workCts = new CancellationTokenSource();
+            LogBox.Document.Blocks.Clear();
+            try
+            {
+                Step(1, r.ListFile != null ? "Listing the stations..." : "Starting the geoprocessing tool...");
+                _toolMessages = 0;
+                _toolSaidCancelled = false;
+                IGPResult result = await StationsActions.RunToolAsync(r,
+                    (text, severity) => Dispatcher.BeginInvoke(new Action(() => OnToolMessage(text, severity))),
+                    (label, percent) => Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (!string.IsNullOrEmpty(label))
+                        {
+                            ProgressText.Text = label;
+                        }
+                        if (percent >= 0)
+                        {
+                            Progress.Value = Math.Min(100, percent);
+                        }
+                    })), cts.Token);
+                await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Background);
+                if (_toolMessages == 0)
+                {
+                    foreach (var m in result.Messages)
+                    {
+                        OnToolMessage(m.Text ?? "", StationsActions.Severity(m));
+                    }
+                }
+                if (result.IsCanceled || cts.IsCancellationRequested)
+                {
+                    if (!_toolSaidCancelled)
+                    {
+                        Log("Cancelled.");
+                    }
+                    Step(0, "Cancelled.");
+                    return false;
+                }
+                if (result.IsFailed)
+                {
+                    Step(0, "Stopped. The report below says why.");
+                    return false;
+                }
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                Log("Cancelled.");
+                Step(0, "Cancelled.");
+                return false;
+            }
+            catch (Exception ex)
+            {
+                Log("Stopped: " + ex.Message);
+                Step(0, "Stopped: " + ex.Message);
+                return false;
+            }
+        }
+
+        private void OnToolMessage(string text, int severity)
+        {
+            _toolMessages++;
+            if (OnlineReport.IsBoilerplate(text))
+            {
+                return;
+            }
+            if (OnlineReport.SaysCancelled(text))
+            {
+                _toolSaidCancelled = true;
+            }
+            Log(OnlineReport.Line(text, severity));
+        }
+
+        private void OnCheckAll(object sender, RoutedEventArgs e)
+        {
+            foreach (StationRow row in _rows)
+            {
+                row.Use = true;
+            }
+        }
+
+        private void OnCheckNone(object sender, RoutedEventArgs e)
+        {
+            foreach (StationRow row in _rows)
+            {
+                row.Use = false;
+            }
+        }
+
+        private void OnCancel(object sender, RoutedEventArgs e) => _workCts?.Cancel();
+
+        private void OnClose(object sender, RoutedEventArgs e) => CloseRequested?.Invoke(this, EventArgs.Empty);
+
+        private void SetBusy(bool busy)
+        {
+            _busy = busy;
+            ListButton.IsEnabled = !busy;
+            GetButton.IsEnabled = !busy && _listed != null && _rows.Count > 0;
+            CancelButton.IsEnabled = busy;
+        }
+
+        private void Step(double percent, string text)
+        {
+            Progress.Value = Math.Max(0, Math.Min(100, percent));
+            ProgressText.Text = text;
+        }
+
+        /// <summary>Adds one item to the report, as the other Online Data
+        /// windows do: a bulleted paragraph; a line that starts with spaces
+        /// is a detail of the item above it.</summary>
+        private void Log(string line)
+        {
+            bool detail = line.StartsWith("    ", StringComparison.Ordinal);
+            var para = new Paragraph
+            {
+                Margin = detail ? new Thickness(34, 0, 0, 1) : new Thickness(16, LogBox.Document.Blocks.Count == 0 ? 0 : 8, 0, 0),
+                TextIndent = detail ? 0 : -14,
+                LineHeight = double.NaN,
+            };
+            para.Inlines.Add(new Run(detail ? line.Trim() : "•  " + line));
+            LogBox.Document.Blocks.Add(para);
+            LogBox.ScrollToEnd();
+        }
+
+        private void SetStatus(string message)
+        {
+            StatusText.Text = message ?? "";
+            StatusText.Visibility = string.IsNullOrEmpty(message) ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        private static string Size(long bytes)
+        {
+            CultureInfo cc = CultureInfo.CurrentCulture;
+            if (bytes < 1024 * 1024)
+            {
+                return Math.Max(1, bytes / 1024).ToString("N0", cc) + " KB";
+            }
+            if (bytes < 1024L * 1024 * 1024)
+            {
+                return (bytes / (1024.0 * 1024)).ToString("N1", cc) + " MB";
+            }
+            return (bytes / (1024.0 * 1024 * 1024)).ToString("N2", cc) + " GB";
+        }
+
+        private void OnLink(object sender, System.Windows.Navigation.RequestNavigateEventArgs e)
+        {
+            try
+            {
+                global::WildlifeTools.SafeLink.Open(e.Uri.AbsoluteUri);
+            }
+            catch (Exception)
+            {
+            }
+            e.Handled = true;
+        }
+
+        private void OnHelp(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                global::WildlifeTools.WebHelp.Open(HelpPage);
+            }
+            catch (Exception)
+            {
+            }
+        }
+    }
+}

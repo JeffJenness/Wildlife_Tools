@@ -575,7 +575,7 @@ check("and no file a table was written under on its way is left anywhere",
 # ---- 5. the dialog of every tool that writes a table ---------------------------------------------------------
 TOOLS = ["MahalanobisRaster", "MahalanobisPoints", "MahalanobisCovariance", "AspectZonalStatisticsAsTable",
          "SlopeZonalStatisticsAsTable", "WeightedSummaryStatistics", "ClassificationAccuracy",
-         "LoadBurnSeverityBundle", "SummarizePRISMData"]
+         "LoadBurnSeverityBundle", "SummarizePRISMData", "SummarizeERA5Data", "WeatherStationData"]
 wrong, n_tables = [], 0
 later, n_later = [], 0
 
@@ -638,7 +638,7 @@ for name_ in TOOLS:
             n_later += 1
         except Exception as e_:                                  # noqa: BLE001
             wrong.append((name_, tp.name if "tp" in dir() else "?", "raised: %s" % e_))
-check("the dialog of each of the nine tools, with REAL ArcGIS parameters through the tool's own updateParameters "
+check("the dialog of each of the eleven tools, with REAL ArcGIS parameters through the tool's own updateParameters "
       "and updateMessages: a name ending .csv in a folder is kept as typed and is no error; .txt is an error that "
       "names .csv; a space in the .csv's own name is an error with the name that would do; a geodatabase table is "
       "as before (%d table parameters)" % n_tables, not wrong and n_tables >= 17, wrong)
@@ -673,7 +673,7 @@ try:
 except RuntimeError as e_:
     ended = str(e_)
 check("a tool that writes a table and fails between making it and writing it leaves nothing in the memory "
-      "workspace: the run of each of the nine tools ends, however it ends, by removing what was not written",
+      "workspace: the run of each of the eleven tools ends, however it ends, by removing what was not written",
       FailsMidway.there and "between making" in ended and not arcpy.Exists(FailsMidway.built) and in_memory() == []
       and all(getattr(pyt, n_).execute.__qualname__.startswith("_folder_tables.") for n_ in TOOLS),
       (FailsMidway.there, ended, in_memory(),
@@ -1604,7 +1604,7 @@ except Exception as e_:                                          # noqa: BLE001
 print("     (measured, not judged: the same call into a folder with a space in its name: %s)" % said_spaced)
 
 
-# ... and what the nine tools' wrapper hands to that helper
+# ... and what the table tools' wrapper hands to that helper
 @pyt._folder_tables
 class NotesItsTime(object):
     """A table tool whose own dialog code takes a while and notes the time in the middle of it."""

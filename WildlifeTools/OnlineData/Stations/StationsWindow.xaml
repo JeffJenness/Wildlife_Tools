@@ -1,0 +1,11 @@
+<controls:ProWindow x:Class="WildlifeTools.OnlineData.Stations.StationsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:ArcGIS.Desktop.Framework.Controls;assembly=ArcGIS.Desktop.Framework"
+        xmlns:local="clr-namespace:WildlifeTools.OnlineData.Stations"
+        Title="Weather Station Data"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        Width="980" Height="720" MinWidth="780" MinHeight="560"
+        ResizeMode="CanResizeWithGrip">
+  <local:StationsPanel x:Name="panel" />
+</controls:ProWindow>

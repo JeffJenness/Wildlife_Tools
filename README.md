@@ -307,6 +307,12 @@ marked as windows have a window and a geoprocessing tool of the same name:
   Climate Data Store, by hour, day or month: temperature, precipitation,
   snow, wind, soil water, ocean waves and more, written to one netCDF file
   with a time dimension. Needs a free Copernicus account.
+- **Weather Station Data** *(window)* – records of NOAA's weather stations
+  for a study area anywhere in the world (GHCN-Daily and GHCNh), by day, month
+  or hour, every element a station records: a point feature class of the
+  stations and a table of their values. Where a station's daily record stops,
+  its days go on from the hourly reports NOAA files under the same station ID;
+  months follow NOAA's rules for its Global Summary of the Month.
 
 ### Terrain Graphs
 

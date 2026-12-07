@@ -988,9 +988,20 @@ def check_folder(path):
     return None
 
 
+# Jeff, 7 December 2026: a run into the default folder says that people who share a network drive should share
+# one folder, so that a grid is downloaded once for all of them (as the Weather Station Data tool says)
+SHARED_FOLDER = ("Where several people use this tool and share a network drive, it is best that all of them give "
+                 "the same folder on that drive: a grid one of them has downloaded is then not downloaded again by "
+                 "the others.")
+
+
 def folder_notes(how, folder, lost=None):
-    """What to tell the user about a folder that was not named: (text, is a warning). (None, False) when
-    the folder was named."""
+    """What to tell the user about a folder that was not named, or that is the default folder: (text, is a
+    warning). (None, False) for any other folder that was named."""
+    if how == HOW_GIVEN and same_folder(folder, default_folder()):
+        return ("The downloaded files go to {}, the folder the tool uses until another is chosen. Any folder can "
+                "be given in its place, and the tool remembers it for every project. {}".format(
+                    folder, SHARED_FOLDER), False)
     if how == HOW_REMEMBERED:
         return ("No folder was given for the downloaded files, so the tool uses the one it remembers from an "
                 "earlier run: {}.".format(folder), False)
@@ -1001,7 +1012,7 @@ def folder_notes(how, folder, lost=None):
     if how == HOW_DEFAULT:
         return ("No folder was given for the downloaded files and none is remembered, so they go to {}. To "
                 "keep them somewhere else, give a folder: the tool remembers it for every "
-                "project.".format(folder), False)
+                "project. {}".format(folder, SHARED_FOLDER), False)
     if how == HOW_LOST:
         return ("The folder the tool remembers for the downloaded files, {}, cannot be found. If it is on a "
                 "drive that is not connected, connect the drive and run the tool again. For this run the "

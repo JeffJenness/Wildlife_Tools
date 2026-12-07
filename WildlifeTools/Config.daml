@@ -5,7 +5,7 @@
         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
         xsi:schemaLocation="http://schemas.esri.com/DADF/Registry file:///C:/Program%20Files/ArcGIS/Pro/bin/ArcGIS.Desktop.Framework.xsd">
 
-  <AddInInfo id="{9b04581c-dbfe-4025-8713-1cd30b3b1e47}" version="1.125.97.0" desktopVersion="3.8.0" product="ArcGISPro">
+  <AddInInfo id="{9b04581c-dbfe-4025-8713-1cd30b3b1e47}" version="1.126.98.0" desktopVersion="3.8.0" product="ArcGISPro">
     <Name>Wildlife and Forestry Tools</Name>
     <Description>Analytical, cartographic and data-management tools for wildlife research, landscape analysis and general GIS work, by Jenness Enterprises: home ranges, topographic analysis, corridor design, geometry, random samples, hillshades and more, at every ArcGIS Pro license level. Free software under the GNU GPL; it supports the Lois Engelman Memorial Award. Help: www.jennessent.com</Description>
     <Image>Images\JennessLogo32.png</Image>
@@ -1232,13 +1232,12 @@ Orders a set of points into a short travel route -- a survey route you can load 
             Makes a table of PRISM climate data for the points, lines or polygons of a layer: precipitation, temperature, dew point, vapor pressure deficit and solar radiation, for every date in a span or summarized by month, season, calendar year, water year or a season of your own, and optionally averaged across the years. Reads the netCDF file that PRISM Climate Data writes, and PRISM grids already on the computer as BIL or TIFF files or as rasters in file geodatabases. A point has the value of its cell or a value interpolated from the four nearest cells; a line is summarized by the cells it crosses, weighted by length; a polygon by the cells whose centers lie inside it, weighted by their true areas.<disabledText />
           </tooltip>
         </button>
-        <!-- The icon is the PRISM summary's for now: the tool's own icon is still to be made (Jeff, 6 December 2026: "Leave the icon ... for later"). -->
         <button id="WildlifeTools_SummarizeERA5Data"
                 caption="Summarize ERA5 Data"
                 className="OnlineData.Era5.SummarizeEra5Button"
                 loadOnClick="true"
-                smallImage="Images\SummarizePRISMData_16.png"
-                largeImage="Images\SummarizePRISMData_32.png"
+                smallImage="Images\SummarizeERA5Data_16.png"
+                largeImage="Images\SummarizeERA5Data_32.png"
                 keytip="ET">
           <tooltip heading="Summarize ERA5 Data for Features">
             Makes a table of ERA5 or ERA5-Land climate data for the points, lines or polygons of a layer, from the netCDF file that ERA5 Climate Data writes: the variables the file holds, for every time step in a span or summarized by day, month, season, calendar year, water year or a season of your own, and optionally averaged across the years. Amounts are added up, other values are averaged and a gust gives the period's highest; a wind or wave direction is a vector mean, never an average of degrees, with its circular standard deviation. A point has the value of its cell or a value interpolated from the four nearest cells; a line is summarized by the cells it crosses, weighted by length; a polygon by the cells whose centers lie inside it, weighted by their true areas.<disabledText />
@@ -1253,6 +1252,17 @@ Orders a set of points into a short travel route -- a survey route you can load 
                 keytip="ER">
           <tooltip heading="ERA5 Climate Data">
             Gets values of the ERA5 and ERA5-Land climate reanalyses for a study area anywhere in the world and writes them to one netCDF file with a time dimension, by hour, day or month. ERA5, made by ECMWF for the Copernicus Climate Change Service, covers the whole globe, land and ocean, in cells of a quarter of a degree, from 1940; ERA5-Land covers the land in cells of a tenth of a degree, from 1950. In this version: the wind at 10 m (speed, direction, eastward and northward components, and steadiness). It needs a free account at the Copernicus Climate Data Store: the window saves the account's key in Windows Credential Manager, and sends you to Copernicus's own page to accept a dataset's licence. Before anything is downloaded the window can report how much a request asks for.<disabledText />
+          </tooltip>
+        </button>
+        <button id="WildlifeTools_WeatherStationData"
+                caption="Weather Station Data"
+                className="OnlineData.Stations.StationsButton"
+                loadOnClick="true"
+                smallImage="Images\WeatherStationData_16.png"
+                largeImage="Images\WeatherStationData_32.png"
+                keytip="WD">
+          <tooltip heading="Weather Station Data">
+            Gets the records of NOAA's weather stations for a study area anywhere in the world, with the stations' locations: a point feature class of the stations and a table of their values by day, month or hour, every element a station records. From NOAA's Global Historical Climatology Network - Daily (GHCN-Daily) and - hourly (GHCNh). Where a station's daily record stops, its days go on from the hourly reports NOAA files under the same station ID; every other hourly record is a station of its own. Months are made from the days by NOAA's rules for its Global Summary of the Month. The window lists the stations with their elements and years before their data are downloaded. No account is needed.<disabledText />
           </tooltip>
         </button>
         <button id="WildlifeTools_NAIPImagery"
@@ -1561,7 +1571,7 @@ Orders a set of points into a short travel route -- a survey route you can load 
                  smallImage="Images\SpeciesOccurrences_16.png"
                  keytip="OD">
           <tooltip heading="Online Data">
-            Tools that find and load data from online sources into the active map: species occurrence records from the Global Biodiversity Information Facility (GBIF.org), observations straight from iNaturalist, animal tracking datasets published in the Movebank Data Repository, burn severity from the MTBS, RAVG and BAER programs of the United States Government, climate grids from PRISM at Oregon State University, values of the ERA5 climate reanalyses from the Copernicus Climate Data Store, and NAIP aerial imagery of the USDA Farm Service Agency.<disabledText />
+            Tools that find and load data from online sources into the active map: species occurrence records from the Global Biodiversity Information Facility (GBIF.org), observations straight from iNaturalist, animal tracking datasets published in the Movebank Data Repository, burn severity from the MTBS, RAVG and BAER programs of the United States Government, climate grids from PRISM at Oregon State University, values of the ERA5 climate reanalyses from the Copernicus Climate Data Store, records of weather stations worldwide from NOAA, and NAIP aerial imagery of the USDA Farm Service Agency.<disabledText />
           </tooltip>
         </gallery>
         <gallery id="WildlifeTools_EcologicalGallery"
