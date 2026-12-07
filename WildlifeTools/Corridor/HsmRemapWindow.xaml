@@ -321,6 +321,7 @@
             <ColumnDefinition Width="*" />
             <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="Auto" />
           </Grid.ColumnDefinitions>
           <TextBlock Grid.Column="0" Text="Output Table"
                      Style="{StaticResource SectionHeader}" FontSize="18"
@@ -335,10 +336,17 @@
                        Foreground="{StaticResource HintBrush}" Margin="2,1,0,0"
                        TextWrapping="Wrap" />
           </StackPanel>
-          <Button Grid.Column="2" x:Name="btnSave" Content="Save Remap Table"
+          <!-- Jeff, 7 December 2026: "A Browse button should be a standard
+               function for all our tools that ask for a location to save
+               or create data." -->
+          <Button Grid.Column="2" x:Name="btnBrowseOutput" Content="Browse..."
+                  Style="{StaticResource ParchButton}" Margin="8,0,0,0"
+                  Click="OnBrowseOutput"
+                  ToolTip="Choose where the remap table is saved: a geodatabase and a name for a geodatabase table, or a folder and a name for an ASCII remap file (.txt). The path is put in the box, where it can still be edited." />
+          <Button Grid.Column="3" x:Name="btnSave" Content="Save Remap Table"
                   Style="{StaticResource ParchButton}" Margin="10,0,0,0"
                   Click="OnSave" IsEnabled="False" />
-          <Button Grid.Column="3" Content="Close" Style="{StaticResource ParchButton}"
+          <Button Grid.Column="4" Content="Close" Style="{StaticResource ParchButton}"
                   Margin="8,0,0,0" Click="OnClose" />
         </Grid>
       </Grid>

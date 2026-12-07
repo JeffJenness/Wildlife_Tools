@@ -99,6 +99,19 @@
             <RadioButton x:Name="ClockLocal" Content="Local standard time, from each station's longitude" IsChecked="True"
                          ToolTip="15 degrees to the hour; no time zone is looked up and there is no daylight saving time. Also the local times of an hourly table." />
             <RadioButton x:Name="ClockUtc" Content="UTC" Margin="0,4,0,0" />
+            <!-- Jeff, 7 December 2026: the folder box has a Browse button, and it is on this tab, above
+                 "List the stations", because listing is the first thing that downloads into the folder
+                 (NOAA's station lists). -->
+            <TextBlock Style="{StaticResource Head}" Text="Folder of downloaded files" Margin="0,14,0,4" />
+            <DockPanel>
+              <Button x:Name="FolderBrowseButton" DockPanel.Dock="Right" Content="Browse..." Width="84" Height="24"
+                      Margin="8,0,0,0" Click="OnBrowseFolder"
+                      ToolTip="Choose the folder that keeps NOAA's files: any folder, also one on a network drive that other people who use this tool share. A new folder can be made in the dialog. The path is put in the box, where it can still be edited." />
+              <TextBox x:Name="FolderBox" Height="24" VerticalContentAlignment="Center"
+                       ToolTip="NOAA's files are kept here for later runs, in any project, and the folder is remembered. You may give any folder. If other people who use this tool share a network drive with you, it is best that all of you give the same folder on that drive: each file is then downloaded once for everyone. Empty: the folder remembered from an earlier run, or Weather_Station_downloads in your Windows user folder." />
+            </DockPanel>
+            <TextBlock Style="{StaticResource Note}"
+                       Text="NOAA's station lists (about 143 MB) and the stations' files are kept in this folder. Empty: the folder remembered from an earlier run, or Weather_Station_downloads in your Windows user folder. You may choose any folder; where several people share a network drive, it is best that all of them choose the same folder on it." />
             <StackPanel Orientation="Horizontal" Margin="0,16,0,0">
               <Button x:Name="ListButton" Content="List the stations" Height="30" Padding="16,0" Click="OnList"
                       ToolTip="Finds the stations of the study area that have data for the dates, with their elements and years, and shows them on the next tab. Only NOAA's station lists are downloaded (about 143 MB the first time; they are kept and checked for news once a week)." />
@@ -142,24 +155,29 @@
           </DataGrid>
           <StackPanel Grid.Row="2" Margin="0,10,0,0">
             <Grid>
+              <!-- Jeff, 7 December 2026: "A Browse button should be a standard function for all our tools
+                   that ask for a location to save or create data." -->
               <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
               </Grid.ColumnDefinitions>
               <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
-                <RowDefinition Height="Auto" />
               </Grid.RowDefinitions>
               <TextBlock VerticalAlignment="Center" Text="Station feature class" Margin="0,0,8,4" />
-              <TextBox x:Name="StationsPathBox" Grid.Column="1" Margin="0,0,0,4"
+              <TextBox x:Name="StationsPathBox" Grid.Column="1" Height="24" VerticalContentAlignment="Center" Margin="0,0,0,4"
                        ToolTip="The point feature class of the stations: a feature class in a geodatabase, or a shapefile in a folder." />
-              <TextBlock Grid.Row="1" VerticalAlignment="Center" Text="Table of values" Margin="0,0,8,4" />
-              <TextBox x:Name="TablePathBox" Grid.Row="1" Grid.Column="1" Margin="0,0,0,4"
+              <Button x:Name="StationsBrowseButton" Grid.Column="2" Content="Browse..." Width="84" Height="24" Margin="8,0,0,4"
+                      Click="OnBrowseStations"
+                      ToolTip="Choose where the stations are saved: a geodatabase and a name for the feature class, or a folder and a name for a shapefile. The path is put in the box, where it can still be edited." />
+              <TextBlock Grid.Row="1" VerticalAlignment="Center" Text="Table of values" Margin="0,0,8,0" />
+              <TextBox x:Name="TablePathBox" Grid.Row="1" Grid.Column="1" Height="24" VerticalContentAlignment="Center"
                        ToolTip="The table of values: a table in a geodatabase, a dBASE table in a folder, or a name ending in .csv for comma-separated text." />
-              <TextBlock Grid.Row="2" VerticalAlignment="Center" Text="Folder of downloaded files" Margin="0,0,8,0" />
-              <TextBox x:Name="FolderBox" Grid.Row="2" Grid.Column="1"
-                       ToolTip="NOAA's files are kept here for later runs, in any project, and the folder is remembered. You may give any folder. If other people who use this tool share a network drive with you, it is best that all of you give the same folder on that drive: each file is then downloaded once for everyone. Empty: the folder remembered from an earlier run, or Weather_Station_downloads in your Windows user folder." />
+              <Button x:Name="TableBrowseButton" Grid.Row="1" Grid.Column="2" Content="Browse..." Width="84" Height="24" Margin="8,0,0,0"
+                      Click="OnBrowseTable"
+                      ToolTip="Choose where the table of values is saved: a geodatabase and a name for the table, or a folder and a name for a dBASE table. The path is put in the box, where it can still be edited: a name that ends in .csv there gives comma-separated text." />
             </Grid>
             <CheckBox x:Name="KeepDownloadsBox" Content="Keep the downloaded files for later runs" IsChecked="True" Margin="0,8,0,0"
                       ToolTip="Unchecked: the files this run downloads are deleted when it ends, also when it is cancelled or fails. A file that was in the folder before the run, and NOAA's station lists, are never deleted." />

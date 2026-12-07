@@ -1343,6 +1343,32 @@ namespace WildlifeTools.Corridor
                                      TextChangedEventArgs e) =>
             UpdateOutputNote();
 
+        /// <summary>Browse for the output table (Jeff, 7 December 2026:
+        /// every box that asks where data is saved has a Browse button).
+        /// ArcGIS Pro's save dialog: a name inside a geodatabase is a
+        /// geodatabase table, a name in a folder is an ASCII remap file and
+        /// gets .txt (a .dbf the dialog may add is replaced: this window
+        /// writes no dBASE table). Nothing is written here; Save Remap Table
+        /// still asks before it replaces a table.</summary>
+        private void OnBrowseOutput(object sender, RoutedEventArgs e)
+        {
+            string path;
+            try
+            {
+                path = WildlifeTools.OnlineData.OnlineBrowse.Table(
+                    txtOutput.Text, "Save the remap table as", ".txt",
+                    new[] { ".txt" }, new[] { ".dbf" });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "The place could not be chosen:\n"
+                    + ex.Message + "\n\nType its path in the box.", Title);
+                return;
+            }
+            if (!string.IsNullOrEmpty(path))
+                txtOutput.Text = path;         // OnOutputChanged renews the note
+        }
+
         private void OnClose(object sender, RoutedEventArgs e) => Close();
 
         private void OnHelp(object sender, RoutedEventArgs e)

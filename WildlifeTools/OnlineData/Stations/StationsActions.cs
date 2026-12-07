@@ -370,6 +370,81 @@ namespace WildlifeTools.OnlineData.Stations
             }
         }
 
+        /// <summary>Browse for the station feature class: a name inside a
+        /// geodatabase, or a shapefile in a folder (the engine writes
+        /// both). The full path, or null when cancelled.</summary>
+        internal static string BrowseStations(string current) =>
+            OnlineBrowse.FeatureClassOrShapefile(current, "Save the stations as");
+
+        /// <summary>Browse for the table of values: a name inside a
+        /// geodatabase, or in a folder a dBASE table (.dbf, the form a name
+        /// without an extension gets) or comma-separated text (.csv, kept
+        /// when it is typed). The full path, or null when cancelled.</summary>
+        internal static string BrowseTable(string current) =>
+            OnlineBrowse.Table(current, "Save the table of values as", ".dbf", new[] { ".dbf", ".csv" }, null);
+
+        /// <summary>The folder of downloaded files that the engine remembers
+        /// for this Windows user (weather_stations.py keeps it in
+        /// weather_station_settings.json), or null. Read only.</summary>
+        internal static string RememberedFolder()
+        {
+            try
+            {
+                string local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+                if (string.IsNullOrEmpty(local))
+                {
+                    local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                }
+                string path = Path.Combine(local, "JennessEnterprises", "WildlifeTools", "weather_station_settings.json");
+                if (!File.Exists(path))
+                {
+                    return null;
+                }
+                using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(path));
+                if (doc.RootElement.ValueKind == JsonValueKind.Object
+                    && doc.RootElement.TryGetProperty("download_folder", out JsonElement f)
+                    && f.ValueKind == JsonValueKind.String)
+                {
+                    string text = f.GetString();
+                    return string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+                }
+            }
+            catch (Exception)
+            {
+                // a settings file that cannot be read: nothing is remembered
+            }
+            return null;
+        }
+
+        /// <summary>Where the folder dialog opens: the folder now in the box
+        /// when it is there, else the nearest folder above it that is, else
+        /// the folder the tool remembers, else null (Windows chooses).</summary>
+        internal static string FolderToStartIn(string current)
+        {
+            try
+            {
+                string cur = (current ?? "").Trim().Trim('"').Trim();
+                while (!string.IsNullOrEmpty(cur))
+                {
+                    if (Directory.Exists(cur))
+                    {
+                        return cur;
+                    }
+                    cur = Path.GetDirectoryName(cur.TrimEnd('\\', '/'));
+                }
+                string kept = RememberedFolder();
+                if (!string.IsNullOrEmpty(kept) && Directory.Exists(kept))
+                {
+                    return kept;
+                }
+            }
+            catch (Exception)
+            {
+                // a path Windows cannot read: the dialog opens where Windows chooses
+            }
+            return null;
+        }
+
         /// <summary>A name in the geodatabase that no dataset has yet:
         /// stem, stem_2, stem_3 ... (on the worker thread).</summary>
         internal static Task<string> FreeNameAsync(string gdb, string stem)

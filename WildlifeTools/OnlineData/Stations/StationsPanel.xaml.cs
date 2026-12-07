@@ -363,6 +363,70 @@ namespace WildlifeTools.OnlineData.Stations
             }
         }
 
+        // Browse: the folder of downloaded files is a folder on disk outside every project, and may be on a
+        // network drive, so Windows' own folder dialog is used (as for the folder of a Movebank dataset) and not
+        // ArcGIS Pro's dialog of the project's folders. It opens at the folder in the box, or at the folder the
+        // tool remembers. (Jeff, 7 December 2026.)
+        private void OnBrowseFolder(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                var dlg = new Microsoft.Win32.OpenFolderDialog
+                {
+                    Title = "Choose the folder for the files downloaded from NOAA",
+                };
+                string start = StationsActions.FolderToStartIn(FolderBox.Text);
+                if (!string.IsNullOrEmpty(start))
+                {
+                    dlg.InitialDirectory = start;
+                }
+                if (dlg.ShowDialog(Window.GetWindow(this)) == true && !string.IsNullOrWhiteSpace(dlg.FolderName))
+                {
+                    FolderBox.Text = dlg.FolderName;
+                }
+            }
+            catch (Exception ex)
+            {
+                SetStatus("The folder could not be chosen: " + ex.Message + " Type its path in the box.");
+            }
+        }
+
+        // Browse for the two outputs: ArcGIS Pro's own save dialog, because these are datasets (a feature class or
+        // a table in a geodatabase, or a shapefile, a dBASE table or comma-separated text in a folder). Jeff,
+        // 7 December 2026: "A Browse button should be a standard function for all our tools that ask for a
+        // location to save or create data."
+        private void OnBrowseStations(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                string path = StationsActions.BrowseStations(StationsPathBox.Text);
+                if (!string.IsNullOrEmpty(path))
+                {
+                    StationsPathBox.Text = path;
+                }
+            }
+            catch (Exception)
+            {
+                // outside ArcGIS Pro there is no such dialog: the path is typed
+            }
+        }
+
+        private void OnBrowseTable(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                string path = StationsActions.BrowseTable(TablePathBox.Text);
+                if (!string.IsNullOrEmpty(path))
+                {
+                    TablePathBox.Text = path;
+                }
+            }
+            catch (Exception)
+            {
+                // outside ArcGIS Pro there is no such dialog: the path is typed
+            }
+        }
+
         private void OnCancel(object sender, RoutedEventArgs e) => _workCts?.Cancel();
 
         private void OnClose(object sender, RoutedEventArgs e) => CloseRequested?.Invoke(this, EventArgs.Empty);
