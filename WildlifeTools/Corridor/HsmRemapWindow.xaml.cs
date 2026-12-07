@@ -51,7 +51,8 @@ namespace WildlifeTools.Corridor
     /// cover the raster's numeric range or the new values miss/exceed 0-100.
     /// Parchment skin, matching the suite's other non-modal windows.
     /// </summary>
-    public partial class HsmRemapWindow : ArcGIS.Desktop.Framework.Controls.ProWindow
+    public partial class HsmRemapWindow : ArcGIS.Desktop.Framework.Controls.ProWindow,
+        ArcGIS.Desktop.Framework.DragDrop.IDropTarget
     {
         // ---- remap row --------------------------------------------------
         public sealed class RemapRow : INotifyPropertyChanged
@@ -138,6 +139,23 @@ namespace WildlifeTools.Corridor
             _rows.CollectionChanged += (s, e) => Dirty();
             LoadMapLayers();
             UpdateModeColumns();
+            // drag a raster layer from the Contents pane onto the Select
+            // Raster box, or anywhere on the window (Jeff, 7 December 2026;
+            // the route proven in the Bottleneck and Repeating Shapes
+            // windows: both the framework's drop handler and WPF's own
+            // events, on the box and on the window)
+            ArcGIS.Desktop.Framework.DragDrop.DragDrop
+                .SetDropHandler(cboRaster, this);
+            cboRaster.AllowDrop = true;
+            cboRaster.PreviewDragOver += OnWpfDragOver;
+            cboRaster.PreviewDrop += OnWpfDrop;
+            ArcGIS.Desktop.Framework.DragDrop.DragDrop
+                .SetIsDropTarget(this, true);
+            ArcGIS.Desktop.Framework.DragDrop.DragDrop
+                .SetDropHandler(this, this);
+            AllowDrop = true;
+            PreviewDragOver += OnWpfDragOver;
+            PreviewDrop += OnWpfDrop;
             _appClosingToken = ArcGIS.Desktop.Framework.Events
                 .ApplicationClosingEvent.Subscribe(args =>
                 {
@@ -193,6 +211,151 @@ namespace WildlifeTools.Corridor
         {
             if (cboRaster.SelectedItem is RasterSource src)
                 _ = ScanRasterAsync(src);
+        }
+
+        // =================================================================
+        // drag and drop from the Contents pane (the Bottleneck window's
+        // proven route, as in Repeating Shapes)
+        // =================================================================
+        private DateTime _lastFrameworkDrop = DateTime.MinValue;
+
+        private static DragDropEffects PickAllowedEffect(
+            DragDropEffects allowed)
+        {
+            // reply with an effect FROM THE DRAG'S ALLOWED SET: OLE
+            // intersects the answers, so "Copy" to a Move-only drag (the
+            // Contents pane's reorder drag) yields the prohibited cursor
+            if ((allowed & DragDropEffects.Copy) != 0)
+                return DragDropEffects.Copy;
+            if ((allowed & DragDropEffects.Move) != 0)
+                return DragDropEffects.Move;
+            if ((allowed & DragDropEffects.Link) != 0)
+                return DragDropEffects.Link;
+            return DragDropEffects.None;
+        }
+
+        void ArcGIS.Desktop.Framework.DragDrop.IDropTarget.OnDragOver(
+            ArcGIS.Desktop.Framework.DragDrop.DropInfo dropInfo)
+        {
+            dropInfo.Effects = PickAllowedEffect(
+                dropInfo.DragEventArgs?.AllowedEffects
+                ?? DragDropEffects.Copy);
+            // leave Handled false and the framework's GLOBAL handlers
+            // overwrite the effect with None (the prohibited cursor)
+            dropInfo.Handled = true;
+        }
+
+        void ArcGIS.Desktop.Framework.DragDrop.IDropTarget.OnDrop(
+            ArcGIS.Desktop.Framework.DragDrop.DropInfo dropInfo)
+        {
+            _lastFrameworkDrop = DateTime.UtcNow;
+            ApplyLayerDrop(ExtractDropped(dropInfo.Data));
+            dropInfo.Handled = true;
+        }
+
+        private void OnWpfDragOver(object sender, DragEventArgs e)
+        {
+            e.Effects = PickAllowedEffect(e.AllowedEffects);
+            e.Handled = true;
+        }
+
+        private void OnWpfDrop(object sender, DragEventArgs e)
+        {
+            e.Handled = true;
+            // the framework route already handled this physical drop
+            if ((DateTime.UtcNow - _lastFrameworkDrop).TotalMilliseconds
+                < 500) return;
+            ApplyLayerDrop(ExtractFromDataObject(e.Data));
+        }
+
+        /// <summary>Makes the dropped raster layer the selected raster, as
+        /// if it had been chosen in the Select Raster box (the scan, the
+        /// single-band test and the default output follow from that). A
+        /// layer the box does not list yet (one added to the map after the
+        /// window opened) is added to it.</summary>
+        private void ApplyLayerDrop(RasterLayer lyr)
+        {
+            if (_closedDown) return;
+            if (lyr == null)
+            {
+                txtSampleNote.Text = "Drop a raster layer from the Contents "
+                    + "pane, or use Browse.";
+                return;
+            }
+            RasterSource src = cboRaster.Items.OfType<RasterSource>()
+                .FirstOrDefault(s => ReferenceEquals(s.Layer, lyr));
+            if (src == null)
+            {
+                src = new RasterSource { Name = lyr.Name, Layer = lyr };
+                cboRaster.Items.Add(src);
+            }
+            cboRaster.SelectedItem = src;      // triggers OnRasterChosen
+        }
+
+        /// <summary>The dropped RasterLayer, however it was packaged (a
+        /// layer, a collection, a URI or name string, or the Contents
+        /// pane's internal payload, whose public DraggedContent /
+        /// MapMemberURIs are read by reflection -- established in the
+        /// Bottleneck window). Null when the drop holds no raster layer.</summary>
+        private static RasterLayer ExtractDropped(object data)
+        {
+            var map = MapView.Active?.Map;
+            RasterLayer FromObject(object o, int depth = 0)
+            {
+                if (o == null || depth > 4) return null;
+                if (o is RasterLayer rl) return rl;
+                if (o is System.Collections.IEnumerable seq
+                    && !(o is string))
+                    foreach (var item in seq)
+                    {
+                        var got = FromObject(item, depth + 1);
+                        if (got != null) return got;
+                    }
+                if (o is string s && map != null)
+                {
+                    var all = map.GetLayersAsFlattenedList()
+                        .OfType<RasterLayer>().ToList();
+                    var byUri = all.FirstOrDefault(l => l.URI == s);
+                    if (byUri != null) return byUri;
+                    return all.FirstOrDefault(l => string.Equals(l.Name,
+                        s.Trim(), StringComparison.OrdinalIgnoreCase));
+                }
+                if (!(o is string))
+                    foreach (var propName in new[]
+                             { "DraggedContent", "MapMemberURIs" })
+                    {
+                        try
+                        {
+                            var pi = o.GetType().GetProperty(propName);
+                            if (pi == null) continue;
+                            var got = FromObject(pi.GetValue(o),
+                                                 depth + 1);
+                            if (got != null) return got;
+                        }
+                        catch { }
+                    }
+                return null;
+            }
+            try { return FromObject(data); }
+            catch { return null; }
+        }
+
+        private static RasterLayer ExtractFromDataObject(IDataObject data)
+        {
+            if (data == null) return null;
+            try
+            {
+                foreach (var fmt in data.GetFormats())
+                {
+                    object o;
+                    try { o = data.GetData(fmt); }
+                    catch { continue; }
+                    var got = ExtractDropped(o);
+                    if (got != null) return got;
+                }
+            }
+            catch { }
+            return null;
         }
 
         // ---- the scan: statistics, histogram, unique values -------------

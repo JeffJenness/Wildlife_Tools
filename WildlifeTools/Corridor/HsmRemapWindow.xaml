@@ -153,7 +153,7 @@
                     VerticalContentAlignment="Center"
                     FontFamily="{StaticResource BodyFontFam}" FontSize="14"
                     SelectionChanged="OnRasterChosen"
-                    ToolTip="Single-band raster layers in the active map. Use Browse to pick a raster from disk or a geodatabase instead." />
+                    ToolTip="Single-band raster layers in the active map. A raster layer can also be dragged here from the Contents pane. Use Browse to pick a raster from disk or a geodatabase instead." />
           <Button Grid.Column="2" Content="Browse..." Margin="8,0,0,0"
                   Style="{StaticResource ParchButton}" Click="OnBrowseRaster"
                   ToolTip="Browse to a single-band raster on disk (GeoTIFF etc.) or inside a geodatabase." />
