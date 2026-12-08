@@ -206,6 +206,7 @@ PQ_COLUMNS = [
     ("wind_speed_Quality_Code", pa.string()), ("wind_speed_Source_Code", pa.string()),
     ("wind_gust", pa.float64()),
     ("precipitation", pa.float64()), ("precipitation_Measurement_Code", pa.string()),
+    ("precipitation_Report_Type", pa.string()), ("precipitation_24_hour_Report_Type", pa.string()),
     ("precipitation_6_hour", pa.float64()), ("precipitation_12_hour", pa.float64()),
     ("precipitation_24_hour", pa.float64()), ("precipitation_24_hour_Measurement_Code", pa.string()),
     ("precipitation_5_minute", pa.float64()),

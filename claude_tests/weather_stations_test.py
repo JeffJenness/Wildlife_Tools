@@ -349,6 +349,68 @@ check("hourly, kept: a failed value kept and named", hk[t0 + datetime.timedelta(
 check("hourly, kept: a kept value never feeds a day", kept.hour["temperature"].get(
     W.day_ordinal(D(2025, 7, 1)) * 24 + 1) is None)
 
+# ---- hourly precipitation values that are not an hour's total (Jeff, 8 December 2026) -----------------------
+# In NOAA's files of 2026 a value of the hourly column whose report type is FM94_1 is not the total of an hour:
+# at Topeka such values contradict the airport report beside them, at Frankfurt they do not add up to the
+# station's own 24-hour totals. They are left out of the hourly table and of a day's hourly totals, and counted.
+# The 6-, 12- and 24-hour totals of the same report type are right and stay in use.
+check("not totals: the report type that is left out", W.NOT_HOURLY_TOTALS == frozenset(["FM94_1"]), W.NOT_HOURLY_TOTALS)
+NT = []
+for h in range(24):                # 1 August, 00 to 23 UTC: an FM94_1 value in every hour, made on the hour
+    NT.append({"DATE": weather_stand_in.stamp(D(2025, 8, 1), h, 0), "precipitation": 1.0,
+               "precipitation_Report_Type": "FM94_1", "temperature": 20.0, "temperature_Quality_Code": "1",
+               "temperature_Source_Code": "313"})
+# ... and the same station's own 24-hour total of those hours, of the same report type: it is used
+NT.append({"DATE": weather_stand_in.stamp(D(2025, 8, 2), 0, 0), "precipitation_24_hour": 7.0,
+           "precipitation_24_hour_Report_Type": "FM94_1"})
+for h in range(24):                # 3 August: routine airport reports, with an FM94_1 value in the same hours
+    NT.append({"DATE": weather_stand_in.stamp(D(2025, 8, 3), h, 53), "precipitation": 0.5,
+               "precipitation_Report_Type": "FM15"})
+    NT.append({"DATE": weather_stand_in.stamp(D(2025, 8, 3), h, 55), "precipitation": 9.0,
+               "precipitation_Report_Type": "FM94_1"})
+for h in range(24):                # 5 August: a file that names no report type (an older file) is used as before
+    NT.append({"DATE": weather_stand_in.stamp(D(2025, 8, 5), h, 53), "precipitation": 0.25})
+NT_PQ = os.path.join(files, "GHCNh_ZZI0000NTOT_2025.parquet")
+weather_stand_in.write_parquet(NT_PQ, "ZZI0000NTOT", NT)
+nt = W.HourStore("ZZI0000NTOT")
+nt.add_file(NT_PQ)
+h1 = W.day_ordinal(D(2025, 8, 1)) * 24
+check("not totals: counted, 24 of the first day and 24 of the third", nt.not_totals == 48, nt.not_totals)
+check("not totals: they are no value of an hour", all(h1 + h not in nt.prcp and h1 + h not in nt.hour["precipitation"]
+                                                      for h in range(24)), sorted(nt.prcp)[:3])
+check("not totals: they are not counted as values that failed NOAA's checks", nt.failed["precipitation"] == 0,
+      dict(nt.failed))
+check("not totals: the other elements of the same reports are read", nt.hour["temperature"].get(h1 + 5) == 20.0)
+check("not totals: 24 of them make no day's total", W.precip_window(nt, h1 + 23) == (None, None)
+      and W.precip_window(nt, h1 + 23 - 1) == (None, None), W.precip_window(nt, h1 + 23))
+check("not totals: a 24-hour total of the same report type is used", W.precip_window(nt, h1 + 24)
+      == (7.0, "24-hour total"), W.precip_window(nt, h1 + 24))
+h3 = W.day_ordinal(D(2025, 8, 3)) * 24
+check("not totals: the airport report of the hour stands, though an FM94_1 value came after it",
+      all(nt.prcp.get(h3 + h) == 0.5 for h in range(24)) and W.precip_window(nt, h3 + 24) == (12.0, "24 hourly totals"),
+      (nt.prcp.get(h3), W.precip_window(nt, h3 + 24)))
+h5 = W.day_ordinal(D(2025, 8, 5)) * 24
+check("not totals: a file that names no report type is read as before", W.precip_window(nt, h5 + 24)
+      == (6.0, "24 hourly totals"), W.precip_window(nt, h5 + 24))
+nth = {W.time_of_hour(h): v for h, v, _f, _w in W.hour_rows(nt, "x", D(2025, 8, 1), D(2025, 8, 3), 0)}
+check("not totals: the hourly table has no PRCP from them, and has the airport report's",
+      "PRCP" not in nth[datetime.datetime(2025, 8, 1, 5)] and nth[datetime.datetime(2025, 8, 1, 5)].get("TEMP") == 20.0
+      and nth[datetime.datetime(2025, 8, 3, 5)].get("PRCP") == 0.5,
+      (nth.get(datetime.datetime(2025, 8, 1, 5)), nth.get(datetime.datetime(2025, 8, 3, 5))))
+check("not totals: the 24-hour total is written in the hourly table", nth[datetime.datetime(2025, 8, 2, 0)].get("PRCP_24H") == 7.0,
+      nth.get(datetime.datetime(2025, 8, 2, 0)))
+res_nt = W.Result(pi, W.CLOCK_UTC, False)          # a run that has read nothing yet
+check("not totals: a run that left none out says nothing of them", W.not_totals_note(res_nt) is None)
+res_nt.not_totals = 48
+note_nt = W.not_totals_note(res_nt)
+check("not totals: the run says how many, of which report type, and that the totals of hours are used",
+      note_nt is not None and note_nt.startswith("48 values") and "FM94_1" in note_nt and "not the total of an hour" in note_nt
+      and "6-, 12- and 24-hour totals" in note_nt and any(note_nt == line for line, _w in W.report_lines(res_nt)), note_nt)
+res_nt.not_totals = 1
+check("not totals: one value, in the singular", W.not_totals_note(res_nt).startswith("1 value of NOAA's hourly "
+                                                                                    "precipitation column was left out: it is"),
+      W.not_totals_note(res_nt))
+
 # ===========================================================================================================
 #  5. GHCN-Daily files and months (NOAA's monthly rules)
 # ===========================================================================================================

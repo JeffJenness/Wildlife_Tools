@@ -31,7 +31,9 @@ THE TWO SOURCES (both keyless, both static files)
                (``.../global-historical-climatology-network-daily/access/<ID>.csv``), the station list
                (ghcnd-stations.txt) and the inventory of each station's elements and years
                (ghcnd-inventory.txt). Current in the United States, Canada, Australia and Europe; in many
-               other countries its stations end on 24 August 2025 (measured 6 December 2026).
+               other countries most of its stations end on 24 August 2025 (measured 6 December 2026), when
+               NOAA's Global Summary of the Day ended. Some go on with daily values NOAA makes from the hourly
+               reports (its Synoptic Summary of the Day, version 2: source flag 2 of GHCN-Daily).
   GHCNh        Global Historical Climatology Network - hourly, the successor of the Integrated Surface
                Database. A parquet file per station and year
                (``.../hourly/access/by-year/<YYYY>/parquet/GHCNh_<ID>_<YYYY>.parquet``), the station list
@@ -61,6 +63,15 @@ THE RULES (each one Jeff's decision of 6 December 2026, recorded in the memory n
     24-hour total), so that the days neither overlap nor leave gaps; a column gives that hour.
   * An hourly row is a station's UTC clock hour; each element is the last report of the hour that holds it
     (NOAA's own rule for hourly precipitation, GHCNh documentation section IX).
+  * Jeff, 8 December 2026 ("Our tool needs to report the correct values"; "Proceed with the tool edits"): a
+    value of the hourly precipitation column whose report type is FM94_1 is NOT an hour's total and is left
+    out everywhere (the hourly table, and a day's hourly totals), and counted. Measured that day in NOAA's
+    files of 2026: at Topeka such values contradict the airport report printed beside them (24.0 mm where
+    the report holds no precipitation), and with them the hours of the year add up to 1,573 mm against the
+    daily record's 1,081 mm (Phoenix: 481 against 135); at Frankfurt, where every hourly value is of that
+    type, 24 of them equal the station's own 24-hour total on 2 of 22 wet days. The 6-, 12- and 24-hour
+    totals of the same report type are right (Frankfurt's 24-hour totals equal Germany's daily record on
+    213 of 213 days) and stay in use.
   * Months are made from the days by NOAA's rules for the Global Summary of the Month (GSOM/GSOY Dataset
     Description Document v1.0.2, 19 February 2020): flagged values are left out; temperature-like values are
     missing when more than 5 days, or more than 3 days in a row, are missing; totals when more than 5 days
@@ -428,6 +439,9 @@ _FAIL_ANYWHERE = set("abcdefhiklmnopqrstuvwxz")     # GHCNh's integrated checks,
 _LEGACY_313 = {"313", "314", "315", "322", "335", "343", "344", "346"}
 _LEGACY_220 = {"220", "221", "222", "223", "347", "348"}
 _PRCP_NOT_A_TOTAL = set("1357IJ4")                  # measurement codes: impossible, missing, accumulated ...
+# Report types whose values in the hourly column "precipitation" are not the total of an hour (module
+# docstring, 8 December 2026). Their 6-, 12- and 24-hour totals are used as every other report type's.
+NOT_HOURLY_TOTALS = frozenset(["FM94_1"])
 
 
 def qc_failed(code, source=None):
@@ -1561,6 +1575,7 @@ class HourStore(object):
         self.totals = {n: {} for n in TOTAL_HOURS}       # hours -> {end hour key: value}
         self.prcp = {}                                   # hour key -> the hour's precipitation
         self.failed = collections.Counter()
+        self.not_totals = 0                              # hourly precipitation values left out: NOT_HOURLY_TOTALS
         self.first_minute = None
         self.last_minute = None
         self.files = 0
@@ -1580,6 +1595,8 @@ class HourStore(object):
                 for suffix in ("_Quality_Code", "_Source_Code", "_Measurement_Code"):
                     if col + suffix in names:
                         want.append(col + suffix)
+        if "precipitation" in want and "precipitation_Report_Type" in names:
+            want.append("precipitation_Report_Type")
         t = pq.read_table(path, columns=want)
         minutes = [minute_key(s) for s in t.column("DATE").to_pylist()]
         idx = [i for _m, i in sorted((m, i) for i, m in enumerate(minutes) if m is not None)]
@@ -1632,9 +1649,13 @@ class HourStore(object):
             hours = self.hour[col]
             keep_reports = col in ("temperature", "relative_humidity")
             total_n = totals.get(col)
+            kinds = column("precipitation_Report_Type", rows) if col == "precipitation" else None
             for j, i in enumerate(rows):
                 v = vals[j]
                 if v is None or v == "":
+                    continue
+                if kinds is not None and str(kinds[j] or "").strip() in NOT_HOURLY_TOTALS:
+                    self.not_totals += 1                 # not an hour's total: not in the table, not in a day
                     continue
                 if var.kind == "num":
                     v = _num(v)
@@ -2215,6 +2236,7 @@ class Result(object):
         self.failed = collections.Counter()     # element -> values that failed NOAA's checks
         self.incomplete = collections.defaultdict(lambda: [set(), 0])   # what -> [station IDs, days]
         self.prcp_built = [0, 0]                # days built from hours: [with precipitation, all]
+        self.not_totals = 0                     # hourly precipitation values left out (NOT_HOURLY_TOTALS)
         self.notes = []
         self.warnings = []
         self.downloads = Downloads()
@@ -2248,6 +2270,7 @@ def _store_for(service, folder, st, years, result, keep_flagged, cancelled):
     for col, n in store.failed.items():
         var = HOUR_VARS.get(col)
         result.failed[var.short if var else col] += n
+    result.not_totals += store.not_totals
     return store
 
 
@@ -2497,6 +2520,19 @@ def precipitation_note(result):
                                                                                            n0(with_p)))
 
 
+def not_totals_note(result):
+    """Jeff, 8 December 2026: the run counts the hourly precipitation values it left out, and says why."""
+    if not result.not_totals:
+        return None
+    return ("{} value{} of NOAA's hourly precipitation column {} left out: {} of the report type {}, and "
+            "such a value is not the total of an hour (in NOAA's files of 2026 they contradict the airport reports "
+            "beside them and do not add up to the stations' own 24-hour totals). The 6-, 12- and 24-hour totals of "
+            "the same reports are used: they are right.".format(
+                n0(result.not_totals), "" if result.not_totals == 1 else "s",
+                "was" if result.not_totals == 1 else "were", "it is" if result.not_totals == 1 else "they are",
+                " or ".join(sorted(NOT_HOURLY_TOTALS))))
+
+
 def failed_note(result):
     if not result.failed:
         return None
@@ -2580,8 +2616,10 @@ def _table_fields(result):
             if var.short in result.codes:
                 f.append([var.short, "DOUBLE" if var.kind == "num" else "TEXT", var.alias,
                           None if var.kind == "num" else 60,
-                          "{}: the last report of the clock hour that holds it (GHCNh column {}).".format(
-                              var.alias, var.column)])
+                          "{}: the last report of the clock hour that holds it (GHCNh column {}).{}".format(
+                              var.alias, var.column,
+                              " Values of the report type {} are left out: they are not an hour's total.".format(
+                                  " or ".join(sorted(NOT_HOURLY_TOTALS))) if var.column == "precipitation" else "")])
         return f
     if step == STEP_MONTHLY:
         f = [["Station_ID", "TEXT", "Station or record ID", 11, STATION_FIELDS[0][4]],
@@ -2619,8 +2657,9 @@ def _table_fields(result):
           "hourly temperature or a precipitation total from hourly reports, A-G = a precipitation total built "
           "from 6-, 12- or 24-hour reports; see GHCN-Daily's readme)."],
          ["S_Flags", "TEXT", "Source codes", 30,
-          "GHCN-Daily's source codes of the row's values (S = built from hourly synoptic reports: \"use with "
-          "caution\", GHCN-Daily's readme)."]]
+          "GHCN-Daily's source codes of the row's values. S and 2 mark values NOAA itself made from hourly "
+          "synoptic reports (S = its Global Summary of the Day, ended in 2025; 2 = its successor, the Synoptic "
+          "Summary of the Day, version 2): \"use with caution\", GHCN-Daily's readme."]]
     for code in element_order(result.codes):
         el = element(code)
         if el is None:
@@ -2826,6 +2865,9 @@ def report_lines(result):
     note = precipitation_note(result)
     if note:
         out.append((note, False))
+    note = not_totals_note(result)
+    if note:
+        out.append((note, False))
     note = failed_note(result)
     if note:
         out.append((note, False))
@@ -2874,7 +2916,10 @@ def how_words(result):
     if result.step == STEP_HOURLY:
         words.append("Each row is one UTC clock hour of one hourly record; each element is the last report of the "
                      "hour that holds it (NOAA's own rule for hourly precipitation, GHCNh documentation section IX). "
-                     "Five- and fifteen-minute rain records and the raw report text are not written.")
+                     "A value of the hourly precipitation column whose report type is {} is not an hour's total "
+                     "and is left out (the 6-, 12- and 24-hour totals of such reports are written). "
+                     "Five- and fifteen-minute rain records and the raw report text are not written.".format(
+                         " or ".join(sorted(NOT_HOURLY_TOTALS))))
     else:
         words.append("A GHCN-Daily station's rows come from its GHCN-Daily file through the last day the file "
                      "holds. Later days are built from the hourly reports NOAA files under the same ID, where its "
@@ -2890,7 +2935,8 @@ def how_words(result):
                      "lowest temperature are of every report; means are of the clock hours (each hour's last "
                      "report). Wind: the mean speed of the hours (calms as 0), the direction of the mean wind "
                      "vector, the highest gust. Precipitation only from a reported 24-hour total, 12- and 6-hour "
-                     "totals that make up the 24 hours, or hourly totals in all 24 hours; each record's days are "
+                     "totals that make up the 24 hours, or hourly totals in all 24 hours (never from an hourly "
+                     "value of the report type FM94_1, which is not an hour's total); each record's days are "
                      "the 24 hours ending at the one UTC hour that gives it the most whole days.".format(
                          "local standard time from each record's longitude (15 degrees to the hour, no daylight "
                          "saving)" if result.clock == CLOCK_LOCAL else "UTC"))
