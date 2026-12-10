@@ -55,9 +55,10 @@ def check(name, ok, detail=""):
 class Msgs:
     def __init__(self):
         self.warns = []
+        self.lines = []
 
     def addMessage(self, t):
-        pass
+        self.lines.append(str(t))
 
     def addWarningMessage(self, t):
         self.warns.append(str(t))
@@ -122,6 +123,24 @@ check("class table: UA/PA/F1 for class 1",
       and abs(cls["1"][3] - 0.8053691275) < 1e-9
       and cls["1"][4] == 86, str(cls.get("1")))
 
+
+def indexed_columns(table):
+    return sorted(i_.fields[0].name for i_ in arcpy.ListIndexes(table)
+                  if len(i_.fields) == 1 and i_.fields[0].type != "OID")
+
+
+check("the class columns of both tables have an attribute index, and the "
+      "run says so (Jeff, 9 December 2026); Analysis has none in a run "
+      "of one analysis",
+      indexed_columns(mt) == ["Observed", "Predicted"]
+      and indexed_columns(ct) == ["Class"]
+      and any("The columns Predicted and Observed have attribute "
+              "indexes" in t for t in msgs.lines)
+      and any("The column Class has an attribute index" in t
+              for t in msgs.lines),
+      str((indexed_columns(mt), indexed_columns(ct),
+           [t for t in msgs.lines if "index" in t])))
+
 print("== memory-workspace output tables (Pro pane default) ==")
 lines, _res = aa.run_classification_accuracy(
     fc, predicted_field="PredCls", observed_field="ObsCls",
@@ -151,9 +170,13 @@ with arcpy.da.InsertCursor(
                                 Y0 + 3000 + (n // 20) * 30.0),
                     SR), i + 1, j + 1, "B"])
                 n += 1
+ct_ab = os.path.join(GDB, "class_ab")
 lines, _res = aa.run_classification_accuracy(
     fc, predicted_field="PredCls", observed_field="ObsCls",
-    analysis_field="Observer", messages=Msgs())
+    analysis_field="Observer", out_class_table=ct_ab, messages=Msgs())
+check("a run split by a field: Analysis has an attribute index too",
+      indexed_columns(ct_ab) == ["Analysis", "Class"],
+      str(indexed_columns(ct_ab)))
 txt = "\n".join(lines)
 check("comparison block present with Z = 0.000",
       "A vs B: Z = 0.000" in txt, txt[-400:])

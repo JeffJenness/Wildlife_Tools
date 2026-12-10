@@ -222,14 +222,14 @@ SEG_DESC = {
     "land_aspect": "The aspect of the terrain under the segment: the downslope compass direction of the DEM's surface, 0 to 360 degrees clockwise from north, from a 3 x 3 cell neighborhood sampled along the segment and averaged as directions. Undefined (null) where the terrain is flat.",
     "traverse": "The angle between the segment's direction of travel and the fall line of the terrain under it, 0 to 90 degrees: 0 when the segment runs straight up or down the slope, 90 when it follows the contour. Computed from the Bearing and the Average Landscape Compass Direction. Undefined (null) where the terrain is flat.",
     "bearing": "The segment's compass azimuth, 0 to 360 degrees clockwise from north, in the direction of travel.",
-    "deflection": "The horizontal turn from the previous segment: this segment's bearing minus the previous one's, wrapped to -180 to +180 degrees; a right turn is positive, a left turn negative. Null on the first segment of a line, part or run.",
-    "abs_deflection": "The absolute value of the Deflection Angle. Null on the first segment of a line, part or run.",
-    "inclination": "The vertical turn from the previous segment: this segment's pitch (signed slope angle) minus the previous one's. Null on the first segment of a line, part or run.",
-    "abs_inclination": "The absolute value of the Inclination Angle. Null on the first segment of a line, part or run.",
-    "defl3d": "The full three-dimensional angle between the previous segment's vector and this one's: 0 when the route continues straight at the same pitch, 180 for an exact reversal. Always positive; null on the first segment of a line, part or run.",
+    "deflection": "The horizontal turn from the previous segment: this segment's bearing minus the previous one's, wrapped to -180 to +180 degrees; a right turn is positive, a left turn negative. Null on the first segment of a polyline, part or run.",
+    "abs_deflection": "The absolute value of the Deflection Angle. Null on the first segment of a polyline, part or run.",
+    "inclination": "The vertical turn from the previous segment: this segment's pitch (signed slope angle) minus the previous one's. Null on the first segment of a polyline, part or run.",
+    "abs_inclination": "The absolute value of the Inclination Angle. Null on the first segment of a polyline, part or run.",
+    "defl3d": "The full three-dimensional angle between the previous segment's vector and this one's: 0 when the route continues straight at the same pitch, 180 for an exact reversal. Always positive; null on the first segment of a polyline, part or run.",
     "source_id": "The ObjectID of the polyline this segment came from.",
-    "seg_num": "The segment's order within its part, counted from 1 and restarting at 1 in each part of a multipart line (a NoData gap inside a part does not restart it).",
-    "part_index": "Which part of a multipart line the segment belongs to, counted from 0.",
+    "seg_num": "The segment's order within its part, counted from 1 and restarting at 1 in each part of a multipart polyline (a NoData gap inside a part does not restart it).",
+    "part_index": "Which part of a multipart polyline the segment belongs to, counted from 0.",
     "slope_class": "Uphill, Downhill or Flat (exactly zero elevation change), in the direction of travel.",
     "station": "The cumulative planimetric distance from the start of the part to the start of this segment.",
 }
@@ -264,8 +264,8 @@ def seg_field_description(key, length_unit, elev_unit, slope_unit):
         seg_units_phrase(key, length_unit, elev_unit, slope_unit))
     if key in ("rel_elev", "rel_slope", "bearing", "deflection", "inclination",
                "slope_class"):
-        txt += (" The direction of travel is the direction of the line's geometry, "
-                "from its first vertex to its last (reversing the line reverses "
+        txt += (" The direction of travel is the direction of the polyline's geometry, "
+                "from its first vertex to its last (reversing the polyline reverses "
                 "this value).")
     return txt
 
@@ -385,9 +385,9 @@ def field_units_phrase(key, length_unit, elev_unit, slope_unit):
 # Plain ASCII: the metadata XML is fine with Unicode, but Pro's metadata view
 # renders these in a plain font where R-bar and radicals read poorly.
 STAT_DESC = {
-    "plan_length": "The sum of the segments' horizontal lengths: the length of the line on the map, measured on the spheroid.",
+    "plan_length": "The sum of the segments' horizontal lengths: the length of the polyline on the map, measured on the spheroid.",
     "surf_length": "The sum of the segments' three-dimensional lengths: the distance actually traveled over the ground.",
-    "surf_ratio": "Surface length divided by planimetric length. Exactly 1 on flat ground, larger over rough or steep terrain; the line-based cousin of the surface ratio in the Surface Area and Ratio tool.",
+    "surf_ratio": "Surface length divided by planimetric length. Exactly 1 on flat ground, larger over rough or steep terrain; the polyline-based cousin of the surface ratio in the Surface Area and Ratio tool.",
     "length_uphill": "The summed surface length of the segments that climb, in the direction of travel.",
     "length_downhill": "The summed surface length of the segments that descend, in the direction of travel.",
     "length_flat": "The summed surface length of the segments with exactly zero elevation change.",
@@ -396,31 +396,31 @@ STAT_DESC = {
     "prop_flat": "Length Perfectly Flat divided by the total surface length. The uphill, downhill and flat proportions sum to 1.",
     "elev_gain": "The sum of every segment's rise, ignoring the falls: the total climbing.",
     "elev_loss": "The sum of every segment's fall, as a positive number: the total descending.",
-    "net_elev": "Gain minus loss: the elevation of the last vertex minus the first, when the chain is unbroken. Otherwise the sum of all such net elevation changes in the multiple pieces of a multipart polyline, or of a line broken by a NoData gap.",
+    "net_elev": "Gain minus loss: the elevation of the last vertex minus the first, when the chain is unbroken. Otherwise the sum of all such net elevation changes in the multiple pieces of a multipart polyline, or of a polyline broken by a NoData gap.",
     "vert_relief": "Gain plus loss: all the climbing and all the descending together.",
-    "min_elev": "The lowest sampled elevation along the line.",
-    "max_elev": "The highest sampled elevation along the line.",
-    "elev_range": "The highest sampled elevation along the line minus the lowest.",
-    "min_elev_x": "The X coordinate of the lowest sampled point along the line, in the polyline dataset's own coordinate system even when the DEM is in another one.",
-    "min_elev_y": "The Y coordinate of the lowest sampled point along the line, in the polyline dataset's own coordinate system even when the DEM is in another one.",
-    "max_elev_x": "The X coordinate of the highest sampled point along the line, in the polyline dataset's own coordinate system even when the DEM is in another one.",
-    "max_elev_y": "The Y coordinate of the highest sampled point along the line, in the polyline dataset's own coordinate system even when the DEM is in another one.",
-    "reversals": "How many times the line switches between climbing and descending, counted within each part; perfectly flat segments are skipped rather than counted as a switch.",
+    "min_elev": "The lowest sampled elevation along the polyline.",
+    "max_elev": "The highest sampled elevation along the polyline.",
+    "elev_range": "The highest sampled elevation along the polyline minus the lowest.",
+    "min_elev_x": "The X coordinate of the lowest sampled point along the polyline, in the polyline dataset's own coordinate system even when the DEM is in another one.",
+    "min_elev_y": "The Y coordinate of the lowest sampled point along the polyline, in the polyline dataset's own coordinate system even when the DEM is in another one.",
+    "max_elev_x": "The X coordinate of the highest sampled point along the polyline, in the polyline dataset's own coordinate system even when the DEM is in another one.",
+    "max_elev_y": "The Y coordinate of the highest sampled point along the polyline, in the polyline dataset's own coordinate system even when the DEM is in another one.",
+    "reversals": "How many times the polyline switches between climbing and descending, counted within each part; perfectly flat segments are skipped rather than counted as a switch.",
     "avg_slope": "The mean of the segments' absolute slopes, each weighted by its surface length, so a long steep pitch counts for more than a short one.",
     "min_slope": "The shallowest segment slope. Absolute steepness: a segment falling at 20 degrees and one rising at 20 degrees have the same slope.",
     "max_slope": "The steepest segment slope. Absolute steepness: a segment falling at 20 degrees and one rising at 20 degrees have the same slope.",
-    "slope_sd": "The surface-length-weighted standard deviation of the segment slopes: how variable the steepness is along the line.",
+    "slope_sd": "The surface-length-weighted standard deviation of the segment slopes: how variable the steepness is along the polyline.",
     "rms_slope": "The surface-length-weighted root mean square of the segment slopes, a measure that emphasizes the steep pitches more than the plain average does.",
     "mean_dir": "The bearing of the resultant of the segment headings (each weighted by its surface length), atan2(S, C), as a compass azimuth.",
-    "resultant": "The mean resultant length R-bar of the segment headings, from 0 to 1. A value of 1 means every segment points the same way (a straight line); a value near 0 means the headings cancel out.",
-    "circ_var": "Circular variance, 1 - R-bar (Mardia and Jupp 2000; Fisher 1993). 0 for a straight line, up to 1.",
+    "resultant": "The mean resultant length R-bar of the segment headings, from 0 to 1. A value of 1 means every segment points the same way (a straight polyline); a value near 0 means the headings cancel out.",
+    "circ_var": "Circular variance, 1 - R-bar (Mardia and Jupp 2000; Fisher 1993). 0 for a straight polyline, up to 1.",
     "ang_var": "Angular variance, 2(1 - R-bar) (Batschelet 1981). 0 up to 2.",
     "circ_sd": "Circular standard deviation, sqrt(-2 ln R-bar) (Mardia and Jupp 2000; Fisher 1993), converted from radians to degrees. Undefined when R-bar = 0.",
     "ang_dev": "Angular deviation, sqrt(2(1 - R-bar)) (Batschelet 1981), converted to degrees; it tops out at 81.03 degrees.",
-    "rayleigh_p": "The Rayleigh test of whether the line has a preferred direction at all, calculated with equation 27.4 of Zar (1999) and using the segment count as the sample size. A small p-value means the headings are not uniformly scattered.",
-    "total_curv": "The sum of the absolute turning angles between consecutive segments, within each part. A straight line has 0; a line that turns left 30 degrees and then right 30 degrees has 60.",
-    "sinuosity": "Surface length divided by the straight three-dimensional distance between the part's first and last vertex (summed over parts for multipart lines). Exactly 1 for a straight line on any slope; larger the more the line meanders. It is the reciprocal of the straightness index of Batschelet (1981) discussed by Benhamou (2004).",
-    "fractal_d": "How the measured length of the line grows as you measure it with a finer ruler, by the divider method (Mandelbrot 1967; Nams 2005). 1 for a straight line, approaching 2 for a path so tortuous it fills the plane.",
+    "rayleigh_p": "The Rayleigh test of whether the polyline has a preferred direction at all, calculated with equation 27.4 of Zar (1999) and using the segment count as the sample size. A small p-value means the headings are not uniformly scattered.",
+    "total_curv": "The sum of the absolute turning angles between consecutive segments, within each part. A straight polyline has 0; a polyline that turns left 30 degrees and then right 30 degrees has 60.",
+    "sinuosity": "Surface length divided by the straight three-dimensional distance between the part's first and last vertex (summed over parts for multipart polylines). Exactly 1 for a straight polyline on any slope; larger the more the polyline meanders. It is the reciprocal of the straightness index of Batschelet (1981) discussed by Benhamou (2004).",
+    "fractal_d": "How the measured length of the polyline grows as you measure it with a finer ruler, by the divider method (Mandelbrot 1967; Nams 2005). 1 for a straight polyline, approaching 2 for a path so tortuous it fills the plane.",
 }
 assert set(STAT_DESC) == set(STAT_KEYS)
 
@@ -433,12 +433,12 @@ def field_description(key, length_unit, elev_unit, slope_unit):
         STAT_LABEL[key], STAT_DESC[key],
         field_units_phrase(key, length_unit, elev_unit, slope_unit))
     if key in DIRECTION_DEPENDENT:
-        txt += (" This value describes the line travelling in the direction of "
+        txt += (" This value describes the polyline travelling in the direction of "
                 "its geometry, from the first vertex to the last (reversing the "
-                "line reverses this value).")
+                "polyline reverses this value).")
     if key in ("min_elev_x", "min_elev_y", "max_elev_x", "max_elev_y"):
         txt += (" If that elevation occurs at more than one sampled point, the "
-                "first such point along the line is reported.")
+                "first such point along the polyline is reported.")
     return txt
 
 # Length units -> meters (the chosen Length Unit; matches Calculate Geometry's
@@ -664,7 +664,7 @@ def load_dem(dem_path, window=None):
                 pass
         raise arcpy.ExecuteError(
             "Could not read the DEM into memory over the analysis extent -- it "
-            "may be too large. Try a smaller subset of lines or a coarser DEM. "
+            "may be too large. Try a smaller subset of polylines or a coarser DEM. "
             "({})".format(e))
     if nodata is not None:
         arr = np.where(arr == nodata, np.nan, arr)

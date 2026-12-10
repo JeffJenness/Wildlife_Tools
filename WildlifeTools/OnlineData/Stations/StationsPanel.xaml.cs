@@ -147,7 +147,7 @@ namespace WildlifeTools.OnlineData.Stations
                 }
                 if (a.NeedsDistance && km <= 0)
                 {
-                    SetStatus("Points and lines hold no stations of their own: give the distance around them in which stations are used.");
+                    SetStatus("Points and polylines hold no stations of their own: give the distance around them in which stations are used.");
                     return null;
                 }
                 r.DistanceKm = km;

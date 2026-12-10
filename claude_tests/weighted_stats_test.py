@@ -185,7 +185,17 @@ check("weighted mean pulled toward the big poor block",
 
 # case-field run
 out2 = os.path.join(gdb, "stats_case")
-ws.run_weighted_stats(fc, ["HSI"], out2, case_field="CLASS", messages=None)
+said2 = []
+
+
+class _Keep(object):
+    def addMessage(self, t):
+        said2.append(str(t))
+
+    addWarningMessage = addMessage
+
+
+ws.run_weighted_stats(fc, ["HSI"], out2, case_field="CLASS", messages=_Keep())
 got = {r[0]: r for r in arcpy.da.SearchCursor(
     out2, ["CASE_VAL", "N", "N_NULL", "W_MEAN"])}
 check("case rows A and B", set(got) == {"A", "B"})
@@ -195,6 +205,103 @@ expA = ws.weighted_summary(va, wa)
 check("case A n/null", got["A"][1] == 3 and got["A"][2] == 0)
 check("case B n/null", got["B"][1] == 2 and got["B"][2] == 1)
 check("case A W_MEAN", close(got["A"][3], expA["w_mean"], 1e-9))
+
+
+# attribute index on the case values (Jeff, 9 December 2026: a table likely
+# to be joined to its source gets an index on its identifier column)
+def indexed_columns(table):
+    return sorted(i_.fields[0].name for i_ in arcpy.ListIndexes(table)
+                  if len(i_.fields) == 1 and i_.fields[0].type != "OID")
+
+
+class _Said(object):
+    def __init__(self):
+        self.lines = []
+
+    def addMessage(self, t):
+        self.lines.append(str(t))
+
+    addWarningMessage = addMessage
+
+
+said = _Said()
+out2d = os.path.join(tmp, "stats_case_d.dbf")
+ws.run_weighted_stats(fc, ["HSI"], out2d, case_field="CLASS", messages=said)
+said1 = _Said()
+out2c = os.path.join(tmp, "stats_case_c.csv")
+ws.run_weighted_stats(fc, ["HSI"], out2c, case_field="CLASS", messages=said1)
+check("the case values have an attribute index in the geodatabase, and the "
+      "run says so; a table without a case field has none",
+      indexed_columns(out2) == ["CASE_VAL"] and indexed_columns(out1) == []
+      and any("The column CASE_VAL has an attribute index" in t for t in said2),
+      (indexed_columns(out2), indexed_columns(out1),
+       [t for t in said2 if "index" in t]))
+# measured 9 December 2026, Pro 3.8: a dBASE table refuses an index on a
+# text column wider than 80 characters. Jeff, 10 December 2026: index the
+# column when it is within that limit, never change the case values, and
+# say so when the column has no index.
+def width_of(table, column):
+    return [f.length for f in arcpy.ListFields(table) if f.name == column][0]
+
+
+atx = sorted(f_ for f_ in os.listdir(tmp) if f_.lower().endswith(".atx"))
+check("dBASE, every case value within 80 characters: CASE_VAL is 80 wide "
+      "and has its index, and the run says so; in the geodatabase it is "
+      "254 wide; comma-separated text has no index and says nothing of one",
+      os.path.isfile(out2d) and os.path.isfile(out2c)
+      and width_of(out2d, "CASE_VAL") == 80 and width_of(out2, "CASE_VAL") == 254
+      and atx == ["stats_case_d.CASE_VAL.atx"]
+      and indexed_columns(out2d) == ["CASE_VAL"]
+      and any("The column CASE_VAL has an attribute index" in t for t in said.lines)
+      and not any("no attribute index" in t for t in said.lines)
+      and not any("attribute index" in t for t in said1.lines)
+      and sorted(r[0] for r in arcpy.da.SearchCursor(out2d, ["CASE_VAL"])) == ["A", "B"],
+      (width_of(out2d, "CASE_VAL"), width_of(out2, "CASE_VAL"), atx,
+       [t for t in said.lines + said1.lines if "index" in t]))
+# a case value longer than 80 characters: the column stays 254 wide, the
+# value is whole, there is no index, and the run says so
+fc_long = os.path.join(gdb, "wtest_long")
+arcpy.management.CopyFeatures(fc, fc_long)
+arcpy.management.AddField(fc_long, "LONGNAME", "TEXT", field_length=120)
+LONG_A = "A" + "-long case value" * 5 + " end"          # 85 characters
+EIGHTY = "B" * 80
+with arcpy.da.UpdateCursor(fc_long, ["CLASS", "LONGNAME"]) as cur:
+    for cl, _n in cur:
+        cur.updateRow([cl, LONG_A if cl == "A" else EIGHTY])
+said_l = _Said()
+out_long = os.path.join(tmp, "stats_long.dbf")
+ws.run_weighted_stats(fc_long, ["HSI"], out_long, case_field="LONGNAME", messages=said_l)
+said_g = _Said()
+out_long_g = os.path.join(gdb, "stats_long")
+ws.run_weighted_stats(fc_long, ["HSI"], out_long_g, case_field="LONGNAME", messages=said_g)
+atx = sorted(f_ for f_ in os.listdir(tmp) if f_.lower().endswith(".atx"))
+no_ix = [t for t in said_l.lines if "no attribute index" in t]
+check("dBASE, a case value of 85 characters: CASE_VAL stays 254 wide, the "
+      "value is whole, there is no index and the run says so; the "
+      "geodatabase table has its index",
+      len(LONG_A) == 85 and width_of(out_long, "CASE_VAL") == 254
+      and sorted(r[0] for r in arcpy.da.SearchCursor(out_long, ["CASE_VAL"])) == sorted([LONG_A, EIGHTY])
+      and atx == ["stats_case_d.CASE_VAL.atx"] and indexed_columns(out_long) == []
+      and len(no_ix) == 1 and "a dBASE table cannot index a text column wider than 80 characters" in no_ix[0]
+      and "CASE_VAL is 254 wide" in no_ix[0]
+      and not any("has an attribute index" in t for t in said_l.lines)
+      and indexed_columns(out_long_g) == ["CASE_VAL"]
+      and any("The column CASE_VAL has an attribute index" in t for t in said_g.lines)
+      and not any("no attribute index" in t for t in said_g.lines),
+      (width_of(out_long, "CASE_VAL"), atx, [t for t in said_l.lines + said_g.lines if "index" in t]))
+# exactly 80 characters is within the limit
+with arcpy.da.UpdateCursor(fc_long, ["LONGNAME"]) as cur:
+    for (n_,) in cur:
+        cur.updateRow([EIGHTY if n_ == EIGHTY else "A"])
+said_e = _Said()
+out_80 = os.path.join(tmp, "stats_eighty.dbf")
+ws.run_weighted_stats(fc_long, ["HSI"], out_80, case_field="LONGNAME", messages=said_e)
+check("dBASE, a case value of exactly 80 characters: indexed, value whole",
+      width_of(out_80, "CASE_VAL") == 80 and indexed_columns(out_80) == ["CASE_VAL"]
+      and sorted(r[0] for r in arcpy.da.SearchCursor(out_80, ["CASE_VAL"])) == ["A", EIGHTY]
+      and os.path.isfile(os.path.join(tmp, "stats_eighty.CASE_VAL.atx"))
+      and any("The column CASE_VAL has an attribute index" in t for t in said_e.lines),
+      (width_of(out_80, "CASE_VAL"), [t for t in said_e.lines if "index" in t]))
 
 # selection honored (layer with 2 selected features)
 lyr = arcpy.management.MakeFeatureLayer(fc, "wtest_lyr").getOutput(0)

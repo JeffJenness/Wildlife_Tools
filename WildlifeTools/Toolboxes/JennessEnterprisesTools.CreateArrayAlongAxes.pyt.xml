@@ -9,7 +9,7 @@
 
 <b>Clipping.</b> With clip polygons (their selection honored), every copy is cut to them and copies lying entirely outside are dropped.
 
-<b>Outputs.</b> Array_ID, Axis_1_ID and Axis_2_ID (step numbers, negative backward and to the left), Source_FID (the input feature's ObjectID; -1 for a graphic), Center_X and Center_Y, Center_Lon and Center_Lat, Area_Ha and Length_m (polygons) or Length_m (lines), all geodesic, and empty Treatment and Block fields ready for <b>Add Random Numbers</b>. Points, lines and polygons all work. With <b>add the copies to the map as graphics</b> checked the copies also become a graphics layer in the active map (in a script with no map this is skipped with a warning).
+<b>Outputs.</b> Array_ID, Axis_1_ID and Axis_2_ID (step numbers, negative backward and to the left), Source_FID (the input feature's ObjectID; -1 for a graphic), Center_X and Center_Y, Center_Lon and Center_Lat, Area_Ha and Length_m (polygons) or Length_m (polylines), all geodesic, and empty Treatment and Block fields ready for <b>Add Random Numbers</b>. Points, polylines and polygons all work. With <b>add the copies to the map as graphics</b> checked the copies also become a graphics layer in the active map (in a script with no map this is skipped with a warning).
 
 <b>From the window.</b> The Create Array along Axes window passes its selected graphic as Esri JSON in the <b>source geometry</b> parameter instead of input features, and draws the axes on the map; the geoprocessing tool it runs is this one, so the run is in History.</usage>
 		<parameters>

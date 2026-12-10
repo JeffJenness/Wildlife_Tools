@@ -17,7 +17,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A table of PRISM climate data for point, line and polygon features.
+"""A table of PRISM climate data for point, polyline and polygon features.
 
 Asked for by Jeff Jenness on 30 November 2026: "a tool to summarize PRISM
 data from features". It reads the netCDF file that PRISM Climate Data
@@ -2219,7 +2219,7 @@ def read_features(layer, id_field=None, lattice=None):
     shape = str(getattr(desc, "shapeType", "") or "")
     kind = {"Point": "point", "Multipoint": "point", "Polyline": "line", "Polygon": "polygon"}.get(shape)
     if kind is None:
-        raise PrismError("The features must be points, lines or polygons.")
+        raise PrismError("The features must be points, polylines or polygons.")
     sr = getattr(desc, "spatialReference", None)
     known = sr is not None and getattr(sr, "name", "") not in ("", "Unknown")
     nad83 = arcpy.SpatialReference(4269)
@@ -2276,7 +2276,7 @@ def read_features(layer, id_field=None, lattice=None):
                              "longitude and latitude. Define their coordinate system first.")
     if not features:
         raise PrismError("The layer has no features to summarize.")
-    words = "{} {}{}".format(n0(len(features)), {"point": "point", "line": "line", "polygon": "polygon"}[kind],
+    words = "{} {}{}".format(n0(len(features)), {"point": "point", "line": "polyline", "polygon": "polygon"}[kind],
                              "" if len(features) == 1 else "s")
     if empty:
         words += " ({} with no shape left out)".format(n0(empty))
@@ -2494,6 +2494,13 @@ def write_table(result, features, out_table, layout=L_LONG, layer=None, id_field
         except Exception:                                        # noqa: BLE001
             pass
         raise
+    # the table is made to be joined or related to the features: an index on the column of their object IDs
+    # and on the copy of the field that names them (Jeff, 9 December 2026)
+    id_columns = [fields[0][0]] + ([fields[1][0]] if idp else [])
+    result["indexed"] = _mh.index_columns(out_table, id_columns)
+    # a dBASE table cannot index a text column wider than 80 characters: the copy of the user's field keeps its
+    # values whole, has no index, and the run says so (Jeff, 10 December 2026)
+    result["not_indexed"] = _mh.no_index_sentence(out_table, id_columns, result["indexed"])
     return target.finish(messages), written, dbf
 
 
@@ -2506,7 +2513,7 @@ def how_words(result, kind):
                    "weighted by how near its center is (bilinear interpolation); a cell with no data is left "
                    "out and the others count for more.")
     elif kind == "line":
-        out.append("Each line is summarized by every cell it crosses, each weighted by the length of line "
+        out.append("Each polyline is summarized by every cell it crosses, each weighted by the length of polyline "
                    "inside it.")
     else:
         out.append("Each polygon is summarized by the cells whose centers lie inside it, each weighted by its "
@@ -2853,7 +2860,7 @@ def _run(in_features, prism_data, out_table, id_field=None, variables=None, date
             point_method = PT_CELL
         stats = list(statistics or [])
         if stats and (kind == "point" or layout == L_WIDE):
-            warn("The statistics of a feature's cells are for lines and polygons, in the table format with a "
+            warn("The statistics of a feature's cells are for polylines and polygons, in the table format with a "
                  "row for each feature and period. They were left out.")
             stats = []
         dbf = _mh.is_dbf_table(str(out_table))
@@ -2928,6 +2935,10 @@ def _run(in_features, prism_data, out_table, id_field=None, variables=None, date
         say("Wrote {}: {} row(s), {} for each of {} feature(s), from {} PRISM grid(s) in {}.".format(
             table, n0(written), n0(len(result["rows"])) if layout == L_LONG else "one", n0(len(features)),
             n0(result["grids"]), G.span(result["seconds"])))
+        if _mh.index_sentence(result.get("indexed")):
+            say(_mh.index_sentence(result.get("indexed")))
+        if result.get("not_indexed"):
+            say(result["not_indexed"])
         if dbf:
             say("A dBASE table cannot hold NULL, so a value that could not be worked out is -999.")
         say("When the data are used, PRISM asks that they be cited with its name, its web address and the date "

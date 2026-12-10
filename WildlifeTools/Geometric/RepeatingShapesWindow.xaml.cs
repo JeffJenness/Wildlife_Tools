@@ -423,7 +423,7 @@ namespace WildlifeTools.Geometric
                 ArcGIS.Core.CIM.esriGeometryType.esriGeometryPolygon
                     => "polygon",
                 ArcGIS.Core.CIM.esriGeometryType.esriGeometryPolyline
-                    => "line",
+                    => "polyline",
                 ArcGIS.Core.CIM.esriGeometryType.esriGeometryPoint
                     => "point",
                 ArcGIS.Core.CIM.esriGeometryType.esriGeometryMultipoint
@@ -747,7 +747,7 @@ namespace WildlifeTools.Geometric
         {
             if (lyr == null || GeomWord(lyr) == null)
             {
-                txtStatus.Text = "Drop a polygon, line or point layer "
+                txtStatus.Text = "Drop a polygon, polyline or point layer "
                     + "from the Contents pane.";
                 return;
             }

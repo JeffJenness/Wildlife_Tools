@@ -69,7 +69,7 @@
             <TextBlock Style="{StaticResource Head}" Text="Study area" />
             <ComboBox x:Name="AreaBox" Height="24" MaxWidth="560" HorizontalAlignment="Left" MinWidth="360"
                       DropDownOpened="OnAreaDropDown" SelectionChanged="OnAreaChanged"
-                      ToolTip="The area to get values for: what the active map shows, the features of a layer of the map (points, lines or polygons; a selection in the layer is honored), or a rectangle you type. ERA5 comes in cells, so the tool fetches every cell that the rectangle around the study area touches, and one more cell on every side." />
+                      ToolTip="The area to get values for: what the active map shows, the features of a layer of the map (points, polylines or polygons; a selection in the layer is honored), or a rectangle you type. ERA5 comes in cells, so the tool fetches every cell that the rectangle around the study area touches, and one more cell on every side." />
             <TextBlock x:Name="AreaNote" Style="{StaticResource Note}" />
             <StackPanel x:Name="BoxPanel" Orientation="Horizontal" Margin="0,6,0,0" Visibility="Collapsed">
               <TextBlock Text="West" VerticalAlignment="Center" />

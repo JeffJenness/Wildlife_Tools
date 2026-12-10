@@ -953,6 +953,11 @@ md = arcpy.metadata.Metadata(out)
 check("the table's metadata says how it was made and how the numbers were made",
       S.TOOL in (md.summary or "") and "the cell it lies in" in (md.description or "")
       and "very long-term trends" in (md.description or ""))
+ix = sorted(i_.fields[0].name for i_ in arcpy.ListIndexes(out) if len(i_.fields) == 1 and i_.fields[0].type != "OID")
+check("the table has an attribute index on the object IDs' column and on the field that names the features "
+      "(Jeff, 9 December 2026), and the run says so",
+      ix == ["Feat_OID", "Name"] and res["indexed"] == ["Feat_OID", "Name"]
+      and any("Feat_OID and Name have attribute indexes" in t for t in m.info), (ix, res.get("indexed")))
 
 folder_out = os.path.join(work, "tables")
 os.makedirs(folder_out)
@@ -960,6 +965,10 @@ m = Msgs()
 res = S.run(polys, [nc], os.path.join(folder_out, "by_polygon"), id_field="Name", summary=S.S_SEASON,
             statistics=[S.ST_MIN, S.ST_MAX, S.ST_SD, S.ST_COUNT], messages=m)
 check("a table in a folder is a dBASE table", res["table"].lower().endswith("by_polygon.dbf") and os.path.isfile(res["table"]))
+check("and has its two indexes, each in a file beside it",
+      res["indexed"] == ["Feat_OID", "Name"] and os.path.isfile(os.path.join(folder_out, "by_polygon.Feat_OID.atx"))
+      and os.path.isfile(os.path.join(folder_out, "by_polygon.Name.atx")),
+      (res.get("indexed"), sorted(os.listdir(folder_out))))
 md = arcpy.metadata.Metadata(res["table"])
 check("the metadata of a table of seasons says the names are the initials of the months, and which year DJF is",
       "initials of its months" in (md.description or "") and "December, January and February" in (md.description or "")

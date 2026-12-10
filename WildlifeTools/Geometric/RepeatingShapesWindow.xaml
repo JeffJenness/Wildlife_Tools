@@ -78,7 +78,7 @@
                                          Content="Layer or feature class (drag one in from the Contents pane):"
                                          IsChecked="True" GroupName="AOI"
                                          Checked="OnAoiMode"
-                                         ToolTip="Polygons enclose the area to fill. Line or point features (a river, observation locations) instead keep every shape that touches them."/>
+                                         ToolTip="Polygons enclose the area to fill. Polyline or point features (a river, observation locations) instead keep every shape that touches them."/>
                             <Grid Margin="18,2,0,2">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*"/>

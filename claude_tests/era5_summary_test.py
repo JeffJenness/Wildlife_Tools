@@ -550,6 +550,17 @@ check("the table's metadata defines every column, with its units (Jeff, 6 Decemb
       [n_ for n_ in names if not attrs.get(n_)])
 check("and says how to cite the data", "Copernicus" in (md.credits or "") and "Neither the European Commission"
       in (md.accessConstraints or ""))
+ix = sorted(i_.fields[0].name for i_ in arcpy.ListIndexes(out) if len(i_.fields) == 1 and i_.fields[0].type != "OID")
+check("the table has an attribute index on the object IDs' column and on the field that names the features "
+      "(Jeff, 9 December 2026), and the run says so",
+      ix == ["Feat_OID", "Name"] and res["indexed"] == ["Feat_OID", "Name"]
+      and any("Feat_OID and Name have attribute indexes" in t for t in m_.info), (ix, res.get("indexed")))
+n_days = read(days_nc, "t2m").shape[0]
+check("the run's closing line counts each time step of the file once, however many variables were read of it",
+      res["steps_read"] == n_days and res["grids"] > n_days
+      and any("from {} time step(s) of the file, read in ".format(n_days) in t for t in m_.info)
+      and not any("in 0 seconds" in t for t in m_.info),
+      (res["steps_read"], res["grids"], n_days, [t for t in m_.info if t.startswith("Wrote ")]))
 specs = res["charts"]
 check("charts for every variable but the direction", [s_["code"] for s_ in specs] ==
       [c for c in res["codes"] if c != "wd10"] and res["no_charts"] is None)
@@ -568,10 +579,18 @@ names, rows = table_rows(res["table"])
 check("a dBASE table: .dbf, and the statistics' names cut to ten letters",
       res["table"].endswith(".dbf") and all(len(n_) <= 10 for n_ in names) and "wd10_csd" in names and "wd10_sd" in names
       and "t2m_min" in names, names)
+check("a dBASE table has its index too, in a file beside it (no field was named, so the object IDs' column alone)",
+      res["indexed"] == ["Feat_OID"] and os.path.isfile(os.path.join(folder, "lines.Feat_OID.atx"))
+      and any("The column Feat_OID has an attribute index" in t for t in m_.info),
+      (res.get("indexed"), sorted(os.listdir(folder))))
 # comma-separated text
 m_ = Msgs()
 res = S.run(pts, days_nc, os.path.join(folder, "points.csv"), summary=S.S_ALL, messages=m_)
 check("comma-separated text", res["table"].lower().endswith("points.csv") and os.path.isfile(res["table"]))
+check("comma-separated text has no index, and the run does not speak of one",
+      res["indexed"] == [] and not any("attribute index" in t for t in m_.info)
+      and not [f_ for f_ in os.listdir(folder) if f_.lower().startswith("points") and f_.lower().endswith(".atx")],
+      (res.get("indexed"), sorted(os.listdir(folder))))
 # the format with a row for each feature
 m_ = Msgs()
 res = S.run(pts, days_nc, os.path.join(gdb, "wide"), id_field="Site", layout=S.L_WIDE, summary=S.S_MONTH,
@@ -580,6 +599,10 @@ names, rows = table_rows(os.path.join(gdb, "wide"))
 check("a row for each feature: t2m_2025_01, wd10_2025_01_csd", names == ["Feat_OID", "Site", "t2m_2025_01", "t2m_2025_02",
                                                                         "wd10_2025_01", "wd10_2025_01_csd",
                                                                         "wd10_2025_02", "wd10_2025_02_csd"], names)
+check("that table has no column N_Prelim, so no warning of its run says the column counts the preliminary values; "
+      "and it has its two indexes",
+      "N_Prelim" not in names and not any("the column N_Prelim counts them" in t for t in m_.warn)
+      and res["indexed"] == ["Feat_OID", "Site"], (m_.warn, res.get("indexed")))
 res = S.run(pts, days_nc, os.path.join(folder, "wide.dbf"), layout=S.L_WIDE, summary=S.S_MONTH, variables=["t2m", "wd10"],
             messages=Msgs())
 names, rows = table_rows(res["table"])

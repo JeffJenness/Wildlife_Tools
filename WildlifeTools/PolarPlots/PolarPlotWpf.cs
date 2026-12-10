@@ -186,6 +186,85 @@ namespace WildlifeTools.PolarPlots
             dc.DrawGeometry(Brush(e.Fill), null, geo);
         }
 
+        /// <summary>Widens the canvas of a chart model so that no text is cut
+        /// off at the left or the right edge of a saved picture. A saved PNG
+        /// or SVG shows the canvas and nothing beyond it, while the preview
+        /// (a DrawingImage) grows to hold all of its ink, so a title wider
+        /// than the chart showed whole in the preview and was cut off in the
+        /// saved file. The canvas grows only on a side where a text passes
+        /// its edge, by the overshoot plus <paramref name="marginIn"/>, and
+        /// the model is then shifted so that the canvas is centered on the
+        /// origin again, as the renderers expect. A model whose texts all lie
+        /// inside the canvas is left exactly as it is. Returns true when the
+        /// canvas was widened.</summary>
+        public static bool WidenCanvasForText(PolarPlotModel m, double marginIn = 0.06)
+        {
+            if (m == null) return false;
+            double left = -m.HalfWidthIn, right = m.HalfWidthIn;
+            double lo = left, hi = right;
+            foreach (var e in m.Elements)
+            {
+                if (e.Kind != PolarElementKind.Text || string.IsNullOrEmpty(e.Text)) continue;
+                TextSpanIn(e, out double x0, out double x1);
+                if (x0 < left - 1e-9) lo = Math.Min(lo, x0 - marginIn);
+                if (x1 > right + 1e-9) hi = Math.Max(hi, x1 + marginIn);
+            }
+            if (lo >= left && hi <= right) return false;
+            m.HalfWidthIn = (hi - lo) / 2.0;
+            m.Shift(-(hi + lo) / 2.0, 0.0);
+            return true;
+        }
+
+        /// <summary>The leftmost and rightmost x of a text element in model
+        /// inches: its line box in its own font, placed by its anchor and
+        /// turned by its rotation as <see cref="DrawText"/> draws it, plus
+        /// its halo. Falls back to an estimate from the number of letters if
+        /// the font cannot be measured.</summary>
+        private static void TextSpanIn(PolarElement e, out double x0, out double x1)
+        {
+            double w, h;
+            try
+            {
+                var tf = new Typeface(new FontFamily(e.FontFamily ?? "Segoe UI"),
+                    e.Italic ? FontStyles.Italic : FontStyles.Normal,
+                    e.Bold ? FontWeights.Bold : FontWeights.Normal,
+                    FontStretches.Normal);
+                var ft = new FormattedText(e.Text, CI, FlowDirection.LeftToRight, tf,
+                    e.FontSizePt * PtToPx, Brushes.Black, 1.0);
+                w = ft.Width / PxPerIn;
+                h = ft.Height / PxPerIn;
+            }
+            catch
+            {
+                w = e.Text.Length * (e.Bold ? 0.60 : 0.55) * e.FontSizePt / 72.0;
+                h = 1.33 * e.FontSizePt / 72.0;
+            }
+            // The box relative to the anchor point, x to the right.
+            double bx0 = e.Anchor == TextAnchor.Middle ? -w / 2.0
+                       : e.Anchor == TextAnchor.End ? -w : 0.0;
+            double bx1 = bx0 + w;
+            double lo = bx0, hi = bx1;
+            if (Math.Abs(e.RotationDeg) > 1e-6)
+            {
+                // The x of each corner after the turn about the anchor point.
+                // The box is symmetric above and below the anchor, so the
+                // direction of the turn does not change the extremes.
+                double rad = e.RotationDeg * Math.PI / 180.0;
+                double c = Math.Cos(rad), s = Math.Sin(rad);
+                lo = double.PositiveInfinity; hi = double.NegativeInfinity;
+                foreach (double bx in new[] { bx0, bx1 })
+                    foreach (double by in new[] { -h / 2.0, h / 2.0 })
+                    {
+                        double x = bx * c - by * s;
+                        if (x < lo) lo = x;
+                        if (x > hi) hi = x;
+                    }
+            }
+            double halo = !e.Halo.IsTransparent && e.HaloWidthPt > 0 ? e.HaloWidthPt / 72.0 : 0.0;
+            x0 = e.Center.X + lo - halo;
+            x1 = e.Center.X + hi + halo;
+        }
+
         /// <summary>Writes the model as a PNG image at <paramref name="dpi"/>
         /// on a white background, sized exactly as the model (no rulers).
         /// Shared by every chart window's Save Graphic.</summary>

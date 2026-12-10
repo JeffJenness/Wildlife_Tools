@@ -298,6 +298,14 @@ namespace WildlifeTools.SlopeGraphic
                     });
             }
             m.Shift(0.0, (titleBottom - titleTop) / 2.0);
+            // The canvas width above comes from the graphic and its legend.
+            // A title, or a line under the graphic, can be wider than that,
+            // and a saved PNG or SVG shows the canvas and nothing beyond it,
+            // so the canvas is widened to hold any text that passes its
+            // edge. A graphic whose text all fits keeps its exact size.
+            // (Until 9 December 2026 a long title was cut off at both ends
+            // of a saved picture while the preview showed all of it.)
+            PolarPlotWpf.WidenCanvasForText(m);
             return m;
         }
 

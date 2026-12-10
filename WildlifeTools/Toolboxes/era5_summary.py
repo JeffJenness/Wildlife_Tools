@@ -17,11 +17,11 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A table of ERA5 climate data for point, line and polygon features.
+"""A table of ERA5 climate data for point, polyline and polygon features.
 
 Asked for by Jeff Jenness on 6 December 2026: the counterpart of Summarize PRISM Data for Features
 (``prism_summary.py``) for the netCDF files that ERA5 Climate Data writes (``era5_climate.py``). A feature
-becomes cells as it does there (the point, line and polygon code of prism_summary is used as it is), and the
+becomes cells as it does there (the point, polyline and polygon code of prism_summary is used as it is), and the
 time steps of a period are combined cell by cell before the cells of a feature are, as there.
 
 Where it differs from the PRISM tool, as Jeff decided on 6 December 2026:
@@ -1435,6 +1435,9 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
         "no_value": no_value,
         "across_years": bool(across_years), "summary": summary, "bilinear": bilinear,
         "grids": total_steps, "seconds": time.time() - began, "time_step": ts,
+        # the time steps of the file that went into the table, each counted once however many variables
+        # were read of it ("grids" counts a variable at a time step)
+        "steps_read": len(set(i for u in units for p in u.periods for i in p.steps)),
         "keep_incomplete": bool(keep_incomplete), "roles": roles, "keys": keys_for, "csd": csd_of,
         "offset": offset, "chosen_clock": chosen_clock, "prelim_known": source.prelim is not None,
         "hourly_each": ts == HOURLY and summary == S_EACH and not across_years,
@@ -1794,7 +1797,7 @@ def read_features(layer, id_field=None, lattice=None):
     shape = str(getattr(desc, "shapeType", "") or "")
     kind = {"Point": "point", "Multipoint": "point", "Polyline": "line", "Polygon": "polygon"}.get(shape)
     if kind is None:
-        raise Era5SummaryError("The features must be points, lines or polygons.")
+        raise Era5SummaryError("The features must be points, polylines or polygons.")
     sr = getattr(desc, "spatialReference", None)
     known = sr is not None and getattr(sr, "name", "") not in ("", "Unknown")
     wgs84 = arcpy.SpatialReference(4326)
@@ -1950,6 +1953,13 @@ def write_table(result, features, out_table, layout=L_LONG, layer=None, id_field
         except Exception:                                        # noqa: BLE001
             pass
         raise
+    # the table is made to be joined or related to the features: an index on the column of their object IDs
+    # and on the copy of the field that names them (Jeff, 9 December 2026)
+    id_columns = [fields[0][0]] + ([fields[1][0]] if idp else [])
+    result["indexed"] = _mh.index_columns(out_table, id_columns)
+    # a dBASE table cannot index a text column wider than 80 characters: the copy of the user's field keeps its
+    # values whole, has no index, and the run says so (Jeff, 10 December 2026)
+    result["not_indexed"] = _mh.no_index_sentence(out_table, id_columns, result["indexed"])
     return target.finish(messages), written, dbf, fields
 
 
@@ -1975,7 +1985,7 @@ def how_words(result, kind):
                    "by how near its center is (bilinear interpolation); a cell with no value is left out and the "
                    "others count for more.")
     elif kind == "line":
-        out.append("Each line is summarized by every cell it crosses, each weighted by the length of line inside it "
+        out.append("Each polyline is summarized by every cell it crosses, each weighted by the length of polyline inside it "
                    "(on the WGS 84 ellipsoid).")
     else:
         out.append("Each polygon is summarized by the cells whose centers lie inside it, each weighted by its true "
@@ -2274,7 +2284,7 @@ def _run(in_features, era5_data, out_table, id_field=None, variables=None, date_
             point_method = PT_CELL
         stats = list(statistics or [])
         if stats and (kind == "point" or layout == L_WIDE):
-            warn("The statistics of a feature's cells are for lines and polygons, in the table format with a row for "
+            warn("The statistics of a feature's cells are for polylines and polygons, in the table format with a row for "
                  "each feature and period. They were left out.")
             stats = []
         dbf = _mh.is_dbf_table(str(out_table))
@@ -2354,8 +2364,15 @@ def _run(in_features, era5_data, out_table, id_field=None, variables=None, date_
             say("{} polygon(s) hold no cell center and were summarized by the cells their boundaries cross.".format(
                 n0(touched)))
         if result.get("prelim_known") and not across_years and any((r.prelim or 0) > 0 for r in result["rows"]):
-            warn("Some periods hold values that Copernicus marks as preliminary (ERA5T): the column N_Prelim counts "
-                 "them. Copernicus may still replace them with final values.")
+            if layout == L_LONG:
+                warn("Some periods hold values that Copernicus marks as preliminary (ERA5T): the column N_Prelim "
+                     "counts them. Copernicus may still replace them with final values.")
+            else:
+                # (a table with a row for each feature has no column N_Prelim, and the warning named one:
+                # seen 9 December 2026)
+                warn("Some periods hold values that Copernicus marks as preliminary (ERA5T). Copernicus may still "
+                     "replace them with final values. The table format with a row for each feature and period "
+                     "counts them, in its column N_Prelim.")
         settings = {"layout": layout, "layer_name": layer_name}
         table, written, dbf, fields = write_table(result, features, out_table, layout, in_features, id_field,
                                                   messages, cancelled)
@@ -2364,9 +2381,17 @@ def _run(in_features, era5_data, out_table, id_field=None, variables=None, date_
                 result["id_renamed"][0], result["id_renamed"][1], result["id_renamed"][0]))
         for line in how_words(result, kind):
             say(line)
-        say("Wrote {}: {} row(s), {} for each of {} feature(s), from {} time step(s) of the file in {}.".format(
+        # (the count was that of the grids read, a variable at a time step, under the words "time step(s) of
+        # the file": 240 for 30 days of eight variables; and a reading that took a third of a second was said
+        # to take "0 seconds". Seen in Jeff's run of 9 December 2026.)
+        say("Wrote {}: {} row(s), {} for each of {} feature(s), from {} time step(s) of the file, read in {}.".format(
             table, n0(written), n0(len(result["rows"])) if layout == L_LONG else "one", n0(n_feat),
-            n0(result["grids"]), G.span(result["seconds"])))
+            n0(result["steps_read"]),
+            "less than a second" if result["seconds"] < 1 else G.span(result["seconds"])))
+        if _mh.index_sentence(result.get("indexed")):
+            say(_mh.index_sentence(result.get("indexed")))
+        if result.get("not_indexed"):
+            say(result["not_indexed"])
         if dbf:
             say("A dBASE table cannot hold NULL, so a value that could not be worked out is -999.")
         say("The table's metadata defines every column, with its units, and says how to cite the data.")

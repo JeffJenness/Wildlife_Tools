@@ -993,7 +993,7 @@ def _rasterize_mask_file(gdal, geoms, rast_sr, gt, proj, w, h, scratch,
                          all_touched=False):
     """A scratch Byte GeoTIFF (1 where ``geoms`` cover the reference grid)
     and the number of covered cells: ``(path, n_cells)``. Cell-center test by
-    default (matching ExtractByMask); ``all_touched`` for lines and points so
+    default (matching ExtractByMask); ``all_touched`` for polylines and points so
     thin features are not missed. The mask stays in a file so the callers
     can read it strip by strip."""
     import arcpy

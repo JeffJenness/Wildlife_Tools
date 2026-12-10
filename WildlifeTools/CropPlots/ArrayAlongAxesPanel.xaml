@@ -93,9 +93,9 @@
           </StackPanel>
           <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
             <RadioButton x:Name="rbLayer" GroupName="src" Content="The selected features of layer:" VerticalAlignment="Center"
-                         Checked="OnSourceChanged" ToolTip="Every selected feature of a point, line or polygon layer is copied as a group." />
+                         Checked="OnSourceChanged" ToolTip="Every selected feature of a point, polyline or polygon layer is copied as a group." />
             <ComboBox x:Name="cmbSourceLayer" Width="260" Margin="8,0,0,0" VerticalAlignment="Center" SelectionChanged="OnSourceChanged"
-                      ToolTip="A point, line or polygon layer of the active map with a selection (the shape kind is shown after the name)." />
+                      ToolTip="A point, polyline or polygon layer of the active map with a selection (the shape kind is shown after the name)." />
           </StackPanel>
         </StackPanel>
 

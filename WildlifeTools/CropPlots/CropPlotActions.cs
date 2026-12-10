@@ -49,7 +49,7 @@ namespace WildlifeTools.CropPlots
             public FeatureLayer Layer { get; set; }
             public long SelectedCount { get; set; }
             public bool IsSelectedInContents { get; set; }
-            /// <summary>"point", "line" or "polygon" when the list mixes
+            /// <summary>"point", "polyline" or "polygon" when the list mixes
             /// shapes (shown after the name); null in polygon-only lists.</summary>
             public string Shape { get; set; }
             public override string ToString() => string.IsNullOrEmpty(Shape) ? Name : Name + " (" + Shape + ")";
@@ -89,7 +89,7 @@ namespace WildlifeTools.CropPlots
         public static Task<List<LayerChoice>> ListPolygonLayersAsync() => ListLayersAsync(true);
 
         /// <summary>The active map's feature layers: polygons only, or
-        /// (<paramref name="polygonsOnly"/> false) points, lines and
+        /// (<paramref name="polygonsOnly"/> false) points, polylines and
         /// polygons alike, each tagged with its shape kind.</summary>
         public static Task<List<LayerChoice>> ListLayersAsync(bool polygonsOnly)
         {
@@ -112,7 +112,7 @@ namespace WildlifeTools.CropPlots
                         switch (fl.ShapeType)
                         {
                             case esriGeometryType.esriGeometryPolygon: shape = "polygon"; break;
-                            case esriGeometryType.esriGeometryPolyline: shape = "line"; break;
+                            case esriGeometryType.esriGeometryPolyline: shape = "polyline"; break;
                             case esriGeometryType.esriGeometryPoint:
                             case esriGeometryType.esriGeometryMultipoint: shape = "point"; break;
                             default: continue;                       // annotation, dimension, ...

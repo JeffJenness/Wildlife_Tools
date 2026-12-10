@@ -205,13 +205,13 @@ inside ArcGIS Pro.
 **Climate**
 
 - **Summarize PRISM Data for Features** – a table of PRISM climate data for
-  the points, lines or polygons of a layer: for every date, or by month,
+  the points, polylines or polygons of a layer: for every date, or by month,
   season, calendar year, water year or a season of your own, and averaged
   across the years. Reads the netCDF file that PRISM Climate Data writes, and
   PRISM grids already on the computer as BIL or TIFF files or geodatabase
   rasters.
 - **Summarize ERA5 Data for Features** – a table of ERA5 or ERA5-Land climate
-  data for the points, lines or polygons of a layer, from the netCDF file that
+  data for the points, polylines or polygons of a layer, from the netCDF file that
   ERA5 Climate Data writes: for every time step, or by day, month, season,
   calendar year, water year or a season of your own, and averaged across the
   years. Wind and wave directions are vector means, with their circular
@@ -230,12 +230,12 @@ inside ArcGIS Pro.
 
 **Random Samples**
 
-- **Random Point Generator** – uniform random points in polygons, along lines
+- **Random Point Generator** – uniform random points in polygons, along polylines
   or within raster cells, with stratification and minimum-spacing options.
 - **Random Sample Array Generator** – randomly placed arrays of sampling
   stations.
 - **Spatially Balanced Sample (GRTS)** – a generalized random-tessellation
-  stratified sample from a point, line or polygon frame.
+  stratified sample from a point, polyline or polygon frame.
 
 **Geometry on Geometry**
 

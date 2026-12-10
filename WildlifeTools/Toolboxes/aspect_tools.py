@@ -2857,7 +2857,7 @@ def _run_zonal_shapes(in_zone, zone_field, shape_type, band, gt, W, H,
         _say(messages, "Polygon zones: every raster cell whose CENTER falls "
                        "inside the zone is used.")
     else:
-        _say(messages, "Polyline zones: every raster cell the line passes "
+        _say(messages, "Polyline zones: every raster cell the polyline passes "
                        "through is used.")
 
     _mh.phase_advance("Gathering raster cells per zone...")
@@ -3058,7 +3058,18 @@ def _write_zonal_table(out_table, in_zone_data, zone_field, zone_is_raster,
                    min(n, 2147483647), min(flat, 2147483647), fpct]
             row += [nul if stats[f] is None else stats[f] for f in stat_fields]
             cur.insertRow(row)
+    # the table is made to be joined to the zones: an index on the column
+    # that names them (Jeff, 9 December 2026)
+    indexed = _mh.index_columns(out_table, [zf_name])
+    # a dBASE table cannot index a text column wider than 80 characters:
+    # the zone names stay whole, the column has no index, and the run says
+    # so (Jeff, 10 December 2026)
+    not_indexed = _mh.no_index_sentence(out_table, [zf_name], indexed)
     out_table = target.finish(messages)
+    if _mh.index_sentence(indexed):
+        _say(messages, _mh.index_sentence(indexed))
+    if not_indexed:
+        _say(messages, not_indexed)
     if dbf:
         _say(messages, "Statistics that could not be computed are -999 (a "
                        "dBASE table cannot hold NULL).")

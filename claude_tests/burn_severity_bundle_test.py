@@ -487,6 +487,12 @@ check("summary: BARC of 256 values is summarized as continuous, over the burned 
 check("summary: the images of several bands have no rows", summary_rows("pre_20190705_l8_refl", "WOODBURY") == [])
 n_rows = int(arcpy.management.GetCount(summary)[0])
 check("summary: 6 + 1 + 1 rows for MTBS, 1 + 8 + 4 for RAVG, 1 + 5 for BAER", n_rows == 27 == len(r["rows"]), n_rows)
+ix_summary = sorted(i_.fields[0].name for i_ in arcpy.ListIndexes(summary)
+                    if len(i_.fields) == 1 and i_.fields[0].type != "OID")
+check("summary: the fire's identifier has an attribute index, and the run says so (Jeff, 9 December 2026: a table "
+      "likely to be joined to its source gets an index on its identifier column)",
+      ix_summary == ["fire_id"] and m.has("The column fire_id has an attribute index"),
+      (ix_summary, [s for s in m.lines if "index" in s]))
 
 # the perimeters
 flds = ["program", "fire_name", "fire_id", "fire_year", "ignition_date", "fire_type", "assessment", "acres",
@@ -605,6 +611,8 @@ arcpy.env.workspace = was_ws
 check("csv summary: nothing of the making is left behind, in the folder or in memory",
       sorted(os.listdir(os.path.dirname(csv_summary))) == ["s.csv", "s.csv.xml", "schema.ini"] and not in_memory,
       (sorted(os.listdir(os.path.dirname(csv_summary))), in_memory))
+check("csv summary: comma-separated text has no attribute index, and the run does not speak of one",
+      not m_csv.has("attribute index"), [s for s in m_csv.lines if "index" in s])
 empty = os.path.join(work, "empty_bundle")
 os.makedirs(os.path.join(empty, "notes"))
 open(os.path.join(empty, "notes", "readme.txt"), "w").write("nothing")

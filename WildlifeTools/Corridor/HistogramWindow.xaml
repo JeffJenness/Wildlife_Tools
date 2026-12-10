@@ -86,9 +86,12 @@
 
             <Border Grid.Column="0" BorderBrush="#66000000" BorderThickness="1"
                     Background="White" Padding="4">
-                <Grid>
+                <!-- The chart is sized from this Grid, whose size comes from
+                     the window alone. Sized from the Image, a chart wider
+                     than its area (a long title) grew shorter with each
+                     redraw. -->
+                <Grid SizeChanged="OnChartSized">
                     <Image x:Name="imgChart" Stretch="Uniform"
-                           SizeChanged="OnChartSized"
                            RenderOptions.BitmapScalingMode="HighQuality"/>
                     <TextBlock x:Name="txtChartHint"
                                HorizontalAlignment="Center"

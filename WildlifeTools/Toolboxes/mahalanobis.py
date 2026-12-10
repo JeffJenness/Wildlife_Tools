@@ -2270,6 +2270,127 @@ def discard_unfinished_tables():
     return len(left)
 
 
+def index_columns(table, names):
+    """Makes an attribute index on each named column of a table a tool has
+    just filled, and returns the columns that got one, as the table names
+    them. A table of summaries is made to be joined or related to the
+    features it summarizes, and without an index on the column that names
+    them a join of a long table is slow (Jeff, 9 December 2026: a table
+    likely to be joined to its source gets an index on every field the
+    user names as an identifier).
+
+    Call it when the rows are in and BEFORE TableTarget.finish(), on the
+    table that was built. Measured that day in ArcGIS Pro 3.8:
+
+    - a file geodatabase table takes an index for each column, and two
+      tables of one geodatabase may give their indexes the same name;
+    - a dBASE table takes them too, each as a file beside the table
+      (name.COLUMN.atx), which goes when ArcGIS deletes the table; but
+      not on a text column wider than 80 characters (81 and wider:
+      ERROR 999999), so such a column gets none and is not returned;
+    - the memory workspace takes none (ERROR 002764), and a .csv is built
+      there, so both are passed over here without a try.
+
+    Never raises: an index is a courtesy, and the table is the result. A
+    column that is not in the table, or already has an index of its own,
+    is passed over."""
+    made = []
+    try:
+        path = str(table or "")
+        if (not path or is_memory_workspace(os.path.dirname(path))
+                or is_csv_table(path)):
+            return made
+        real = {f.name.lower(): f.name for f in arcpy.ListFields(path)}
+        index_names, indexed = set(), set()
+        for ix in arcpy.ListIndexes(path) or []:
+            index_names.add(str(ix.name).lower())
+            if len(ix.fields) == 1:
+                indexed.add(ix.fields[0].name.lower())
+    except Exception:
+        return made
+    for name in names or []:
+        key = str(name or "").lower()
+        if not key or key not in real or key in indexed:
+            continue
+        label, k = "IDX_" + real[key], 0
+        while label.lower() in index_names:
+            k += 1
+            label = "IDX_{}_{}".format(real[key], k)
+        try:
+            arcpy.management.AddIndex(path, [real[key]], label,
+                                      "NON_UNIQUE", "NON_ASCENDING")
+        except Exception:
+            continue
+        index_names.add(label.lower())
+        indexed.add(key)
+        made.append(real[key])
+    return made
+
+
+def index_sentence(columns):
+    """What a tool says of the indexes index_columns() made: one sentence,
+    or None when it made none."""
+    columns = [c for c in (columns or []) if c]
+    if not columns:
+        return None
+    if len(columns) == 1:
+        return ("The column {} has an attribute index, so a join or a "
+                "relate on it is fast.".format(columns[0]))
+    return ("The columns {} and {} have attribute indexes, so a join or a "
+            "relate on {} is fast.".format(
+                ", ".join(columns[:-1]), columns[-1],
+                "either" if len(columns) == 2 else "any of them"))
+
+
+def no_index_sentence(table, names, made):
+    """What a tool says of the columns index_columns() was asked to index
+    and could not, in a dBASE table or a shapefile: the columns of text
+    wider than 80 characters, which dBASE refuses to index. None when
+    there is none to name.
+
+    The values of such a column are the user's own (case values, zone
+    names, the identifiers of the features), so the column is not cut to
+    80 characters to make room for an index: the table keeps the values
+    as they are, has no index on that column, and the run says so (Jeff,
+    10 December 2026). Says nothing of a .csv or of the memory workspace,
+    where no column has an index. Call it where index_columns() is
+    called, on the same table, with the names asked for and the names it
+    returned. Never raises."""
+    try:
+        path = str(table or "")
+        low = path.lower()
+        if not low.endswith((".dbf", ".shp")):
+            return None
+        got = set(str(c).lower() for c in (made or []))
+        wide = {f.name.lower(): (f.name, f.length)
+                for f in arcpy.ListFields(path)
+                if f.type == "String" and (f.length or 0) > 80}
+        left = []
+        for name in names or []:
+            key = str(name or "").lower()
+            if key in wide and key not in got and wide[key] not in left:
+                left.append(wide[key])
+    except Exception:
+        return None
+    if not left:
+        return None
+    kind = "a shapefile" if low.endswith(".shp") else "a dBASE table"
+    if len(left) == 1:
+        return ("The column {} has no attribute index: {} cannot index a "
+                "text column wider than 80 characters, and {} is {} wide so "
+                "that no value is cut short. A join or a relate on it works "
+                "without the index, more slowly in a long table. In a "
+                "geodatabase the column gets one.".format(
+                    left[0][0], kind, left[0][0], left[0][1]))
+    cols = [c for c, _w in left]
+    return ("The columns {} and {} have no attribute indexes: {} cannot "
+            "index a text column wider than 80 characters, and these are "
+            "wider so that no value is cut short. A join or a relate on "
+            "them works without the indexes, more slowly in a long table. "
+            "In a geodatabase the columns get them.".format(
+                ", ".join(cols[:-1]), cols[-1], kind))
+
+
 def lyrx_dir_for(ws):
     """The directory that should receive a dataset's side ``.lyrx`` file:
     next to the geodatabase for gdb datasets, the folder itself otherwise,

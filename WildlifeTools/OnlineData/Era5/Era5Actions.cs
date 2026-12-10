@@ -215,7 +215,7 @@ namespace WildlifeTools.OnlineData.Era5
         internal static int Severity(IGPMessage m) => OnlineToolRunner.Severity(m);
 
         /// <summary>The study areas the active map offers: its extent, and
-        /// every layer of points, lines or polygons.</summary>
+        /// every layer of points, polylines or polygons.</summary>
         internal static Task<List<AreaChoice>> ListAreasAsync()
         {
             return QueuedTask.Run(() =>

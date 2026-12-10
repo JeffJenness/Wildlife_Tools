@@ -513,7 +513,7 @@ def run_centerline(in_features, out_lines, mode=None,
     _mh.phase_advance()
 
     # ---- per-feature centerline construction -----------------------------
-    # results: list of dicts per output LINE feature
+    # results: list of dicts per output POLYLINE feature
     lines = []
     line_id = 0
     n_amb_cycles = 0

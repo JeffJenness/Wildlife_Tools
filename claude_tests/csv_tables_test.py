@@ -995,6 +995,22 @@ check("Slope Zonal Statistics as Table: the column CI95_HALF_DEG has its whole n
       and arcpy.Exists(sz_dbf + ".dbf") and "CI95_HALF" in [f.name for f in arcpy.ListFields(sz_dbf + ".dbf")]
       and "CI95_HALF_DEG" not in [f.name for f in arcpy.ListFields(sz_dbf + ".dbf")])
 
+
+def indexed_columns(table):
+    """The columns of a table that have an attribute index of their own (the object ID's aside)."""
+    if not arcpy.Exists(table):
+        return None
+    return sorted(i_.fields[0].name for i_ in arcpy.ListIndexes(table)
+                  if len(i_.fields) == 1 and i_.fields[0].type != "OID")
+
+
+check("the two zonal tables have an attribute index on the column that names the zones (Jeff, 9 December 2026): in "
+      "the geodatabase, and in a file beside the dBASE table; comma-separated text has none",
+      indexed_columns(az_gdb) == ["Zone"] and indexed_columns(sz_gdb) == ["Zone"]
+      and os.path.isfile(os.path.join(folder, "slope_d.Zone.atx"))
+      and not [f_ for f_ in os.listdir(folder) if f_.lower().endswith(".atx") and "zonal" in f_.lower()],
+      (indexed_columns(az_gdb), indexed_columns(sz_gdb), sorted(f_ for f_ in os.listdir(folder) if "slope" in f_.lower())))
+
 # Classification Accuracy: two tables
 ca = {k: (os.path.join(folder, "acc_%s.csv" % k), os.path.join(gdb, "acc_%s" % k)) for k in ("class", "matrix")}
 run("Classification Accuracy", lambda: arcpy.jenness.ClassificationAccuracy(

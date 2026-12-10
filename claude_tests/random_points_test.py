@@ -283,12 +283,12 @@ net = R._NetworkSpacing(150.0)
 m = Msgs()
 net.build([[(u, PARTS[u]) for u in (1, 2, 3, 4, 5, 6, 7)], [(u, PARTS[u]) for u in (10, 11, 12, 13)]], m)
 check("network: the meeting points are found: the Y, the T and the ring's four corners (6), and not the crossing",
-      net.n_junctions == 6 and m.has("6 junctions connect the line networks."), (net.n_junctions, m.lines))
+      net.n_junctions == 6 and m.has("6 junctions connect the polyline networks."), (net.n_junctions, m.lines))
 one = R._NetworkSpacing(150.0)
 m1 = Msgs()
 one.build([[(u, PARTS[u]) for u in (1, 2, 3)]], m1)
 check("network: one meeting point in one network is reported in the singular",
-      m1.lines == ["1 junction connects the line network."], m1.lines)
+      m1.lines == ["1 junction connects the polyline network."], m1.lines)
 rs = np.random.default_rng(3)
 uids = sorted(PARTS)
 taken_n = []
@@ -751,7 +751,7 @@ check("lines, network spacing: 15 points on three lines that meet, no two nearer
       d["n"] == 15 and worst >= 120.0, (d["n"], worst))
 check("lines, network spacing: the meeting place is found, and the run says how the spacing is measured",
       any(s.startswith("1 junction") for s in m.lines)
-      and m.has("Minimum spacing is measured through the CONNECTED LINE NETWORK"), [s for s in m.lines if "junction" in s])
+      and m.has("Minimum spacing is measured through the CONNECTED POLYLINE NETWORK"), [s for s in m.lines if "junction" in s])
 # across the meeting place two points can be nearer than 120 m in a straight line; that is allowed
 straight = pdist(d["xy"]).min()
 check("lines, network spacing: the distance is the way through the lines, not the straight line (the nearest pair "
@@ -770,11 +770,11 @@ m = Msgs()
 o = out()
 R.run_random_points(o, boundary="rp_lines_lyr", n_points=200, random_seed=15, messages=m)
 d = read(o)
-check("a selection on the line layer: only the selected line gets points",
+check("a selection on the polyline layer: only the selected line gets points",
       d["n"] == 200 and bool((on_chain(d["xy"], L1)[0] < 1e-6).all()),
       "%d of 200 points are on the line that was not selected" % int((on_chain(d["xy"], L1)[0] >= 1e-6).sum()))
-check("a selection on the line layer: the run says how many of the layer's lines are used (1 of 2)",
-      m.has("The line layer has an active selection: 1 of 2 polylines are used."),
+check("a selection on the polyline layer: the run says how many of the layer's lines are used (1 of 2)",
+      m.has("The polyline layer has an active selection: 1 of 2 polylines are used."),
       "it says: %s" % [s for s in m.lines if "selection" in s])
 arcpy.management.Delete("rp_lines_lyr")
 o = out()

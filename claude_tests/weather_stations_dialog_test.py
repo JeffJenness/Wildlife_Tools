@@ -173,7 +173,7 @@ check("two study areas: refused", d.said().get("station_ids", ("",))[0] == "erro
 d = Dialog(study_area=PTS, date_from=datetime.datetime(2025, 6, 1), date_to=datetime.datetime(2025, 7, 31))
 check("a layer shows the distance", d.P["distance"].enabled is True)
 check("points with no distance: refused in words", d.said().get("distance", ("",))[0] == "error"
-      and "Points and lines" in d.said()["distance"][1], d.said().get("distance"))
+      and "Points and polylines" in d.said()["distance"][1], d.said().get("distance"))
 d.change(distance="3 Kilometers")
 check("points with a distance: fine", "distance" not in d.said(), d.said().get("distance"))
 d.change(distance="2 DecimalDegrees")

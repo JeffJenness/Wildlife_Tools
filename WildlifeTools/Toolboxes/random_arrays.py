@@ -699,7 +699,7 @@ class _ArrayDesign:
                 if self.include_center else ""
             return ("{} points on a circle of radius {:g} {}{}"
                     .format(self.npp, self.radius_cs_user, u, inc))
-        return ("{} points every {:g} {} along the line"
+        return ("{} points every {:g} {} along the polyline"
                 .format(self.npp, self.spacing_cs_user, u))
 
 
@@ -971,12 +971,12 @@ def run_random_arrays(out_fc, boundary=None, extent=None,
             _say(messages,
                  "The minimum distance between arrays is measured "
                  "ALONG each polyline (between the arrays' nearest "
-                 "points on the same line).")
+                 "points on the same polyline).")
         elif smode == _rp.SPACING_NETWORK:
             spacing = _NetCheck(r_cs)
             _say(messages,
                  "The minimum distance between arrays is measured "
-                 "through the CONNECTED LINE NETWORK (between the "
+                 "through the CONNECTED POLYLINE NETWORK (between the "
                  "arrays' nearest points).")
         else:
             spacing = _FootprintGrid(r_cs)
@@ -1253,7 +1253,7 @@ def _arrays_on_lines_core(boundary, desc, work_sr, strata,
     n_total, n_sel, has_sel = _mh.selection_info(boundary,
                                                  str(boundary))
     if has_sel:
-        _say(messages, "The line layer has an active selection: {} of "
+        _say(messages, "The polyline layer has an active selection: {} of "
                        "{} polylines are used.".format(n_sel, n_total))
     cols = ["OID@", "SHAPE@"]
     if strata == _rp.STRATA_IDFIELD:
@@ -1285,7 +1285,7 @@ def _arrays_on_lines_core(boundary, desc, work_sr, strata,
             if not parts:
                 continue
             if key not in groups:
-                label = "the lines" if strata == _rp.STRATA_NONE else \
+                label = "the polylines" if strata == _rp.STRATA_NONE else \
                     ("polyline OID {}".format(oid)
                      if strata == _rp.STRATA_INDIV
                      else "stratum '{}'".format(key))
@@ -1296,7 +1296,7 @@ def _arrays_on_lines_core(boundary, desc, work_sr, strata,
             groups[key][3] += pop
     if not groups:
         raise arcpy.ExecuteError(
-            "The line input contains no polylines (empty dataset, or "
+            "The input contains no polylines (empty dataset, or "
             "an active selection selecting nothing).")
     strata_list = [groups[k] for k in order]
     if strata != _rp.STRATA_NONE:
@@ -1316,7 +1316,7 @@ def _arrays_on_lines_core(boundary, desc, work_sr, strata,
         alloc, [s[0] for s in strata_list],
         [s[2] for s in strata_list], [s[3] for s in strata_list],
         n_arrays, n_per_stratum, density, density_units,
-        _rp._DENS_LIN_M.get(density_units, 1.0), "line length",
+        _rp._DENS_LIN_M.get(density_units, 1.0), "polyline length",
         messages)
     want_total = int(counts.sum())
 
@@ -1344,9 +1344,9 @@ def _arrays_on_lines_core(boundary, desc, work_sr, strata,
                 + 2.0 * (gap_cs or 0.0)
             if span > total_cs:
                 _warn(messages,
-                      "{}: the along-the-line array spans {:,.1f} "
+                      "{}: the along-the-polyline array spans {:,.1f} "
                       "(with the boundary distance) but only "
-                      "{:,.1f} of line exists there -- no arrays "
+                      "{:,.1f} of polyline exists there -- no arrays "
                       "can fit. Use fewer points or a tighter "
                       "spacing.".format(label, span, total_cs))
                 starved_any = True

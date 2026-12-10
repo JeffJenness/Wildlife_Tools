@@ -102,7 +102,11 @@ namespace WildlifeTools.PolarPlots
             // Build) so no band is mirrored as blank space on the far side.
             double topBand = titleTop;
             double bottomBand = titleBottom + shadeLegendH + legendBottom;
-            m.HalfWidthIn = rimR + 0.06;
+            // The plot's own half width: the circle, its rim labels and a
+            // small margin. The canvas starts at this width and is widened
+            // at the end of Build when a title or a legend row is wider.
+            double plotHalfW = rimR + CanvasMarginIn;
+            m.HalfWidthIn = plotHalfW;
             m.HalfHeightIn = rimR + 0.06 + (topBand + bottomBand) / 2.0;
             const double yShift = 0.0;
 
@@ -329,7 +333,9 @@ namespace WildlifeTools.PolarPlots
             if (wind != null)
             {
                 double sq = 0.11;                       // swatch square size
-                double x0 = -m.HalfWidthIn + 0.08;
+                // From the plot's own left edge, so that a long title, which
+                // widens the canvas, does not pull the legend away from the plot.
+                double x0 = -plotHalfW + 0.08;
                 double yTop = -rimR - 0.16 - (titleBottom > 0 ? titleBottom - 0.10 : 0.0);
                 int k = wind.Breaks.Length - 1;
                 var hdr = Label(string.IsNullOrWhiteSpace(s.MagnitudeField)
@@ -360,7 +366,61 @@ namespace WildlifeTools.PolarPlots
             // Laid out around the origin; shift so the top band holds only
             // the title and the bottom band only the titles and legend.
             m.Shift(0.0, (bottomBand - topBand) / 2.0);
+            // A title, a line under the plot or a legend row can be wider than
+            // the plot. A saved PNG or SVG shows the canvas and nothing beyond
+            // it, so the canvas is widened to hold the widest text: by the
+            // same amount on both sides, which keeps the plot centered under
+            // its title. (Until 9 December 2026 the width came from the circle
+            // alone, and a long title was cut off at both ends of a saved
+            // picture while the preview showed all of it.)
+            m.HalfWidthIn = Math.Max(plotHalfW, TextReachIn(m) + CanvasMarginIn);
             return m;
+        }
+
+        /// <summary>The blank margin between the plot's outermost ink and the
+        /// edge of the canvas, in inches.</summary>
+        private const double CanvasMarginIn = 0.06;
+
+        /// <summary>How far the plot's text reaches from the vertical center
+        /// line of the canvas, in inches: the larger of its reach to the left
+        /// and to the right. Each text is measured with its own font and
+        /// placed by its anchor, as the renderers place it. Rotated text is
+        /// left out: that is the degree labels, which the rim band already
+        /// holds.</summary>
+        private static double TextReachIn(PolarPlotModel m)
+        {
+            double reach = 0.0;
+            foreach (var e in m.Elements)
+            {
+                if (e.Kind != PolarElementKind.Text || string.IsNullOrEmpty(e.Text)) continue;
+                if (Math.Abs(e.RotationDeg) > 1e-6) continue;
+                double w = TextWidthIn(e);
+                double left = e.Anchor == TextAnchor.Middle ? e.Center.X - w / 2.0
+                            : e.Anchor == TextAnchor.End ? e.Center.X - w
+                            : e.Center.X;
+                double halo = e.Halo.IsTransparent ? 0.0 : Math.Max(e.HaloWidthPt, 0.0) / 72.0;
+                reach = Math.Max(reach, Math.Max(-left, left + w) + halo);
+            }
+            return reach;
+        }
+
+        /// <summary>The width of a text's line box in inches, in its own
+        /// font: the width the WPF renderer centers it by. Falls back to an
+        /// estimate from the number of letters if measuring fails.</summary>
+        private static double TextWidthIn(PolarElement e)
+        {
+            try
+            {
+                var tf = new Typeface(new FontFamily(e.FontFamily ?? "Segoe UI"),
+                    e.Italic ? FontStyles.Italic : FontStyles.Normal,
+                    e.Bold ? FontWeights.Bold : FontWeights.Normal,
+                    FontStretches.Normal);
+                var ft = new FormattedText(e.Text, CI, FlowDirection.LeftToRight, tf,
+                    e.FontSizePt * 96.0 / 72.0, Brushes.Black, 1.0);
+                if (ft.Width > 0) return ft.Width / 96.0;
+            }
+            catch { }
+            return e.Text.Length * (e.Bold ? 0.60 : 0.55) * e.FontSizePt / 72.0;
         }
 
         /// <summary>Equal-interval magnitude classes for the wind rose; null

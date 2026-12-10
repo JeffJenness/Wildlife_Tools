@@ -844,12 +844,17 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
         except Exception:
             target.discard()
             raise
+        # The fire's identifier is what a join or a relate to the perimeters goes by, so that column gets an
+        # attribute index (none in a .csv or in the memory workspace).
+        indexed = _mh.index_columns(build, ["fire_id"])
         out_summary = target.finish(messages)
         t_name = os.path.basename(out_summary)
         say("Wrote the summary of {} to {}: the area in each class of each classified raster, and the mean, "
             "standard deviation and range of each continuous raster inside the burned area. Areas are from "
             "the rasters' true cells.".format("the fire" if len(fires) == 1 else "the {} fires".format(n0(len(fires))),
                                               out_summary))
+        if _mh.index_sentence(indexed):
+            say(_mh.index_sentence(indexed))
         try:
             md = arcpy.metadata.Metadata(out_summary)
             md.title = t_name

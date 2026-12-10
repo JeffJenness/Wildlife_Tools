@@ -222,6 +222,13 @@ namespace WildlifeTools.Corridor
             if (!any) { imgChart.Source = null; return; }
             _model = HistogramBuilder.Build(_datasets, _options,
                                             MeasureInches);
+            // The chart is built at the size of its area in the window. A
+            // title wider than that, the last number on the X axis or a
+            // tilted class name can reach past the edge, and a saved PNG or
+            // SVG shows the canvas and nothing beyond it, so the canvas is
+            // widened to hold any text that passes its edge. A chart whose
+            // text all fits keeps its exact size.
+            PolarPlotWpf.WidenCanvasForText(_model);
             var dg = PolarPlotWpf.Render(_model);
             dg.Freeze();
             imgChart.Source = new DrawingImage(dg);

@@ -720,6 +720,45 @@ with pointed_at(web):
     check("hourly .csv: written, with times and codes", out_c["table"].endswith(".csv") and "-RA:02" in text
           and "Time_UTC" in text.splitlines()[0], text[:300])
 
+    # the station's identifier has an attribute index in the table of values (Jeff, 9 December 2026: a table likely
+    # to be joined to its source gets an index on its identifier column)
+    def indexed_columns(t):
+        return sorted(i_.fields[0].name for i_ in arcpy.ListIndexes(t)
+                      if len(i_.fields) == 1 and i_.fields[0].type not in ("OID", "Geometry"))
+
+    atx = sorted(f_ for f_ in os.listdir(shp_dir) if f_.lower().endswith(".atx"))
+    check("the table's Station_ID has an attribute index: in the geodatabase (daily and monthly), in a file beside "
+          "the dBASE table, and the run says so; comma-separated text has none",
+          indexed_columns(table) == ["Station_ID"] and indexed_columns(out_m["table"]) == ["Station_ID"]
+          and "station_values.Station_ID.atx" in atx and not [a for a in atx if ".csv" in a.lower()]
+          and "the table has an attribute index on Station_ID" in said,
+          (indexed_columns(table), indexed_columns(out_m["table"]), atx, [s for s in said.splitlines() if "index" in s]))
+    # the points too: the columns that identify a station, each time the points are written (Jeff, 10 December
+    # 2026); a column that has an index already is passed over
+    st_ix = sorted(W.STATION_ID_FIELDS)
+    check("the stations' Station_ID, WMO_ID and ICAO have attribute indexes: in the geodatabase (daily, monthly and "
+          "the run with a .csv table), in files beside the shapefile, and the run says so",
+          st_ix == ["ICAO", "Station_ID", "WMO_ID"] and indexed_columns(fc) == st_ix
+          and indexed_columns(out_m["stations"]) == st_ix and indexed_columns(out_c["stations"]) == st_ix
+          and all("stations.{}.atx".format(c) in atx for c in st_ix)
+          and "The stations have attribute indexes on Station_ID, WMO_ID and ICAO and the table has an attribute "
+              "index on Station_ID, so a join or a relate between the two is fast." in said,
+          (indexed_columns(fc), indexed_columns(out_m["stations"]), indexed_columns(out_c["stations"]), atx,
+           [t for _k, t in msgs.lines if "index" in t]))
+    import mahalanobis as _mh_ix  # noqa: E402
+    n_before = len(arcpy.ListIndexes(fc))
+    check("stations already indexed are not indexed again",
+          _mh_ix.index_columns(fc, W.STATION_ID_FIELDS) == [] and len(arcpy.ListIndexes(fc)) == n_before,
+          [i_.name for i_ in arcpy.ListIndexes(fc)])
+    check("what a run says of its indexes: both, the table alone, the points alone, none",
+          W.index_words(["Station_ID"], ["Station_ID"]) == "The stations have an attribute index on Station_ID and "
+          "the table has an attribute index on Station_ID, so a join or a relate between the two is fast."
+          and W.index_words([], ["Station_ID"]) == "The table's column Station_ID has an attribute index, so a join "
+          "or a relate to the stations is fast."
+          and W.index_words(["Station_ID", "WMO_ID", "ICAO"], []) == "The stations have attribute indexes on "
+          "Station_ID, WMO_ID and ICAO, so a join or a relate on any of them is fast."
+          and W.index_words([], []) is None and W.index_words(None, None) is None)
+
     # a run that keeps no downloads deletes only the files it fetched
     fresh = os.path.join(work, "fresh_downloads")
     shutil.copytree(W.catalog_folder(folder), W.catalog_folder(fresh))

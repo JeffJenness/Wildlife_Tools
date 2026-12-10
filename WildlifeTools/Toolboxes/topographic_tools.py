@@ -3181,11 +3181,22 @@ def _write_slope_zonal_table(out_table, in_zone_data, zone_field,
                            min(z["neg"], 2147483647)]
                           + [nul if row_stats[f] is None else row_stats[f]
                              for f in stat_keys])
+    # the table is made to be joined to the zones: an index on the column
+    # that names them (Jeff, 9 December 2026)
+    indexed = _mh.index_columns(out_table, [zf_name])
+    # a dBASE table cannot index a text column wider than 80 characters:
+    # the zone names stay whole, the column has no index, and the run says
+    # so (Jeff, 10 December 2026)
+    not_indexed = _mh.no_index_sentence(out_table, [zf_name], indexed)
     out_table = target.finish(messages)
     _say(messages, "Wrote {:,} zone row(s) to {}.{}".format(
         len(ordered), out_table,
         " Statistics that could not be computed are -999 (a dBASE table "
         "cannot hold NULL)." if dbf else ""))
+    if _mh.index_sentence(indexed):
+        _say(messages, _mh.index_sentence(indexed))
+    if not_indexed:
+        _say(messages, not_indexed)
 
     try:
         md = arcpy.metadata.Metadata(out_table)

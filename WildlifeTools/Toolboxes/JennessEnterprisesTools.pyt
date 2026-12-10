@@ -5255,14 +5255,14 @@ class TopographyAlongLines(object):
     def __init__(self):
         self.label = "Topography along Lines"
         self.description = (
-            "Adds attribute fields describing the topography along each line of "
+            "Adds attribute fields describing the topography along each polyline of "
             "a polyline feature class -- length, surface ratio, uphill/downhill "
             "and slope statistics, direction statistics, sinuosity, fractal "
             "dimension, and more. Elevation is taken from the polylines' own Z "
             "values or sampled from a DEM by bilinear interpolation at a regular "
-            "ground interval; each line is reduced to straight 3-D segments and "
+            "ground interval; each polyline is reduced to straight 3-D segments and "
             "every statistic is computed from those segments. Direction-"
-            "dependent statistics describe the line travelling in the direction "
+            "dependent statistics describe the polyline travelling in the direction "
             "of its geometry, from the first vertex to the last. The fields are "
             "written into the input feature class.")
         self.category = "Topographic Analysis Tools"
@@ -5634,8 +5634,8 @@ class TopographyAlongLines(object):
             if use_dem:
                 phases.append(("Reading the DEM...", 2))
             phases.append(
-                ("Computing attributes for {:,} line(s)...".format(n_total)
-                 if n_total else "Computing line attributes...", 12))
+                ("Computing attributes for {:,} polyline(s)...".format(n_total)
+                 if n_total else "Computing polyline attributes...", 12))
             mahalanobis.begin_phases(phases)
 
             # Resolve each value-table row to a real output field (existing, or
@@ -5707,7 +5707,7 @@ class TopographyAlongLines(object):
                     if _gg.info.get("warning"):
                         messages.addWarningMessage(_gg.info["warning"])
                 messages.addMessage(
-                    "DEM read over the lines' extent ({:,} x {:,} cells); "
+                    "DEM read over the polylines' extent ({:,} x {:,} cells); "
                     "sampling interval {:.3f} m (min cell size); sample points "
                     "are projected into the DEM's coordinate system.".format(
                         dem["arr"].shape[1], dem["arr"].shape[0], dem["interval_m"]))
@@ -5734,7 +5734,7 @@ class TopographyAlongLines(object):
                     if n_total and (n_feat == 1 or n_feat == n_total
                                     or n_feat % label_every == 0):
                         arcpy.SetProgressorLabel(
-                            "Computing line {:,} of {:,}...".format(
+                            "Computing polyline {:,} of {:,}...".format(
                                 n_feat, n_total))
                     if n_total:
                         mahalanobis.phase_step(n_feat, n_total)
@@ -5767,25 +5767,25 @@ class TopographyAlongLines(object):
                     n_written += 1
 
             messages.addMessage(
-                "Computed {} attribute(s) for {} of {} line feature(s)."
+                "Computed {} attribute(s) for {} of {} polyline feature(s)."
                 .format(len(pairs), n_written, n_feat))
             if want_fractal and short_fractal:
                 messages.addWarningMessage(
-                    "Fractal Dimension could not be computed for {} line(s) "
+                    "Fractal Dimension could not be computed for {} polyline(s) "
                     "because they were too short to span a range of scales (a "
-                    "line must be longer than roughly six times the sampling "
+                    "polyline must be longer than roughly six times the sampling "
                     "interval); those values were left {}.".format(
                         short_fractal, "-999 (shapefile)" if shp_in else "null"))
             if nodata_segs:
                 messages.addWarningMessage(
                     "{} segment(s) fell on DEM NoData and were skipped, breaking "
-                    "the chain at {} gap(s): the affected lines describe only "
+                    "the chain at {} gap(s): the affected polylines describe only "
                     "their valid portions, and no turn angle, reversal, "
                     "sinuosity chord or fractal path spans a gap."
                     .format(nodata_segs, nodata_gaps))
             if empty:
                 messages.addWarningMessage(
-                    "{} line(s) had no usable segments (too short, or entirely "
+                    "{} polyline(s) had no usable segments (too short, or entirely "
                     "on NoData) and were left {}.".format(
                         empty, "-999 (shapefile)" if shp_in else "null"))
 
@@ -5849,7 +5849,7 @@ class SplitLinesIntoSegments(object):
     # (gdb name, shapefile name, type, description)
     _ALT_FIELDS = [
         ("Seg_Used", "SgUsed", "SHORT",
-         "1 for a real step of the input line, 0 for an alternative step cast "
+         "1 for a real step of the input polyline, 0 for an alternative step cast "
          "from the same start point for a step-selection analysis. A definition "
          "query Seg_Used = 1 shows the track alone."),
         ("Seg_Step_ID", "SgStepID", "LONG",
@@ -5873,7 +5873,7 @@ class SplitLinesIntoSegments(object):
         self.description = (
             "Converts each polyline into a new PolylineZ feature class with one "
             "true three-dimensional feature per straight segment (sampled along "
-            "the line from the polylines' own Z values or from a DEM, keeping "
+            "the polyline from the polylines' own Z values or from a DEM, keeping "
             "the original vertices). Each segment can carry optional attributes "
             "-- start/end coordinates, planimetric and surface length, slope, "
             "bearing, deflection/inclination/3D-deflection angles, and more -- "
@@ -6217,8 +6217,8 @@ class SplitLinesIntoSegments(object):
             if need_dem:
                 phases.append(("Reading the DEM...", 2))
             phases.append(
-                ("Splitting {:,} line(s) into 3-D segments...".format(n_total)
-                 if n_total else "Splitting lines into 3-D segments...", 12))
+                ("Splitting {:,} polyline(s) into 3-D segments...".format(n_total)
+                 if n_total else "Splitting polylines into 3-D segments...", 12))
             phases.append(("Applying symbology...", 1))
             mahalanobis.begin_phases(phases)
 
@@ -6341,7 +6341,7 @@ class SplitLinesIntoSegments(object):
                     if _gg.info.get("warning"):
                         messages.addWarningMessage(_gg.info["warning"])
                 messages.addMessage(
-                    "DEM read over the lines' extent ({:,} x {:,} cells); "
+                    "DEM read over the polylines' extent ({:,} x {:,} cells); "
                     "sampling interval {:.3f} m.".format(
                         dem["arr"].shape[1], dem["arr"].shape[0], dem["interval_m"]))
 
@@ -6383,7 +6383,7 @@ class SplitLinesIntoSegments(object):
                         if n_total and (i == 1 or i == n_total
                                         or i % label_every == 0):
                             arcpy.SetProgressorLabel(
-                                "Splitting line {:,} of {:,} "
+                                "Splitting polyline {:,} of {:,} "
                                 "({:,} segments so far)...".format(
                                     i, n_total, n_segs))
                         if n_total:
@@ -6437,7 +6437,7 @@ class SplitLinesIntoSegments(object):
                 del icur
 
             messages.addMessage(
-                "Created {:,} segment feature(s) from {:,} line(s).".format(
+                "Created {:,} segment feature(s) from {:,} polyline(s).".format(
                     n_segs, n_lines))
             if seg_diag["nodata_segs"]:
                 messages.addWarningMessage(
@@ -7416,7 +7416,7 @@ class AspectZonalStatisticsAsTable(object):
             "processed independently -- the historic rasterize-first overlap "
             "problem cannot occur). Point zones use a bilinear weighted mean "
             "direction interpolated at each point; polygons use every cell "
-            "whose center falls inside; polylines use every cell the line "
+            "whose center falls inside; polylines use every cell the polyline "
             "passes through. Flat cells (aspect = -1) carry no direction and "
             "are excluded from the statistics but counted per zone "
             "(FLAT_COUNT, FLAT_PCT). D-infinity flow-direction rasters are "
@@ -9778,7 +9778,7 @@ class LSRIOnContourPolylines(object):
             "an existing contour (or any polyline) feature class: the total "
             "length of polyline within a circular neighborhood of each cell "
             "(Beasom, Wiggers, and Giardino 1983) -- higher values mean "
-            "more, or more convoluted, line nearby. If the input has a "
+            "more, or more convoluted, polyline nearby. If the input has a "
             "selection, only the selected features are used.")
         self.category = "Topographic Analysis Tools"
         self.canRunInBackground = False
@@ -11914,7 +11914,7 @@ class WeightedSummaryStatistics(object):
             "habitat suitability, canopy cover, resistance, road effects "
             "-- the weighted statistics are the ecologically correct "
             "description: they report the value of an average unit of "
-            "land (or kilometer of line), not an average mapping unit, "
+            "land (or kilometer of polyline), not an average mapping unit, "
             "and they do not change when the same landscape is subdivided "
             "into different polygons. An optional case field groups the "
             "rows (one set of statistics per class). A map layer's "
@@ -14095,7 +14095,7 @@ class RepeatingShapes(object):
         shape_type.value = repeating_shapes.SHAPE_TYPES[0]
         boundary = arcpy.Parameter(
             displayName="Area of interest (optional -- polygons enclose "
-                        "the area; lines or points keep the shapes that "
+                        "the area; polylines or points keep the shapes that "
                         "touch them; else the extent below)",
             name="boundary",
             datatype=["GPFeatureLayer", "DEFeatureClass"],
@@ -14411,7 +14411,7 @@ class RandomPointGenerator(object):
             "proportionally to stratum area or length, from a "
             "population field (equal or proportional), or by density "
             "(per acre/square mile/hectare/square kilometer, or per "
-            "foot/mile/meter/kilometer of line). Optional hard "
+            "foot/mile/meter/kilometer of polyline). Optional hard "
             "constraints: a minimum separation between points, and a "
             "minimum separation from the area boundary (which Esri's "
             "Create Random Points does not offer). An optional seed "
@@ -14517,7 +14517,7 @@ class RandomPointGenerator(object):
         boundary_gap = arcpy.Parameter(
             displayName="Minimum distance from the area boundary "
                         "(optional; polylines: from each end along "
-                        "the line; rasters: from NoData/edge cells)",
+                        "the polyline; rasters: from NoData/edge cells)",
             name="boundary_gap", datatype="GPDouble",
             parameterType="Optional", direction="Input")
         linear_units = arcpy.Parameter(
@@ -15848,7 +15848,7 @@ class RadiatingLines(object):
             "following clockwise. Lines can be blocked by any number "
             "of barrier polyline and polygon feature classes "
             "(selections honored): a line stops at its first "
-            "crossing of a barrier line or polygon boundary, with a "
+            "crossing of a barrier polyline or polygon boundary, with a "
             "Blocked flag -- an origin inside a barrier polygon "
             "still radiates, its lines stopping at the boundary "
             "from the inside. A modernized port of Jeff Jenness's "
@@ -19930,7 +19930,7 @@ class PRISMClimateData(object):
             "and cuts it to the study area. The tool is meant to download "
             "PRISM data and to assemble it into one file that is ready for "
             "analysis. A second tool, Summarize PRISM Data for Features, "
-            "makes a table of PRISM statistics for the points, lines and "
+            "makes a table of PRISM statistics for the points, polylines and "
             "polygons that lie on that file. No account is needed. "
             "Conterminous United States only. Works at every license level.")
         self.category = "Data Tools"
@@ -19939,7 +19939,7 @@ class PRISMClimateData(object):
     def getParameterInfo(self):
         C = prism_climate
         study_area = arcpy.Parameter(
-            displayName="Study area features (points, lines or polygons; "
+            displayName="Study area features (points, polylines or polygons; "
                         "selection honored)",
             name="study_area", datatype=["GPFeatureLayer", "DEFeatureClass"],
             parameterType="Optional", direction="Input")
@@ -20078,7 +20078,7 @@ class PRISMClimateData(object):
                 "Give a study area layer or a rectangle, not both.")
         elif not P["study_area"].valueAsText and not P["extent"].valueAsText:
             P["study_area"].setErrorMessage(
-                "Give a study area: a layer of points, lines or polygons, or "
+                "Give a study area: a layer of points, polylines or polygons, or "
                 "a rectangle. PRISM's grids cover the whole conterminous "
                 "United States, and the tool cuts them to the study area.")
         step = P["time_step"].valueAsText or C.STEP_MONTHLY
@@ -20327,13 +20327,13 @@ class PRISMClimateData(object):
 @_folder_tables
 class SummarizePRISMData(object):
     """Summarize PRISM Data for Features -- a table of PRISM climate data
-    for the points, lines or polygons of a layer. See
+    for the points, polylines or polygons of a layer. See
     ``prism_summary.run``."""
 
     def __init__(self):
         self.label = "Summarize PRISM Data for Features"
         self.description = (
-            "Makes a table of PRISM climate data for the points, lines or "
+            "Makes a table of PRISM climate data for the points, polylines or "
             "polygons of a layer: precipitation, temperature, dew point, "
             "vapor pressure deficit and solar radiation, for every date in "
             "a span or summarized by month, season, calendar year, water "
@@ -20344,8 +20344,8 @@ class SummarizePRISMData(object):
             "(loose or in zip files) or as rasters in file geodatabases. A "
             "point has the value of its "
             "cell or a value interpolated from the four nearest cells; a "
-            "line is summarized by the cells it crosses, weighted by the "
-            "length of line in each; a polygon by the cells whose centers "
+            "polyline is summarized by the cells it crosses, weighted by the "
+            "length of polyline in each; a polygon by the cells whose centers "
             "lie inside it, weighted by their true areas. The table has a "
             "row for each feature and period, or a row for each feature "
             "with a column for each variable and period. Works at every "
@@ -20356,7 +20356,7 @@ class SummarizePRISMData(object):
     def getParameterInfo(self):
         S = prism_summary
         feats = arcpy.Parameter(
-            displayName="Features (points, lines or polygons; selection "
+            displayName="Features (points, polylines or polygons; selection "
                         "honored)",
             name="in_features", datatype="GPFeatureLayer",
             parameterType="Required", direction="Input")
@@ -20451,7 +20451,7 @@ class SummarizePRISMData(object):
         point_method.filter.list = list(S.POINT_METHODS)
         point_method.value = S.PT_CELL
         stats = arcpy.Parameter(
-            displayName="Also, for the cells of each line or polygon",
+            displayName="Also, for the cells of each polyline or polygon",
             name="statistics", datatype="GPString", parameterType="Optional",
             direction="Input", multiValue=True)
         stats.filter.type = "ValueList"
@@ -21006,7 +21006,7 @@ class NAIPImagery(object):
     def getParameterInfo(self):
         N = naip_imagery
         study_area = arcpy.Parameter(
-            displayName="Study area features (points, lines or polygons; "
+            displayName="Study area features (points, polylines or polygons; "
                         "selection honored)",
             name="study_area", datatype=["GPFeatureLayer", "DEFeatureClass"],
             parameterType="Optional", direction="Input")
@@ -21246,7 +21246,7 @@ class NAIPImagery(object):
                 "Give a study area layer or a rectangle, not both.")
         elif not P["study_area"].valueAsText and not P["extent"].valueAsText:
             P["study_area"].setErrorMessage(
-                "Give a study area: a layer of points, lines or polygons, or "
+                "Give a study area: a layer of points, polylines or polygons, or "
                 "a rectangle. The tool reads the imagery that lies on it.")
         named = {}
         for name, what in (("out_raster", "output raster"),
@@ -21402,7 +21402,7 @@ class ERA5ClimateData(object):
     def getParameterInfo(self):
         C = era5_climate
         study_area = arcpy.Parameter(
-            displayName="Study area features (points, lines or polygons; "
+            displayName="Study area features (points, polylines or polygons; "
                         "selection honored)",
             name="study_area", datatype=["GPFeatureLayer", "DEFeatureClass"],
             parameterType="Optional", direction="Input")
@@ -21550,7 +21550,7 @@ class ERA5ClimateData(object):
                 "Give a study area layer or a rectangle, not both.")
         elif not P["study_area"].valueAsText and not P["extent"].valueAsText:
             P["study_area"].setErrorMessage(
-                "Give a study area: a layer of points, lines or polygons, or "
+                "Give a study area: a layer of points, polylines or polygons, or "
                 "a rectangle. The tool asks Copernicus for the cells that "
                 "hold it, and one more cell all round.")
         dataset = P["dataset"].valueAsText or C.SET_ERA5
@@ -21799,14 +21799,14 @@ class ERA5ClimateData(object):
 @_folder_tables
 class SummarizeERA5Data(object):
     """Summarize ERA5 Data for Features -- a table of ERA5 or ERA5-Land
-    climate data for the points, lines or polygons of a layer, from a
+    climate data for the points, polylines or polygons of a layer, from a
     netCDF file of ERA5 Climate Data. See ``era5_summary.run``."""
 
     def __init__(self):
         self.label = "Summarize ERA5 Data for Features"
         self.description = (
             "Makes a table of ERA5 or ERA5-Land climate data for the points, "
-            "lines or polygons of a layer, from the netCDF file that the ERA5 "
+            "polylines or polygons of a layer, from the netCDF file that the ERA5 "
             "Climate Data tool writes: the variables the file holds, for "
             "every time step in a span or summarized by day, month, season, "
             "calendar year, water year or a season of your own, and "
@@ -21815,8 +21815,8 @@ class SummarizeERA5Data(object):
             "highest; a wind or wave direction is a vector mean, never an "
             "average of degrees, with its circular standard deviation. A "
             "point has the value of its cell or a value interpolated from "
-            "the four nearest cells; a line is summarized by the cells it "
-            "crosses, weighted by the length of line in each; a polygon by "
+            "the four nearest cells; a polyline is summarized by the cells it "
+            "crosses, weighted by the length of polyline in each; a polygon by "
             "the cells whose centers lie inside it, weighted by their true "
             "areas. The table has a row for each feature and period, or a "
             "row for each feature with a column for each variable and "
@@ -21827,7 +21827,7 @@ class SummarizeERA5Data(object):
     def getParameterInfo(self):
         S = era5_summary
         feats = arcpy.Parameter(
-            displayName="Features (points, lines or polygons; selection "
+            displayName="Features (points, polylines or polygons; selection "
                         "honored)",
             name="in_features", datatype="GPFeatureLayer",
             parameterType="Required", direction="Input")
@@ -21908,7 +21908,7 @@ class SummarizeERA5Data(object):
         point_method.filter.list = list(S.POINT_METHODS)
         point_method.value = S.PT_CELL
         stats = arcpy.Parameter(
-            displayName="Also, for the cells of each line or polygon",
+            displayName="Also, for the cells of each polyline or polygon",
             name="statistics", datatype="GPString", parameterType="Optional",
             direction="Input", multiValue=True)
         stats.filter.type = "ValueList"
@@ -22342,7 +22342,7 @@ class WeatherStationData(object):
     def getParameterInfo(self):
         W = weather_stations
         study_area = arcpy.Parameter(
-            displayName="Study area features (points, lines or polygons; "
+            displayName="Study area features (points, polylines or polygons; "
                         "selection honored)",
             name="study_area", datatype=["GPFeatureLayer", "DEFeatureClass"],
             parameterType="Optional", direction="Input")
@@ -22469,8 +22469,8 @@ class WeatherStationData(object):
                 "Give one study area: a layer, a rectangle, or station IDs.")
         elif not given:
             P["study_area"].setErrorMessage(
-                "Give a study area: a layer of points, lines or polygons (with "
-                "a distance for points and lines), a rectangle, or NOAA "
+                "Give a study area: a layer of points, polylines or polygons (with "
+                "a distance for points and polylines), a rectangle, or NOAA "
                 "station IDs.")
         if P["study_area"].valueAsText:
             m = _meters_of(P["distance"])
@@ -22487,7 +22487,7 @@ class WeatherStationData(object):
                     shape = ""
                 if shape in ("Point", "Multipoint", "Polyline") and not m:
                     P["distance"].setErrorMessage(
-                        "Points and lines hold no stations of their own: give "
+                        "Points and polylines hold no stations of their own: give "
                         "the distance around them in which stations are "
                         "used.")
         if P["extent"].valueAsText and len(given) == 1:

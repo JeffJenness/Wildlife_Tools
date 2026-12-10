@@ -1899,7 +1899,7 @@ def _run(out_raster, study_area_layer=None, extent=None, year=None, source=None,
         box_m = (xmin - margin, ymin - margin, xmax + margin, ymax + margin)
         if box_m[2] - box_m[0] < cell or box_m[3] - box_m[1] < cell:
             raise NaipError("The study area is smaller than one cell of the imagery ({:g} m). For points or "
-                            "lines, give a distance to add around the study area.".format(cell))
+                            "polylines, give a distance to add around the study area.".format(cell))
         plan = plan_for(box_m, epsg, cell, snap if abs(cell - own_cell) < 1e-9 else None)
         clip = polygons and clip_to_polygons is not False
         size = raw_bytes(plan.cells, "ndvi" in finals, "ndwi" in finals)

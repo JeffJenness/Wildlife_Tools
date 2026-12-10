@@ -226,7 +226,7 @@
               <Button DockPanel.Dock="Right" Content="Browse..." Width="84" Height="24" Margin="8,0,0,0" Click="OnBrowseLines"
                       ToolTip="Choose the file geodatabase to save the track lines in, and type a name for the new feature class. The path is put in the box, where it can still be edited. Nothing is created until you click Get the data." />
               <TextBox x:Name="LinesBox" Height="24" VerticalContentAlignment="Center"
-                       ToolTip="The full path of the line feature class to create, inside a file geodatabase. An existing feature class of that name is replaced." />
+                       ToolTip="The full path of the polyline feature class to create, inside a file geodatabase. An existing feature class of that name is replaced." />
             </DockPanel>
 
             <TextBlock Style="{StaticResource Head}" Margin="0,12,0,4" Text="Which fixes" />

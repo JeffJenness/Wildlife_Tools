@@ -93,7 +93,7 @@
                   ToolTip="Every record counts equally (weight 1)." />
               <RadioButton x:Name="rbWLength" Content="By polyline length" GroupName="SW"
                   Checked="RereadRouted"
-                  ToolTip="Weight each polyline's slope by the polyline's length, so long lines count more than short ones (geodesic length on lat/long data)." />
+                  ToolTip="Weight each polyline's slope by the polyline's length, so long polylines count more than short ones (geodesic length on lat/long data)." />
               <RadioButton x:Name="rbWField" Content="By attribute field" GroupName="SW"
                   Checked="RereadRouted"
                   ToolTip="Weight each record by a numeric attribute value, such as an area, or the Count field of a raster attribute table." />

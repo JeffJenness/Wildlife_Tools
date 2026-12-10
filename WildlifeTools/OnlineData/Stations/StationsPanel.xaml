@@ -67,7 +67,7 @@
             <StackPanel x:Name="DistancePanel" Orientation="Horizontal" Margin="0,6,0,0">
               <TextBlock VerticalAlignment="Center" Text="Stations within" />
               <TextBox x:Name="DistanceBox" Width="70" Margin="6,0" Text="0"
-                       ToolTip="The distance from the layer's features, in kilometers, measured on the ellipsoid. Needed for points and lines; for polygons, 0 uses the stations inside them." />
+                       ToolTip="The distance from the layer's features, in kilometers, measured on the ellipsoid. Needed for points and polylines; for polygons, 0 uses the stations inside them." />
               <TextBlock VerticalAlignment="Center" Text="km of the features" />
             </StackPanel>
             <TextBox x:Name="IdsBox" Margin="0,6,0,0" Visibility="Collapsed"

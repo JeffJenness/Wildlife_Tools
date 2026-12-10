@@ -296,7 +296,7 @@ namespace WildlifeTools.OnlineData.Stations
         internal static int Severity(IGPMessage m) => OnlineToolRunner.Severity(m);
 
         /// <summary>The study areas the active map offers: its extent, and
-        /// every layer of points, lines or polygons.</summary>
+        /// every layer of points, polylines or polygons.</summary>
         internal static Task<List<StationArea>> ListAreasAsync()
         {
             return QueuedTask.Run(() =>
@@ -334,7 +334,7 @@ namespace WildlifeTools.OnlineData.Stations
                                 Note = (polygons
                                         ? "The stations inside its polygons, or within the distance of them."
                                         : "The stations within the distance of its " + (fl.ShapeType ==
-                                          ArcGIS.Core.CIM.esriGeometryType.esriGeometryPolyline ? "lines." : "points."))
+                                          ArcGIS.Core.CIM.esriGeometryType.esriGeometryPolyline ? "polylines." : "points."))
                                     + (sel > 0 ? " Only the " + sel.ToString("N0", CultureInfo.CurrentCulture)
                                        + " selected features are used." : "")
                                     + (string.IsNullOrWhiteSpace(fl.DefinitionQuery) ? "" : " Its definition query is honored."),

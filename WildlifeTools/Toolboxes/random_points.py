@@ -444,7 +444,7 @@ class _NetworkSpacing:
                 self.adj.setdefault(n2, []).append((n1, w))
         if messages is not None and self.n_junctions:
             _say(messages,
-                 "{:,} junction{} the line network{}.".format(
+                 "{:,} junction{} the polyline network{}.".format(
                      self.n_junctions,
                      " connects" if self.n_junctions == 1
                      else "s connect",
@@ -1223,16 +1223,16 @@ def run_random_points(out_fc, boundary=None, extent=None,
         spacing = _AlongSpacing(r_cs)
         _say(messages,
              "Minimum spacing is measured ALONG each polyline -- "
-             "points on separate lines (or disconnected parts) never "
+             "points on separate polylines (or disconnected parts) never "
              "block each other.")
     elif smode == SPACING_NETWORK:
         spacing = _NetworkSpacing(r_cs)   # graph built once the
         #                                   lines are read
         _say(messages,
-             "Minimum spacing is measured through the CONNECTED LINE "
-             "NETWORK -- lines joined at shared endpoints or "
+             "Minimum spacing is measured through the CONNECTED POLYLINE "
+             "NETWORK -- polylines joined at shared endpoints or "
              "confluences constrain each other by travel distance; "
-             "unconnected lines never do.")
+             "unconnected polylines never do.")
     else:
         spacing = _SpacingGrid(r_cs)
 
@@ -1505,7 +1505,7 @@ def _run_lines_core(boundary, extent, desc, work_sr, out_sr, strata,
     n_total, n_sel, has_sel = _mh.selection_info(
         boundary, getattr(desc, "catalogPath", None) or boundary)
     if has_sel:
-        _say(messages, "The line layer has an active selection: {} of "
+        _say(messages, "The polyline layer has an active selection: {} of "
                        "{} polylines are used.".format(n_sel, n_total))
     # honor the Extent environment exactly as the polygon and raster
     # paths do: polylines are clipped to it before their geodesic
@@ -1556,7 +1556,7 @@ def _run_lines_core(boundary, extent, desc, work_sr, out_sr, strata,
             if not parts:
                 continue
             if key not in groups:
-                label = "the lines" if strata == STRATA_NONE else \
+                label = "the polylines" if strata == STRATA_NONE else \
                     ("polyline OID {}".format(oid)
                      if strata == STRATA_INDIV
                      else "stratum '{}'".format(key))
@@ -1567,7 +1567,7 @@ def _run_lines_core(boundary, extent, desc, work_sr, out_sr, strata,
             groups[key][3] += pop
     if not groups:
         raise arcpy.ExecuteError(
-            "The line input contains no polylines (empty dataset, or "
+            "The input contains no polylines (empty dataset, or "
             "an active selection selecting nothing).")
     strata_list = [groups[k] for k in order]
     if strata != STRATA_NONE:
@@ -1587,7 +1587,7 @@ def _run_lines_core(boundary, extent, desc, work_sr, out_sr, strata,
         alloc, [s[0] for s in strata_list],
         [s[2] for s in strata_list], [s[3] for s in strata_list],
         n_points, n_per_stratum, density, density_units,
-        _DENS_LIN_M.get(density_units, 1.0), "line length", messages)
+        _DENS_LIN_M.get(density_units, 1.0), "polyline length", messages)
     want_total = int(counts.sum())
 
     if r_cs is not None and want_total > 0:
@@ -1599,7 +1599,7 @@ def _run_lines_core(boundary, extent, desc, work_sr, out_sr, strata,
         if want_total > n_jam:
             _warn(messages,
                   "{:,} points at a minimum spacing of {:g} {} exceeds "
-                  "the packing limit (~{:,.0f}) for this much line -- "
+                  "the packing limit (~{:,.0f}) for this much polyline -- "
                   "the tool will place as many as fit within the "
                   "placement-attempts budget.".format(
                       want_total, float(min_spacing),
@@ -1958,7 +1958,7 @@ def _stamp(out_path, kind, strata_txt, alloc_txt, n, want, boundary,
             "a Simple Sequential Inhibition process when a minimum "
             "separation is requested; an optional minimum distance "
             "from the boundary is enforced by insetting the area (or "
-            "the line ends, or the NoData edge) before sampling. On "
+            "the polyline ends, or the NoData edge) before sampling. On "
             "geographic coordinate systems the work happens in an "
             "automatic equal-area projection so density is exact "
             "everywhere.")

@@ -270,7 +270,7 @@ def run_grts_sample(in_frame, out_fc, n_base, n_over=0,
         raise arcpy.ExecuteError(
             "Unequal (PPS) inclusion probability by a field applies "
             "to POINT frames -- every point is a unit with its own "
-            "weight. For polygons or lines, sample intensity is "
+            "weight. For polygons or polylines, sample intensity is "
             "uniform in this version.")
     if legacy_sites not in (None, "") and kind != "finite":
         raise arcpy.ExecuteError(

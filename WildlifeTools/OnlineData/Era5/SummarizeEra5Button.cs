@@ -26,7 +26,7 @@ namespace WildlifeTools.OnlineData.Era5
 {
     /// <summary>Ecological Analysis group, Climate row: opens the dialog of
     /// the geoprocessing tool Summarize ERA5 Data for Features, which makes a
-    /// table of ERA5 or ERA5-Land climate data for the points, lines or
+    /// table of ERA5 or ERA5-Land climate data for the points, polylines or
     /// polygons of a layer from a netCDF file of ERA5 Climate Data. The dialog
     /// is the tool's whole window (as for Summarize PRISM Data).</summary>
     internal sealed class SummarizeEra5Button : Button

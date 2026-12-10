@@ -314,8 +314,19 @@ def run_weighted_stats(in_features, fields, out_table, case_field=None,
     # long "Computing statistics" pause Jeff hit
     fdesc = []
     if case_field:
+        # CASE_VAL is 254 wide. In a dBASE table it is 80 wide when every
+        # case value fits in 80, because dBASE cannot index a text column
+        # wider than that and the column of case values is the one a join
+        # goes by. No value is ever cut to get there: with a longer value
+        # the column stays 254 wide, has no index, and the run says so
+        # (Jeff, 10 December 2026). A dBASE width counts bytes.
+        case_width = 254
+        if target.is_dbf and all(len(str(ck).encode("utf-8")) <= 80
+                                 for ck in case_order):
+            case_width = 80
         fdesc.append(["CASE_VAL", "TEXT",
-                      "Case Value [{}]".format(case_field), 254, "", ""])
+                      "Case Value [{}]".format(case_field), case_width,
+                      "", ""])
     fdesc.append(["FIELD_NAME", "TEXT", "Attribute Field", 64, "", ""])
     fdesc.append(["N", "LONG", "Count of Records (non-null)", "", "", ""])
     fdesc.append(["N_NULL", "LONG", "Count of Null Values", "", "", ""])
@@ -370,11 +381,23 @@ def run_weighted_stats(in_features, fields, out_table, case_field=None,
                 rows_written += 1
                 _mh.phase_step(rows_written, total_rows)
 
+    # The case values name the groups the rows belong to, so that column is
+    # the one a join or a relate to the groups goes by: it gets an attribute
+    # index (none in a .csv or in the memory workspace).
+    indexed = _mh.index_columns(out_table, ["CASE_VAL"]) if case_field else []
+    # A dBASE table whose CASE_VAL had to stay 254 wide (a case value
+    # longer than 80 characters) has no index on it: the run says so.
+    not_indexed = (_mh.no_index_sentence(out_table, ["CASE_VAL"], indexed)
+                   if case_field else None)
     if target.is_csv:
         out_table = target.finish(messages)
     _mh.end_phases()
     _say(messages, "Wrote {:,} statistics row(s) to {} in {:.1f} s.".format(
         rows_written, out_table, time.perf_counter() - _t0))
+    if _mh.index_sentence(indexed):
+        _say(messages, _mh.index_sentence(indexed))
+    if not_indexed:
+        _say(messages, not_indexed)
     if n_stand_in:
         _say(messages, "{:,} undefined statistic(s) (for example the standard "
              "deviation of a single record) were written as -999, because a "

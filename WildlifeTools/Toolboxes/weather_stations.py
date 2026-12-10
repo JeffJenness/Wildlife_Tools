@@ -2243,6 +2243,8 @@ class Result(object):
         self.version = None
         self.codes = set()               # the element codes (daily, monthly) or shorts (hourly) written
         self.no_file = []                # station IDs NOAA had no file for
+        self.indexed = []                # the table's columns that got an attribute index (write_table)
+        self.stations_indexed = []       # the points' columns that got one (write_stations)
 
     def use(self, station, offset):
         u = self.used.get(station.id)
@@ -2725,6 +2727,34 @@ def _shapefile_path(path):
     return p
 
 
+# the columns of the points that identify a station: each gets an attribute index (write_stations)
+STATION_ID_FIELDS = ["Station_ID", "WMO_ID", "ICAO"]
+
+
+def _index_words(columns):
+    """'an attribute index on A' or 'attribute indexes on A, B and C'."""
+    columns = list(columns)
+    if len(columns) == 1:
+        return "an attribute index on {}".format(columns[0])
+    return "attribute indexes on {} and {}".format(", ".join(columns[:-1]), columns[-1])
+
+
+def index_words(stations_indexed, table_indexed):
+    """What a run says of the attribute indexes it made on the points and on the table; None when it made none
+    (the memory workspace and comma-separated text take none)."""
+    st, tb = list(stations_indexed or []), list(table_indexed or [])
+    if st and tb:
+        return ("The stations have {} and the table has {}, so a join or a relate between the two is "
+                "fast.".format(_index_words(st), _index_words(tb)))
+    if tb:
+        return ("The table's column {} has an attribute index, so a join or a relate to the stations is "
+                "fast.".format(tb[0]))
+    if st:
+        return "The stations have {}, so a join or a relate on {} is fast.".format(
+            _index_words(st), "it" if len(st) == 1 else "any of them")
+    return None
+
+
 def write_stations(out_fc, result, cancelled=None):
     """The point feature class of the records the run read (WGS 84). Returns (path, written, fields)."""
     import arcpy
@@ -2769,6 +2799,11 @@ def write_stations(out_fc, result, cancelled=None):
     except BaseException:
         G.discard_output(out_fc)
         raise
+    # The points are what the table of values, and other tables of stations, are joined or related to: the
+    # columns that identify a station (NOAA's ID, the WMO number, the airport's ICAO code) get an attribute
+    # index each time the points are written (Jeff, 10 December 2026). A column that has one already is passed
+    # over; the memory workspace takes none. The run says so from result.stations_indexed.
+    result.stations_indexed = _mh.index_columns(out_fc, STATION_ID_FIELDS)
     return out_fc, written, STATION_FIELDS
 
 
@@ -2818,6 +2853,9 @@ def write_table(out_table, result, messages=None, cancelled=None):
             pass
         target.discard()
         raise
+    # The station's identifier is what a join or a relate to the stations goes by, so that column gets an
+    # attribute index (none in a .csv or in the memory workspace). The run says so from result.indexed.
+    result.indexed = _mh.index_columns(path, [fields[0][0]])
     return target.finish(messages), written, dbf, fields
 
 
@@ -3391,6 +3429,8 @@ def _run_phases(out_stations, out_table, layer, distance_m, extent, station_ids,
                     downloads.deleted += 1
     say("Wrote {} station{} to {} and {} row{} to {}.".format(n0(n_st), "" if n_st == 1 else "s", fc, n0(n_rows),
                                                             "" if n_rows == 1 else "s", table))
+    if index_words(getattr(result, "stations_indexed", None), getattr(result, "indexed", None)):
+        say(index_words(getattr(result, "stations_indexed", None), getattr(result, "indexed", None)))
     d = downloads
     say("Downloaded {} file{} ({}); used {} kept file{}{}.".format(
         n0(d.fetched), "" if d.fetched == 1 else "s", G.size_words(d.bytes), n0(d.kept),

@@ -193,7 +193,7 @@
           <CheckBox x:Name="chkPoints" Content="Also write the plot center points" VerticalAlignment="Center" Checked="OnAnyChanged" Unchecked="OnAnyChanged"
                     ToolTip="A point feature class of plot centers (named after the polygons, with _Points)." />
           <CheckBox x:Name="chkLines" Content="Also write the plot centerlines" VerticalAlignment="Center" Margin="16,0,0,0" Checked="OnAnyChanged" Unchecked="OnAnyChanged"
-                    ToolTip="A line feature class of each plot's long-axis centerline (named after the polygons, with _Lines)." />
+                    ToolTip="A polyline feature class of each plot's long-axis centerline (named after the polygons, with _Lines)." />
           <TextBlock Style="{StaticResource Lbl}" Text="Random seed:" Margin="16,0,6,0" />
           <TextBox x:Name="txtSeed" Style="{StaticResource Num}" Text="" TextChanged="OnAnyChanged"
                    ToolTip="Optional. The same seed repeats the same random order of rates." />

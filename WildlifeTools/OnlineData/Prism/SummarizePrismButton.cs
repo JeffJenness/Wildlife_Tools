@@ -26,7 +26,7 @@ namespace WildlifeTools.OnlineData.Prism
 {
     /// <summary>Ecological Analysis group, Climate row: opens the dialog of
     /// the geoprocessing tool Summarize PRISM Data for Features, which makes
-    /// a table of PRISM climate data for the points, lines or polygons of a
+    /// a table of PRISM climate data for the points, polylines or polygons of a
     /// layer. The dialog is the tool's whole window.</summary>
     internal sealed class SummarizePrismButton : Button
     {

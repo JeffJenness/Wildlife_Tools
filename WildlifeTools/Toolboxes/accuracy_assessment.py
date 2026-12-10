@@ -1864,6 +1864,25 @@ def _made_table(tbl, target, messages):
     return target.finish(messages) if target.is_csv else tbl
 
 
+def _index_class_columns(tbl, results, class_columns):
+    """An attribute index on the columns of a table of this tool that name
+    the classes, and on Analysis when the run made an analysis for each
+    value of a field. Those are the columns a join or a relate goes by:
+    to a raster's attribute table or a layer of classes by the class, to
+    the groups by the analysis. Returns the columns that got one (none in
+    a .csv or in the memory workspace). Call it before _made_table."""
+    import mahalanobis as _mh
+    keyed = any(res.get("key") is not None for res in results)
+    return _mh.index_columns(
+        tbl, (["Analysis"] if keyed else []) + list(class_columns))
+
+
+def _say_indexed(messages, indexed):
+    import mahalanobis as _mh
+    if _mh.index_sentence(indexed):
+        _say(messages, _mh.index_sentence(indexed))
+
+
 def _write_matrix_table(path, results, messages):
     import arcpy
 
@@ -1885,8 +1904,10 @@ def _write_matrix_table(path, results, messages):
                 for j, ol in enumerate(res["labels"]):
                     ins.insertRow((key, str(pl), str(ol),
                                    int(m[i, j])))
+    indexed = _index_class_columns(tbl, results, ["Predicted", "Observed"])
     tbl = _made_table(tbl, target, messages)
     _say(messages, "Error-matrix table written to {}".format(tbl))
+    _say_indexed(messages, indexed)
 
 
 def _write_class_table(path, results, conf, messages):
@@ -1983,8 +2004,10 @@ def _write_class_table(path, results, conf, messages):
                     nz(s["balanced_accuracy"][i]), nz(ua_w),
                     nz(ua_se), nz(pa_w), nz(pa_se), nz(ap),
                     nz(ap_se), nz(a_ha), nz(a_se)))
+    indexed = _index_class_columns(tbl, results, ["Class"])
     tbl = _made_table(tbl, target, messages)
     _say(messages, "Per-class table written to {}".format(tbl))
+    _say_indexed(messages, indexed)
 
 
 def run_compare_analyses(entries, out_report=None, conf=0.95,

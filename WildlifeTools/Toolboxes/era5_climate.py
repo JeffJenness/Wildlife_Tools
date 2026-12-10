@@ -2889,7 +2889,7 @@ def build(out_nc, box, dataset=SET_ERA5, time_step=STEP_DAILY, elements=None, da
 #  the run, in ArcGIS Pro
 # ---------------------------------------------------------------------------
 def study_area_box(layer=None, extent=None):
-    """The rectangle (west, south, east, north) on WGS 84 that holds a layer's features (points, lines or
+    """The rectangle (west, south, east, north) on WGS 84 that holds a layer's features (points, polylines or
     polygons; its selection and definition query are honored) or an extent."""
     import arcpy
     import clip_tools

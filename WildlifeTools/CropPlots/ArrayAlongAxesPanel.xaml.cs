@@ -191,7 +191,7 @@ namespace WildlifeTools.CropPlots
             txtSourceNote.Text = _graphic?.Describe ?? "";
             string keepSrc = (cmbSourceLayer.SelectedItem as CropPlotActions.LayerChoice)?.Name;
             string keepClip = (cmbClip.SelectedItem as CropPlotActions.LayerChoice)?.Name;
-            // the source may be a point, line or polygon layer; the clip
+            // the source may be a point, polyline or polygon layer; the clip
             // layer must be polygons
             _srcLayers = await CropPlotActions.ListLayersAsync(false);
             _layers = await CropPlotActions.ListPolygonLayersAsync();
@@ -444,7 +444,7 @@ namespace WildlifeTools.CropPlots
                     ? "select exactly one polygon, line or point graphic on the map (the window notices the "
                       + "selection by itself; the refresh button re-reads it). "
                       + (_graphic?.Describe ?? "")
-                    : "choose a point, line or polygon layer that has selected features; only layers with a selection are listed.");
+                    : "choose a point, polyline or polygon layer that has selected features; only layers with a selection are listed.");
             string w1 = Axis1Why();
             Count(txtForward, out int fwd);
             Count(txtBack, out int back);

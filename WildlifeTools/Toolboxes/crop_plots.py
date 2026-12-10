@@ -543,7 +543,7 @@ ARRAY_FIELD_DOCS = {
     "Center_Lon": "Longitude of the copy's centroid (decimal degrees).",
     "Center_Lat": "Latitude of the copy's centroid (decimal degrees).",
     "Area_Ha": "Geodesic area in hectares (polygons).",
-    "Length_m": "Geodesic length in meters (polygons: perimeter; lines).",
+    "Length_m": "Geodesic length in meters (polygons: perimeter; polylines).",
     "Treatment": "Empty (0) field for a treatment code -- fill it with the "
                  "Add Random Numbers tool.",
     "Block": "Empty (0) field for a block number.",
