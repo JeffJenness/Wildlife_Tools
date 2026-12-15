@@ -107,11 +107,15 @@
               <Button x:Name="FolderBrowseButton" DockPanel.Dock="Right" Content="Browse..." Width="84" Height="24"
                       Margin="8,0,0,0" Click="OnBrowseFolder"
                       ToolTip="Choose the folder that keeps NOAA's files: any folder, also one on a network drive that other people who use this tool share. A new folder can be made in the dialog. The path is put in the box, where it can still be edited." />
+              <!-- Jeff, 15 December 2026: "I would prefer it say exactly what it is using." So the box is
+                   filled in when the window opens, and again when it is left empty. -->
               <TextBox x:Name="FolderBox" Height="24" VerticalContentAlignment="Center"
-                       ToolTip="NOAA's files are kept here for later runs, in any project, and the folder is remembered. You may give any folder. If other people who use this tool share a network drive with you, it is best that all of you give the same folder on that drive: each file is then downloaded once for everyone. Empty: the folder remembered from an earlier run, or Weather_Station_downloads in your Windows user folder." />
+                       LostFocus="OnFolderLeft" TextChanged="OnFolderChanged"
+                       ToolTip="NOAA's files are kept here for later runs, in any project, and the folder you run with is remembered. You may give any folder. If other people who use this tool share a network drive with you, it is best that all of you give the same folder on that drive: a file that one of you downloads then serves the others too, until NOAA has a newer copy. If you clear the box, the folder the tool remembers comes back." />
             </DockPanel>
+            <TextBlock x:Name="FolderWarning" TextWrapping="Wrap" FontWeight="SemiBold" Margin="0,4,0,0" Visibility="Collapsed" />
             <TextBlock Style="{StaticResource Note}"
-                       Text="NOAA's station lists (about 143 MB) and the stations' files are kept in this folder. Empty: the folder remembered from an earlier run, or Weather_Station_downloads in your Windows user folder. You may choose any folder; where several people share a network drive, it is best that all of them choose the same folder on it." />
+                       Text="NOAA's station lists (about 143 MB) and the stations' files are kept in this folder for later runs. You may choose any folder, and the tool remembers your choice; where several people share a network drive, it is best that all of them choose the same folder on it." />
             <StackPanel Orientation="Horizontal" Margin="0,16,0,0">
               <Button x:Name="ListButton" Content="List the stations" Height="30" Padding="16,0" Click="OnList"
                       ToolTip="Finds the stations of the study area that have data for the dates, with their elements and years, and shows them on the next tab. Only NOAA's station lists are downloaded (about 143 MB the first time; they are kept and checked for news once a week)." />
@@ -130,10 +134,13 @@
           </Grid.RowDefinitions>
           <StackPanel>
             <TextBlock x:Name="ListSummary" TextWrapping="Wrap" Text="List the stations on the first tab." />
-            <StackPanel Orientation="Horizontal" Margin="0,6,0,6">
+            <DockPanel Margin="0,6,0,6" LastChildFill="False">
               <Button Content="Check all" Padding="10,2" Click="OnCheckAll" />
               <Button Content="Check none" Padding="10,2" Margin="6,0,0,0" Click="OnCheckNone" />
-            </StackPanel>
+              <Button x:Name="CodesButton" DockPanel.Dock="Right" Content="What the element codes mean..." Padding="10,2"
+                      Click="OnCodes" IsEnabled="False" ToolTipService.ShowOnDisabled="True"
+                      ToolTip="Opens a list of the codes in the Elements column (TMAX, PRCP, WESD and the others) with what each one is and its units. Available when the stations are listed." />
+            </DockPanel>
           </StackPanel>
           <DataGrid x:Name="StationGrid" Grid.Row="1" AutoGenerateColumns="False" CanUserAddRows="False"
                     CanUserDeleteRows="False" HeadersVisibility="Column" SelectionMode="Extended">
@@ -168,13 +175,13 @@
               </Grid.RowDefinitions>
               <TextBlock VerticalAlignment="Center" Text="Station feature class" Margin="0,0,8,4" />
               <TextBox x:Name="StationsPathBox" Grid.Column="1" Height="24" VerticalContentAlignment="Center" Margin="0,0,0,4"
-                       ToolTip="The point feature class of the stations: a feature class in a geodatabase, or a shapefile in a folder." />
+                       ToolTip="The point feature class of the stations: a feature class in a geodatabase, or a shapefile in a folder. The window offers the place this project's last run saved to." />
               <Button x:Name="StationsBrowseButton" Grid.Column="2" Content="Browse..." Width="84" Height="24" Margin="8,0,0,4"
                       Click="OnBrowseStations"
                       ToolTip="Choose where the stations are saved: a geodatabase and a name for the feature class, or a folder and a name for a shapefile. The path is put in the box, where it can still be edited." />
               <TextBlock Grid.Row="1" VerticalAlignment="Center" Text="Table of values" Margin="0,0,8,0" />
               <TextBox x:Name="TablePathBox" Grid.Row="1" Grid.Column="1" Height="24" VerticalContentAlignment="Center"
-                       ToolTip="The table of values: a table in a geodatabase, a dBASE table in a folder, or a name ending in .csv for comma-separated text." />
+                       ToolTip="The table of values: a table in a geodatabase, a dBASE table in a folder, or a name ending in .csv for comma-separated text. The window offers the place this project's last run saved to." />
               <Button x:Name="TableBrowseButton" Grid.Row="1" Grid.Column="2" Content="Browse..." Width="84" Height="24" Margin="8,0,0,0"
                       Click="OnBrowseTable"
                       ToolTip="Choose where the table of values is saved: a geodatabase and a name for the table, or a folder and a name for a dBASE table. The path is put in the box, where it can still be edited: a name that ends in .csv there gives comma-separated text." />

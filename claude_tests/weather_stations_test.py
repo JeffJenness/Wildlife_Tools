@@ -242,6 +242,57 @@ check("listing for the window: stations with their elements and the hourly repor
       and first["elements"] == ["TMAX", "TMIN", "PRCP"] and listing["hourly_inventory_ends"] == "2026-02"
       and listing["left_out"] == [] and len(listing["stations"]) == 8
       and "hourly" not in next(r for r in listing["stations"] if r["id"] == "ZZ000000002"), first)
+# what a run may download: files not kept (estimated) and kept files old enough to be checked again (their size)
+_sz_dir = os.path.join(work, "sizes")
+_sizes_new = p.download_sizes(_sz_dir)
+_sz_path = W.daily_path(_sz_dir, "ZZ000000001")
+os.makedirs(os.path.dirname(_sz_path))
+open(_sz_path, "wb").write(b"x" * 5000)
+_sizes_fresh = p.download_sizes(_sz_dir)
+os.utime(_sz_path, (time.time() - 30 * 3600.0,) * 2)
+_sizes_old = p.download_sizes(_sz_dir)
+check("download: with nothing kept, every file is estimated", _sizes_new.new_files > 1 and _sizes_new.new_bytes > 0
+      and _sizes_new[2:] == (0, 0) and W.download_words(_sizes_new).endswith("not in the folder yet."), _sizes_new)
+check("download: a file kept a short time ago counts nothing", _sizes_fresh.new_files == _sizes_new.new_files - 1
+      and _sizes_fresh[2:] == (0, 0), _sizes_fresh)
+check("download: a kept file more than a day old counts with its size, and the sentence says so",
+      _sizes_old.kept_files == 1 and _sizes_old.kept_bytes == 5000 and _sizes_old[:2] == _sizes_fresh[:2]
+      and p.estimate_bytes(_sz_dir) == _sizes_old.new_bytes + 5000
+      and "1 kept file, which is compared with NOAA's" in W.download_words(_sizes_old), W.download_words(_sizes_old))
+check("download: the sentence when all is kept, old or new",
+      W.download_words(W.DownloadSizes(0, 0, 18, 12000000)).startswith("To download: up to ")
+      and W.download_words(W.DownloadSizes(0, 0, 0, 0)).startswith("Nothing to download"),
+      W.download_words(W.DownloadSizes(0, 0, 18, 12000000)))
+check("download: the window's list carries the sentence", listing["download_words"] == W.download_words(
+    p.download_sizes(cat.folder)), listing.get("download_words"))
+codes = {c["code"]: c for c in listing["codes"]}
+on_list = {c for r in listing["stations"] for c in r["elements"]}
+check("listing for the window: what each code means, every named element and the ones the stations have",
+      set(W.ELEMENTS) <= set(codes) and on_list <= set(codes)
+      and {c for c, r in codes.items() if r["listed"]} == on_list
+      and codes["PRCP"] == {"code": "PRCP", "label": "Precipitation", "units": "mm", "listed": True},
+      sorted(on_list - set(codes)))
+some = {c["code"]: c for c in W.code_definitions(W.STEP_MONTHLY, ["TMAX", "WT03", "SN32", "ZZZZ"])}
+check("codes: the patterned ones that are listed are described; one not known says so",
+      some["WT03"]["label"] == "Thunder (1 = reported)" and some["SN32"]["label"].startswith("Lowest soil temperature, bare")
+      and some["ZZZZ"]["label"] == "not described by this tool" and some["TMAX"]["listed"] and not some["TMIN"]["listed"]
+      and "WT04" not in some, {k: v for k, v in some.items() if v["listed"]})
+# short headers: a table of forty columns then takes less scrolling sideways (15 December 2026)
+_codes_all = list(W.ELEMENTS) + ["SN%d%d" % (a, b) for a in range(9) for b in range(1, 8)] + \
+    ["SX%d%d" % (a, b) for a in range(9) for b in range(1, 8)] + [k + c for k in ("WT", "WV") for c in W.WEATHER_TYPES]
+_heads = {c: W.header(c) for c in _codes_all}
+_month_heads = {c: W.month_header(c, a) for c, a in W.month_codes(_codes_all)}
+_hour_heads = {v.short: W.hour_header(v) for v in W.HOUR_VARS.values()}
+for _what, _h, _most in (("daily", _heads, 41), ("monthly", _month_heads, 48), ("hourly", _hour_heads, 34)):
+    check("headers, %s: short, and no two the same" % _what, max(map(len, _h.values())) <= _most
+          and len(set(_h.values())) == len(_h) and all(_h.values()), sorted(_h.values(), key=len)[-3:])
+check("headers: a named element's has 32 characters at most", max(len(_heads[c]) for c in W.ELEMENTS) <= 32,
+      [h for c, h in _heads.items() if c in W.ELEMENTS and len(h) > 32])
+check("headers: the definition still tells it in full", "degrees from true north, the direction the wind comes from"
+      in W._day_definition("WDF2", W.element("WDF2")) and _heads["WDF2"] == "Fastest 2-min wind dir. (deg)")
+hourly_codes = W.code_definitions(W.STEP_HOURLY, [])
+check("codes of an hourly table: its own columns", [c["code"] for c in hourly_codes] == [v.short for v in W.HOUR_VARS.values()]
+      and all(c["listed"] for c in hourly_codes), len(hourly_codes))
 cat_ids = W.load_catalog(folder, None, ids=["ZZ000000001"])
 pi = W.plan(cat_ids, None, W.STEP_DAILY, "2025-06-01", "2025-07-31", ids=["ZZ000000001"])
 check("plan by IDs: the station, with the hourly reports of its ID, and nothing else",
@@ -378,6 +429,43 @@ h1 = W.day_ordinal(D(2025, 8, 1)) * 24
 check("not totals: counted, 24 of the first day and 24 of the third", nt.not_totals == 48, nt.not_totals)
 check("not totals: they are no value of an hour", all(h1 + h not in nt.prcp and h1 + h not in nt.hour["precipitation"]
                                                       for h in range(24)), sorted(nt.prcp)[:3])
+# a file holds a year, and a run may take a few days of it: only those days are counted (Jeff's report of
+# 15 December 2026 said 575 values left out, for 4 days built from a year's file)
+_min = lambda d, offset: (W.day_ordinal(d) * 24 - offset) * 60  # noqa: E731
+nt3 = W.HourStore("ZZI0000NTOT", (_min(D(2025, 8, 3), 0), _min(D(2025, 8, 4), 0)))
+nt3.add_file(NT_PQ)
+check("counts: only the values of the days the run takes are counted; what is read is the same",
+      nt3.not_totals == 24 and nt3.prcp == nt.prcp and nt3.totals == nt.totals, nt3.not_totals)
+
+
+class OneFile(object):
+    """A service that has a newer copy of every file, and remembers what it was asked."""
+    def __init__(self):
+        self.asked, self.fetched = [], []
+
+    def head(self, url, cancelled=None):
+        self.asked.append(url)
+        return os.path.getsize(S1_PQ), time.time()
+
+    def fetch(self, url, dest, cancelled=None):
+        self.fetched.append(url)
+        shutil.copyfile(S1_PQ, dest)
+        return os.path.getsize(dest)
+
+
+_old_dir = os.path.join(work, "old_years")
+_old_pq = W.hourly_path(_old_dir, "ZZ000000001", 2015)
+os.makedirs(os.path.dirname(_old_pq))
+shutil.copyfile(NT_PQ, _old_pq)
+os.utime(_old_pq, (time.time() - 40 * 3600.0,) * 2)
+_one, _res = OneFile(), W.Result(p, W.CLOCK_UTC, False)
+_st1 = p.same_id["ZZ000000001"].hourly
+_args = (_one, _old_dir, _st1, [2015], _res, False, None)
+early = W._store_for(*_args, D(2025, 6, 1), D(2025, 6, 2), 0)
+check("kept hourly file of a year long past: NOAA is asked, and its newer copy fetched",
+      len(_one.asked) == 1 and len(_one.fetched) == 1 and _res.downloads.refreshed == 1, (_one.asked, _one.fetched))
+check("counts: a failed value outside the days the run takes is not counted", early.failed["temperature"] == 0
+      and store.failed["temperature"] == 1 and not _res.failed["TEMP"], dict(early.failed))
 check("not totals: they are not counted as values that failed NOAA's checks", nt.failed["precipitation"] == 0,
       dict(nt.failed))
 check("not totals: the other elements of the same reports are read", nt.hour["temperature"].get(h1 + 5) == 20.0)
@@ -586,7 +674,7 @@ with pointed_at(web):
     noaa = FakeNoaa(web)
     raises("server: a web page in place of a file -> says which file, and how to get it afresh", W.StationError,
            lambda: W._store_for(sv, bad_folder, cat.hourly["ZZI0000CCCC"], [2025], W.Result(ph, W.CLOCK_UTC, False),
-                                False, None), "Delete it")
+                                False, None, W.datetime.date(2025, 1, 1), W.datetime.date(2025, 12, 31), 0), "Delete it")
     # a kept file older than a day: asked about, fetched again only when NOAA's copy is newer
     web.forget()
     noaa = FakeNoaa(web)

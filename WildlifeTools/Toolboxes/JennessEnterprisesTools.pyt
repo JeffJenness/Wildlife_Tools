@@ -22577,8 +22577,9 @@ class WeatherStationData(object):
                         "every run adds the files of its stations. If other "
                         "people who use this tool share a network drive with "
                         "you, it is best that all of you choose the same "
-                        "folder on that drive: each file is then downloaded "
-                        "once for everyone.".format(where, W.CATALOG_MB))
+                        "folder on that drive: a file that one of you "
+                        "downloads then serves the others too, until NOAA "
+                        "has a newer copy.".format(where, W.CATALOG_MB))
                 elif how == W.HOW_LOST:
                     fold.setWarningMessage(
                         "The folder remembered from an earlier run, {}, "

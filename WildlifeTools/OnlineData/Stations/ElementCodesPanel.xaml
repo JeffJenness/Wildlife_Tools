@@ -1,0 +1,39 @@
+<UserControl x:Class="WildlifeTools.OnlineData.Stations.ElementCodesPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <!-- The codes, what each one is, and its units, in the words of the
+       geoprocessing tool. No colors are set on text: the window's theme
+       applies. -->
+  <UserControl.Resources>
+    <Style x:Key="Wrapped" TargetType="TextBlock">
+      <Setter Property="TextWrapping" Value="Wrap" />
+      <Setter Property="Margin" Value="2,1" />
+    </Style>
+  </UserControl.Resources>
+  <DockPanel Margin="12">
+    <TextBlock x:Name="Intro" DockPanel.Dock="Top" TextWrapping="Wrap" />
+    <DockPanel DockPanel.Dock="Top" Margin="0,10,0,8">
+      <TextBlock Text="Find" VerticalAlignment="Center" Margin="0,0,6,0" />
+      <CheckBox x:Name="ListedBox" DockPanel.Dock="Right" Content="Only the codes of the listed stations" IsChecked="True"
+                VerticalAlignment="Center" Margin="12,0,0,0" Click="OnListed"
+                ToolTip="Checked: the codes that the stations of the list have. Unchecked: every named element of GHCN-Daily." />
+      <TextBox x:Name="FindBox" Height="24" VerticalContentAlignment="Center" TextChanged="OnFind"
+               ToolTip="A code or a word, for example WESD or snow." />
+    </DockPanel>
+    <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
+      <Button DockPanel.Dock="Right" Content="Close" Width="84" Click="OnClose" IsCancel="True" />
+      <TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,12,0">
+        <Run x:Name="CountRun" />
+        <Hyperlink x:Name="HelpLink" Click="OnHelp" ToolTip="Open the table of all the codes on the tool's help page, in your web browser.">All the codes on the help page</Hyperlink>
+      </TextBlock>
+    </DockPanel>
+    <DataGrid x:Name="CodeGrid" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False" CanUserDeleteRows="False"
+              HeadersVisibility="Column" SelectionMode="Extended">
+      <DataGrid.Columns>
+        <DataGridTextColumn Header="Code" Binding="{Binding Code}" Width="Auto" MinWidth="70" />
+        <DataGridTextColumn Header="What it is" Binding="{Binding Meaning}" Width="3*" ElementStyle="{StaticResource Wrapped}" />
+        <DataGridTextColumn Header="Units" Binding="{Binding Units}" Width="*" MinWidth="110" ElementStyle="{StaticResource Wrapped}" />
+      </DataGrid.Columns>
+    </DataGrid>
+  </DockPanel>
+</UserControl>

@@ -47,6 +47,9 @@ namespace WildlifeTools.OnlineData.Stations
         private int _toolMessages;
         private bool _toolSaidCancelled;
         private StationsActions.Request _listed;     // the request the list on tab 2 answers
+        private StationsActions.FolderChoice _folder; // the folder the box was last filled in with
+        private List<ElementCode> _codes = new List<ElementCode>();
+        private ElementCodesWindow _codesWindow;
 
         public event EventHandler CloseRequested;
 
@@ -58,6 +61,7 @@ namespace WildlifeTools.OnlineData.Stations
             DateTime today = DateTime.Today;
             LastDay.SelectedDate = today.AddDays(-5);
             FirstDay.SelectedDate = new DateTime(today.Year - 1, 1, 1);
+            ShowFolderInUse();
             Loaded += OnLoaded;
             Unloaded += (_, _) => _workCts?.Cancel();
         }
@@ -71,16 +75,101 @@ namespace WildlifeTools.OnlineData.Stations
                 List<StationArea> areas = await StationsActions.ListAreasAsync();
                 AreaBox.ItemsSource = areas;
                 AreaBox.SelectedIndex = 0;
+                // where this project's last run saved them; the first time, the project's default geodatabase
+                string project = StationsActions.ProjectPath();
                 string gdb = StationsActions.DefaultGeodatabase();
-                if (!string.IsNullOrEmpty(gdb))
+                StationOutputs.Place standard = string.IsNullOrEmpty(gdb) ? null : new StationOutputs.Place { Container = gdb };
+                StationOutputs.Place stations = StationOutputs.Recall(project, table: false) ?? standard;
+                StationOutputs.Place table = StationOutputs.Recall(project, table: true) ?? standard;
+                if (stations != null)
                 {
-                    StationsPathBox.Text = await StationsActions.FreeNameAsync(gdb, "Weather_Stations");
-                    TablePathBox.Text = await StationsActions.FreeNameAsync(gdb, "Weather_Station_Records");
+                    StationsPathBox.Text = await StationsActions.FreeNameAsync(stations, "Weather_Stations");
+                }
+                if (table != null)
+                {
+                    TablePathBox.Text = await StationsActions.FreeNameAsync(table, "Weather_Station_Records");
                 }
             }
             catch (Exception ex)
             {
                 SetStatus("The map's layers could not be listed: " + ex.Message);
+            }
+        }
+
+        // ---- the folder of downloaded files: the box always says which one is used
+        /// <summary>Fills the box with the folder a run would use now, and
+        /// says so when that is not the folder the tool remembers, or when
+        /// the remembered one is gone.</summary>
+        private void ShowFolderInUse()
+        {
+            try
+            {
+                _folder = StationsActions.FolderInUse();
+                FolderBox.Text = _folder.Folder;
+            }
+            catch (Exception)
+            {
+                _folder = null;      // the box stays as it is; the run says which folder it uses
+            }
+            ShowFolderWarning();
+        }
+
+        private void ShowFolderWarning()
+        {
+            bool asFilled = _folder != null && StationsActions.SameFolder(FolderBox.Text, _folder.Folder);
+            string text = !asFilled ? null
+                : _folder.Lost != null
+                    ? "The folder the tool remembers, " + _folder.Lost + ", cannot be found. If it is on a drive that is not "
+                      + "connected, connect the drive and open this window again. Until then the folder above is used."
+                : _folder.Remade && !System.IO.Directory.Exists(_folder.Folder)
+                    ? "This folder, remembered from an earlier run, is no longer there. It is made again, and the files are "
+                      + "downloaded afresh."
+                : null;
+            FolderWarning.Text = text ?? "";
+            FolderWarning.Visibility = text == null ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        private void OnFolderLeft(object sender, RoutedEventArgs e)
+        {
+            if (string.IsNullOrWhiteSpace(FolderBox.Text))
+            {
+                ShowFolderInUse();
+            }
+        }
+
+        private void OnFolderChanged(object sender, TextChangedEventArgs e) => ShowFolderWarning();
+
+        /// <summary>The folder to give the tool: the one in the box. Only
+        /// when the box holds the default folder in place of a remembered
+        /// one that cannot be found is nothing given, so that the tool
+        /// goes on remembering that folder, and says so.</summary>
+        private string FolderForRun()
+        {
+            if (string.IsNullOrWhiteSpace(FolderBox.Text))
+            {
+                ShowFolderInUse();
+            }
+            string text = (FolderBox.Text ?? "").Trim();
+            return _folder?.Lost != null && StationsActions.SameFolder(text, _folder.Folder) ? "" : text;
+        }
+
+        private void OnCodes(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                if (_codesWindow == null)
+                {
+                    _codesWindow = new ElementCodesWindow { Owner = Window.GetWindow(this) };
+                    _codesWindow.Closed += (_, _) => _codesWindow = null;
+                }
+                _codesWindow.Fill(_codes, _listed?.TimeStep == StationsActions.StepHourly);
+                _codesWindow.Show();
+                WindowFit.Refit(_codesWindow);
+                _codesWindow.Activate();
+            }
+            catch (Exception ex)
+            {
+                SetStatus("The list of codes could not be shown: " + ex.Message);
             }
         }
 
@@ -166,7 +255,7 @@ namespace WildlifeTools.OnlineData.Stations
             {
                 return;
             }
-            r.Folder = (FolderBox.Text ?? "").Trim();
+            r.Folder = FolderForRun();
             r.ListFile = Path.Combine(Path.GetTempPath(), "WildlifeTools_stations_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".json");
             SetBusy(true);
             try
@@ -183,12 +272,14 @@ namespace WildlifeTools.OnlineData.Stations
                     _rows.Add(row);
                 }
                 _listed = r;
+                _codes = listing.Codes;
+                CodesButton.IsEnabled = _codes.Count > 0;
+                _codesWindow?.Fill(_codes, r.TimeStep == StationsActions.StepHourly);
                 CultureInfo cc = CultureInfo.CurrentCulture;
                 ListSummary.Text = listing.Rows.Count == 0
                     ? "No station of this study area has data for these dates."
                     : listing.Rows.Count.ToString("N0", cc) + " station" + (listing.Rows.Count == 1 ? "" : "s") + " with data from "
-                      + listing.From + " to " + listing.To + ". About " + Size(listing.EstimateBytes)
-                      + " to download for them all (files already kept count nothing)."
+                      + listing.From + " to " + listing.To + ". " + listing.DownloadWords
                       + (string.IsNullOrEmpty(listing.InventoryEnds) ? ""
                          : " NOAA's inventory of hourly records ends in " + listing.InventoryEnds + ": records active then are listed, and their files say how far they reach.")
                       + (listing.LeftOut.Count == 0 ? ""
@@ -246,7 +337,7 @@ namespace WildlifeTools.OnlineData.Stations
                 Clock = _listed.Clock,
                 StationsPath = StationsPathBox.Text.Trim(),
                 TablePath = TablePathBox.Text.Trim(),
-                Folder = (FolderBox.Text ?? "").Trim(),
+                Folder = FolderForRun(),
                 KeepDownloads = KeepDownloadsBox.IsChecked == true,
                 KeepFlagged = KeepFlaggedBox.IsChecked == true,
             };
@@ -255,6 +346,11 @@ namespace WildlifeTools.OnlineData.Stations
             {
                 if (await RunToolAsync(r))
                 {
+                    StationOutputs.Remember(StationsActions.ProjectPath(), r.StationsPath, r.TablePath);
+                    // Jeff, 15 December 2026, opened the entry and missed the map extent
+                    Log("The window gets the data by station ID, so the Geoprocessing History holds the IDs of the stations you "
+                        + "checked, and no study area. Run again from there, the tool gets the same stations, whatever the map "
+                        + "shows by then.");
                     Log("This run is recorded in the Geoprocessing History (Analysis tab, History). Right-click its entry there "
                         + "and choose Copy Python Command to repeat it from a script. ArcGIS Pro does not record where the "
                         + "toolbox is for a run started from a window, so the first line of the copied command names the wrong "
@@ -437,6 +533,10 @@ namespace WildlifeTools.OnlineData.Stations
             ListButton.IsEnabled = !busy;
             GetButton.IsEnabled = !busy && _listed != null && _rows.Count > 0;
             CancelButton.IsEnabled = busy;
+            if (!busy)
+            {
+                ShowFolderWarning();     // a run makes a folder that was gone
+            }
         }
 
         private void Step(double percent, string text)
@@ -466,20 +566,6 @@ namespace WildlifeTools.OnlineData.Stations
         {
             StatusText.Text = message ?? "";
             StatusText.Visibility = string.IsNullOrEmpty(message) ? Visibility.Collapsed : Visibility.Visible;
-        }
-
-        private static string Size(long bytes)
-        {
-            CultureInfo cc = CultureInfo.CurrentCulture;
-            if (bytes < 1024 * 1024)
-            {
-                return Math.Max(1, bytes / 1024).ToString("N0", cc) + " KB";
-            }
-            if (bytes < 1024L * 1024 * 1024)
-            {
-                return (bytes / (1024.0 * 1024)).ToString("N1", cc) + " MB";
-            }
-            return (bytes / (1024.0 * 1024 * 1024)).ToString("N2", cc) + " GB";
         }
 
         private void OnLink(object sender, System.Windows.Navigation.RequestNavigateEventArgs e)

@@ -122,7 +122,10 @@ CATALOG_DAYS = 7.0                   # a kept station list older than this is ch
 CHECK_AFTER_HOURS = 20.0             # a kept data file younger than this is not checked again
 SAME_ID_KM = 5.0                     # NOAA's two lists must place one ID within this for its hours to continue its days
 DEFAULT_MAX_GB = 2.0
-BYTES_PER_DAY = 370                  # GHCN-Daily file, measured: Topeka 10,875,434 bytes for 29,345 days
+# A row (day) of a GHCN-Daily file is about this long, plus this much for each element the station has: fitted to
+# 28 files of 2 to 58 elements, 114 to 371 bytes a row (15 December 2026).
+BYTES_PER_DAY = 110
+BYTES_PER_ELEMENT = 4.5
 BYTES_PER_RECORD = 50                # GHCNh parquet, measured: Nairobi 2026, 584,471 bytes for 11,670 records
 FOLDER_NAME = "Weather_Station_downloads"
 SETTINGS_NAME = "weather_station_settings.json"
@@ -335,6 +338,81 @@ SOIL_COVER = {"0": "unknown cover", "1": "grass", "2": "fallow", "3": "bare grou
               "6": "straw mulch", "7": "grass muck", "8": "bare muck"}
 SOIL_DEPTH = {"1": "5 cm", "2": "10 cm", "3": "20 cm", "4": "50 cm", "5": "100 cm", "6": "150 cm", "7": "180 cm"}
 
+# The table's column headers (field aliases). Short, so that a table of forty columns takes less scrolling sideways
+# (they were up to 99 characters long). What a column holds is told in full in its definition, in the table's
+# metadata.
+HEADERS = {
+    "TMAX": "Highest temperature (deg C)", "TMIN": "Lowest temperature (deg C)", "TAVG": "Mean temperature (deg C)",
+    "TAXN": "Mean of TMAX and TMIN (deg C)", "TOBS": "Temp. at observation (deg C)",
+    "WESD": "Water in snow on ground (mm)", "WESF": "Water in snowfall (mm)", "EVAP": "Pan evaporation (mm)",
+    "MNPN": "Pan water lowest temp. (deg C)", "MXPN": "Pan water highest temp. (deg C)",
+    "WDMV": "Wind movement, 24 hours (km)", "ADPT": "Mean dew point (deg C)", "AWBT": "Mean wet bulb (deg C)",
+    "ASTP": "Mean station pressure (hPa)", "RHAV": "Mean relative humidity (%)",
+    "RHMX": "Highest relative humidity (%)", "RHMN": "Lowest relative humidity (%)",
+    "AWDR": "Mean wind direction (deg)", "WSF1": "Fastest 1-min wind (m/s)", "WDF1": "Fastest 1-min wind dir. (deg)",
+    "WSF2": "Fastest 2-min wind (m/s)", "WDF2": "Fastest 2-min wind dir. (deg)",
+    "WSF5": "Fastest 5-sec wind (m/s)", "WDF5": "Fastest 5-sec wind dir. (deg)", "WSFG": "Peak gust (m/s)",
+    "WDFG": "Peak gust direction (deg)", "WSFI": "Highest instant wind (m/s)",
+    "WDFI": "Highest instant wind dir. (deg)", "WSFM": "Fastest mile wind (m/s)",
+    "WDFM": "Fastest mile wind dir. (deg)", "FMTM": "Time of fastest wind (HHMM)", "PSUN": "Possible sunshine (%)",
+    "TSUN": "Total sunshine (minutes)", "ACMC": "Cloudiness, 24 h, ceilometer (%)",
+    "ACMH": "Cloudiness, 24 h, observed (%)", "ACSC": "Cloudiness, day, ceilometer (%)",
+    "ACSH": "Cloudiness, day, observed (%)", "THIC": "Ice thickness on water (mm)", "FRGB": "Frozen ground base (cm)",
+    "FRGT": "Frozen ground top (cm)", "FRTH": "Frozen ground thickness (cm)", "GAHT": "River-gauge difference (cm)",
+    "MDPR": "Multiday precipitation (mm)", "DAPR": "Days in multiday precipitation",
+    "DWPR": "Wet days in multiday total", "MDSF": "Multiday snowfall (mm)", "DASF": "Days in multiday snowfall",
+    "MDEV": "Multiday evaporation (mm)", "DAEV": "Days in multiday evaporation", "DAWM": "Days in multiday wind movement",
+    "MDTX": "Multiday highest temp. (deg C)", "DATX": "Days in multiday highest temp.",
+    "MDTN": "Multiday lowest temp. (deg C)", "DATN": "Days in multiday lowest temp.",
+    "EMXT": "Month's highest temp. (deg C)", "EMNT": "Month's lowest temp. (deg C)",
+    "EMXP": "Highest daily precip. (mm)", "EMSN": "Highest daily snowfall (mm)", "EMSD": "Highest daily snow depth (mm)"}
+WEATHER_HEADERS = {
+    "01": "Fog", "02": "Heavy fog", "04": "Ice pellets or small hail", "05": "Hail", "07": "Dust, ash or sand",
+    "10": "Tornado or funnel cloud", "16": "Rain", "18": "Snow or ice crystals", "19": "Unknown precipitation",
+    "22": "Ice or freezing fog"}
+
+
+def header(code):
+    """The short header of a daily element's column (see HEADERS)."""
+    if code in HEADERS:
+        return HEADERS[code]
+    el = element(code)
+    if el is None:
+        return code
+    if el.family == "count":
+        what = WEATHER_HEADERS.get(code[2:], WEATHER_TYPES.get(code[2:], "Weather type " + code[2:]))
+        return what + (", vicinity" if code.startswith("WV") else "")
+    if code[:2] in ("SN", "SX") and code not in ELEMENTS:
+        return "Soil {}, {}, {} (deg C)".format("lowest" if code[:2] == "SN" else "highest",
+                                                SOIL_COVER[code[2]].replace(" ground", "").replace(" cover", ""),
+                                                SOIL_DEPTH[code[3]])
+    return el.alias
+
+
+def month_header(code, alias):
+    """The short header of a monthly column, whose full words are ``alias`` (month_codes)."""
+    if code == "SNWD_Mis":
+        return "Days with no snow depth"
+    if code.endswith("_Mis"):
+        return "Days missing: " + code[:-4]
+    if code.endswith("_Acc"):
+        return "Days in multiday totals: " + code[:-4]
+    el = element(code)
+    if el is None or el.family == "none":
+        return HEADERS.get(code, alias)
+    if el.family == "count":
+        return "Days with: " + header(code)
+    if el.family == "dir":
+        return header(code)
+    if el.family in ("tmax", "tmin"):
+        return "Mean daily {} (deg C)".format("highest" if el.family == "tmax" else "lowest")
+    if el.family == "total":
+        return "Total: " + header(code)
+    if el.family in ("mean", "mdir"):
+        return header(code) if header(code).startswith("Mean ") else "Mean: " + header(code)
+    return header(code)
+
+
 # the months' statistics that GSOM names, and what they are of
 MONTH_EXTREMES = {"TMAX": ("EMXT", "Highest temperature of the month"),
                   "TMIN": ("EMNT", "Lowest temperature of the month"),
@@ -432,6 +510,22 @@ _HV = [
                  {"MW": "manual", "AU": "automated (ASOS/AWOS)", "AW": "automated"}[s], i))
      for s in ("MW", "AU", "AW") for i in range(1, 4)]
 HOUR_VARS = collections.OrderedDict((v.column, v) for v in _HV)
+
+
+def hour_header(var):
+    """The short header of an hourly column (see HEADERS)."""
+    n = var.short[-1] if var.short[-1].isdigit() else var.short[-4:-3]
+    if var.short.startswith("WX_"):
+        return "Weather, {} {} (code)".format(
+            {"MW": "manual", "AU": "ASOS/AWOS", "AW": "automated"}[var.short[3:5]], n)
+    if var.short.startswith("LAYER") or var.short.startswith("SUMM"):
+        what = "Cloud layer" if var.short.startswith("LAYER") else "Sky summation"
+        return "{} {} {}".format(what, n, "base (m, coded)" if var.short.endswith("_HT") else "cover code")
+    return {"WDIR": "Wind direction (deg)", "CEIL": "Ceiling height and code", "SKY": "Sky condition codes",
+            "SKY_HT": "Sky base heights (m, coded)", "P3HR": "Pressure change, 3 hours (hPa)"}.get(
+                var.short, var.alias.replace("of the last ", ", ").replace(" ,", ",").replace("degrees C", "deg C"))
+
+
 TOTAL_HOURS = (6, 12, 24)            # the synoptic totals a day of precipitation can be made of
 
 
@@ -715,11 +809,11 @@ def check_folder(path):
 
 
 # Jeff, 7 December 2026: a run into the default folder says that any folder may be chosen, and that people who
-# share a network drive should share one folder, so that the station lists are downloaded once for all of them
+# share a network drive should share one folder, so that one download of the station lists serves all of them
 ANY_FOLDER = ("Any folder can be given in its place, and the tool remembers it for every project. Where several "
               "people use this tool and share a network drive, it is best that all of them give the same folder on "
-              "that drive: a file one of them has downloaded, NOAA's station lists (about {} MB) among them, is "
-              "then not downloaded again by the others.".format(CATALOG_MB))
+              "that drive: a file one of them has downloaded, NOAA's station lists (about {} MB) among them, then "
+              "serves the others too, until NOAA has a newer copy.".format(CATALOG_MB))
 
 
 def folder_notes(how, folder, lost=None):
@@ -1292,20 +1386,40 @@ class Plan(object):
         return len(self.daily) + len(self.hourly)
 
     def estimate_bytes(self, folder=None):
-        """A rough size of what the run would download (files already kept count nothing)."""
-        total = 0
+        """The most the run would download, roughly (see download_sizes)."""
+        s = self.download_sizes(folder)
+        return s.new_bytes + s.kept_bytes
+
+    def download_sizes(self, folder=None):
+        """What the run may download: files that are not in the folder (their sizes estimated), and kept files old
+        enough to be checked against NOAA's copy, which are fetched again whole when NOAA's is newer (their sizes
+        as kept). A kept file checked a short time ago is used as it is, and counts nothing. Until 15 December 2026
+        no kept file was counted, although NOAA gives every daily file a new date with each update, so that all of
+        them are fetched again (Jeff's run of that day: 18 of 18)."""
+        new_files = new_bytes = kept_files = kept_bytes = 0
+        now = time.time()
+        wanted = []
         for st in self.daily:
-            if folder and os.path.isfile(daily_path(folder, st.id)):
-                continue
             a, b = st.years
-            if a is not None:
-                total += (b - a + 1) * 365 * BYTES_PER_DAY
+            row = BYTES_PER_DAY + BYTES_PER_ELEMENT * len(st.elements)
+            wanted.append((daily_path(folder, st.id) if folder else None,
+                           (b - a + 1) * 365 * row if a is not None else 0))
         for st, years in self.hourly_years():
             for y in years:
-                if folder and os.path.isfile(hourly_path(folder, st.id, y)):
-                    continue
-                total += BYTES_PER_RECORD * self._records(st, y)
-        return total
+                wanted.append((hourly_path(folder, st.id, y) if folder else None,
+                               BYTES_PER_RECORD * self._records(st, y)))
+        for path, size in wanted:
+            try:
+                kept = os.stat(path) if path else None
+            except OSError:
+                kept = None
+            if kept is None:
+                new_files += 1
+                new_bytes += size
+            elif now - kept.st_mtime >= CHECK_AFTER_HOURS * 3600.0:
+                kept_files += 1
+                kept_bytes += kept.st_size
+        return DownloadSizes(new_files, int(new_bytes), kept_files, int(kept_bytes))
 
     def _records(self, st, year):
         counts = st.months.get(year)
@@ -1326,6 +1440,25 @@ class Plan(object):
             last = t.daily.years[1] or y0
             out.append((t.hourly, list(range(max(y0, last), y1 + 1))))
         return out
+
+
+DownloadSizes = collections.namedtuple("DownloadSizes", "new_files new_bytes kept_files kept_bytes")
+
+
+def download_words(s):
+    """One sentence on what a run may download, for the report and for the window's second tab."""
+    def files(n, what):
+        return "{} {}file{}".format(n0(n), what, "" if n == 1 else "s")
+    if not s.new_files and not s.kept_files:
+        return "Nothing to download: the files needed are in the folder, checked less than a day ago."
+    new = "about {} for {} not in the folder yet".format(G.size_words(s.new_bytes), files(s.new_files, ""))
+    kept = ("{} for {}, which {} compared with NOAA's and downloaded again where NOAA's is newer".format(
+        G.size_words(s.kept_bytes), files(s.kept_files, "kept "), "is" if s.kept_files == 1 else "are"))
+    if not s.kept_files:
+        return "To download: {}.".format(new)
+    if not s.new_files:
+        return "To download: up to {}.".format(kept)
+    return "To download: up to about {}. That is {}, and {}.".format(G.size_words(s.new_bytes + s.kept_bytes), new, kept)
 
 
 def plan(cat, area, step, date_from, date_to, ids=None):
@@ -1401,6 +1534,22 @@ def plan_neighbors(p):
     return {key: (stations[other], km) for key, (other, km) in near.items()}
 
 
+def code_definitions(step, listed):
+    """What the codes of the window's Elements column mean, for its "What the codes mean" button (Jeff, 15 December
+    2026): code, label, units, and whether a station of the list has it (``listed``: the codes they have). Every
+    named GHCN-Daily element, and those of the patterned ones (soil temperatures, weather types) that are in the
+    list. For an hourly table, whose records have no such codes in NOAA's inventory, the table's own columns."""
+    if step == STEP_HOURLY:
+        return [{"code": v.short, "label": v.label, "units": v.units, "listed": True} for v in HOUR_VARS.values()]
+    listed = set(listed)
+    rows = []
+    for code in element_order(set(ELEMENTS) | listed):
+        e = element(code)
+        rows.append({"code": code, "label": e.label if e is not None else "not described by this tool",
+                     "units": e.units if e is not None else "", "listed": code in listed})
+    return rows
+
+
 def plan_listing(p, cat):
     """The plan as plain data for the window (a JSON file): every station; for a daily station whose days can go
     on in the hourly reports of the same ID, those reports' years (``hourly``); the left-out records; and for
@@ -1428,10 +1577,12 @@ def plan_listing(p, cat):
     return {"step": p.step, "date_from": p.d0.isoformat(), "date_to": p.d1.isoformat(),
             "hourly_inventory_ends": "{}-{:02d}".format(*p.inventory_end) if p.inventory_end else None,
             "stations": rows,
+            "codes": code_definitions(p.step, [c for r in rows for c in r["elements"]]),
             "near_km": NEAR_KM,
             "near_count": sum(1 for r in rows if r["near_id"]),
             "left_out": [dict(h.as_dict(), why=why) for h, why in p.left_out],
-            "estimate_bytes": p.estimate_bytes(cat.folder)}
+            "estimate_bytes": p.estimate_bytes(cat.folder),
+            "download_words": download_words(p.download_sizes(cat.folder))}
 
 
 # ---------------------------------------------------------------------------
@@ -1564,8 +1715,12 @@ class HourStore(object):
     direction of their own report; the synoptic precipitation totals by the hour they end; the precipitation of
     each clock hour."""
 
-    def __init__(self, sid):
+    def __init__(self, sid, counted=None):
+        """``counted``: (first, after the last) minute of the days the run takes from this record. Only the values
+        in them are counted as failed or left out: a file holds a whole year, of which a run may use four days
+        (Jeff's report of 15 December 2026 counted the year). None counts all."""
         self.id = sid
+        self.counted = counted
         self.hour = collections.defaultdict(dict)        # column -> {hour key: value}
         self.kept = collections.defaultdict(dict)        # hour key -> {short: value} of failed values kept
         self.reports = collections.defaultdict(list)     # column -> [(minute, value)] of passing reports
@@ -1638,6 +1793,7 @@ class HourStore(object):
 
         totals = {"precipitation_6_hour": 6, "precipitation_12_hour": 12, "precipitation_24_hour": 24}
         file_gusts = []
+        count_lo, count_hi = self.counted or (-math.inf, math.inf)
         for col, var in HOUR_VARS.items():
             if col not in want_set or col in ("wind_direction", "wind_speed"):
                 continue
@@ -1655,7 +1811,8 @@ class HourStore(object):
                 if v is None or v == "":
                     continue
                 if kinds is not None and str(kinds[j] or "").strip() in NOT_HOURLY_TOTALS:
-                    self.not_totals += 1                 # not an hour's total: not in the table, not in a day
+                    if count_lo <= minutes[i] < count_hi:
+                        self.not_totals += 1             # not an hour's total: not in the table, not in a day
                     continue
                 if var.kind == "num":
                     v = _num(v)
@@ -1668,7 +1825,8 @@ class HourStore(object):
                 m = minutes[i]
                 h = m // 60
                 if failed(qcs[j], srcs[j]):
-                    self.failed[col] += 1
+                    if count_lo <= m < count_hi:
+                        self.failed[col] += 1
                     if keep_flagged:
                         self.kept[h][var.short] = v
                     continue
@@ -1705,10 +1863,11 @@ class HourStore(object):
                 code = (str(dm[j] or "").strip() or str(sm[j] or "").strip())[:1]
                 s_bad = s is not None and failed(sq[j], ss[j])
                 d_bad = d is not None and failed(dq[j], ds[j])
-                if s_bad:
-                    self.failed["wind_speed"] += 1
-                if d_bad:
-                    self.failed["wind_direction"] += 1
+                if count_lo <= m < count_hi:
+                    if s_bad:
+                        self.failed["wind_speed"] += 1
+                    if d_bad:
+                        self.failed["wind_direction"] += 1
                 calm = code == "C" or (s == 0.0 and (d is None or d in (0.0, 999.0)))
                 variable = code == "V"
                 # a direction is 0 to 360 degrees; 999 is none, and NOAA's files hold a few numbers that are
@@ -2253,15 +2412,17 @@ class Result(object):
         return u
 
 
-def _store_for(service, folder, st, years, result, keep_flagged, cancelled):
-    """A HourStore of an hourly record's year files (fetched or kept)."""
-    store = HourStore(st.id)
-    this_year = datetime.date.today().year
+def _store_for(service, folder, st, years, result, keep_flagged, cancelled, d0, d1, offset):
+    """A HourStore of an hourly record's year files (fetched or kept), for the days d0 to d1 on a clock ``offset``
+    hours ahead of UTC. NOAA is asked about every kept file that is not new, whatever its year: it replaces the
+    files of years long past too (Topeka's of 2015 in July 2026). Until 15 December 2026 the files from before
+    last year were never asked about."""
+    store = HourStore(st.id, ((day_ordinal(d0) * 24 - offset) * 60, ((day_ordinal(d1) + 1) * 24 - offset) * 60))
     for y in years:
         if cancelled is not None and cancelled():
             raise Cancelled()
         path = ensure_file(service, hourly_url(st.id, y), hourly_path(folder, st.id, y), result.downloads,
-                           check=y >= this_year - 1, cancelled=cancelled)
+                           cancelled=cancelled)
         if path is None:
             continue
         try:
@@ -2289,7 +2450,7 @@ def _hours_days(service, folder, st, d0, d1, result, clock, cancelled, same_id=N
     first = d0 - datetime.timedelta(days=2)
     last = d1 + datetime.timedelta(days=1)
     years = list(range(first.year, last.year + 1))
-    store = _store_for(service, folder, st, years, result, False, cancelled)
+    store = _store_for(service, folder, st, years, result, False, cancelled, d0, d1, offset)
     u = result.use(at, offset)
     if same_id is None:
         u.data_ends = store.last_day_utc
@@ -2369,7 +2530,7 @@ def _collect(result, folder, service, say, progress, cancelled, version, downloa
             first = p.d0 - datetime.timedelta(days=1)
             last = p.d1 + datetime.timedelta(days=1)
             store = _store_for(service, folder, st, range(first.year, last.year + 1), result, keep_flagged,
-                               cancelled)
+                               cancelled, p.d0, p.d1, offset)
             u = result.use(st, offset)
             u.data_ends = store.last_day_utc
             if store.files == 0:
@@ -2616,7 +2777,7 @@ def _table_fields(result):
               "kept them)."]]
         for var in HOUR_VARS.values():
             if var.short in result.codes:
-                f.append([var.short, "DOUBLE" if var.kind == "num" else "TEXT", var.alias,
+                f.append([var.short, "DOUBLE" if var.kind == "num" else "TEXT", hour_header(var),
                           None if var.kind == "num" else 60,
                           "{}: the last report of the clock hour that holds it (GHCNh column {}).{}".format(
                               var.alias, var.column,
@@ -2635,7 +2796,7 @@ def _table_fields(result):
         for code, alias in month_codes(result.codes):
             kind = "SHORT" if (code.endswith("_Mis") or code.endswith("_Acc")
                                or code[:2] in ("WT", "WV")) else "DOUBLE"
-            f.append([code, kind, alias, None, alias + ". " + _month_rule(code)])
+            f.append([code, kind, month_header(code, alias), None, alias + ". " + _month_rule(code)])
         return f
     f = [["Station_ID", "TEXT", "Station or record ID", 11, STATION_FIELDS[0][4]],
          ["Day", "DATE", "Day", None,
@@ -2669,7 +2830,7 @@ def _table_fields(result):
             continue
         kind = "SHORT" if (el.family == "count" or code.startswith("DA") or code in ("DWPR", "FMTM", "PGTM")) \
             else "DOUBLE"
-        f.append([code, kind, el.alias, None, _day_definition(code, el)])
+        f.append([code, kind, header(code), None, _day_definition(code, el)])
     return f
 
 
@@ -3393,12 +3554,11 @@ def _run_phases(out_stations, out_table, layer, distance_m, extent, station_ids,
     if not p.stations:
         raise StationError("No station in {} has data from {} to {}.".format(words, p.d0, p.d1))
     if max_download_gb is not None and estimate > float(max_download_gb) * 1e9:
-        raise StationError("The run would download about {} ({} stations), more than the most allowed ({} GB). "
-                           "Choose a smaller area or a shorter span, or allow more.".format(
-                               G.size_words(estimate), p.stations, max_download_gb))
-    if estimate:
-        say("About {} to download (files already in {} are used as they are).".format(G.size_words(estimate),
-                                                                                    folder))
+        raise StationError("The run could download up to about {} ({} stations), more than the most allowed ({} GB). "
+                           "Choose a smaller area or a shorter span, or allow more. {}".format(
+                               G.size_words(estimate), p.stations, max_download_gb,
+                               download_words(p.download_sizes(folder))))
+    say(download_words(p.download_sizes(folder)))
     result = None
     made_out = []
     _mh.phase_advance()

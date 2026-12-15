@@ -92,12 +92,27 @@ namespace WildlifeTools.OnlineData.Stations
         public event PropertyChangedEventHandler PropertyChanged;
     }
 
+    /// <summary>What one code of the Elements column means, in the words
+    /// of the geoprocessing tool (its list file carries them, so the
+    /// window keeps no second copy).</summary>
+    public sealed class ElementCode
+    {
+        public string Code { get; set; }
+        public string Meaning { get; set; }
+        public string Units { get; set; }
+        /// <summary>Whether a station of the list has it.</summary>
+        public bool Listed { get; set; }
+    }
+
     /// <summary>What the tool's list file holds.</summary>
     internal sealed class StationListing
     {
         internal List<StationRow> Rows { get; } = new List<StationRow>();
+        internal List<ElementCode> Codes { get; } = new List<ElementCode>();
         internal List<string> LeftOut { get; } = new List<string>();
-        internal long EstimateBytes { get; set; }
+        /// <summary>What a run for the whole list may download, in the
+        /// tool's own sentence.</summary>
+        internal string DownloadWords { get; set; } = "";
         internal string InventoryEnds { get; set; }
         internal string From { get; set; }
         internal string To { get; set; }
@@ -117,8 +132,7 @@ namespace WildlifeTools.OnlineData.Stations
             var listing = new StationListing();
             using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(path));
             JsonElement root = doc.RootElement;
-            listing.EstimateBytes = root.TryGetProperty("estimate_bytes", out JsonElement e) && e.ValueKind == JsonValueKind.Number
-                ? e.GetInt64() : 0;
+            listing.DownloadWords = Text(root, "download_words");
             listing.InventoryEnds = Text(root, "hourly_inventory_ends");
             listing.From = Text(root, "date_from");
             listing.To = Text(root, "date_to");
@@ -131,6 +145,19 @@ namespace WildlifeTools.OnlineData.Stations
                 foreach (JsonElement s in stations.EnumerateArray())
                 {
                     listing.Rows.Add(RowOf(s));
+                }
+            }
+            if (root.TryGetProperty("codes", out JsonElement codes) && codes.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement c in codes.EnumerateArray())
+                {
+                    listing.Codes.Add(new ElementCode
+                    {
+                        Code = Text(c, "code"),
+                        Meaning = Text(c, "label"),
+                        Units = Text(c, "units"),
+                        Listed = c.TryGetProperty("listed", out JsonElement on) && on.ValueKind == JsonValueKind.True,
+                    });
                 }
             }
             if (root.TryGetProperty("left_out", out JsonElement left) && left.ValueKind == JsonValueKind.Array)
@@ -416,6 +443,56 @@ namespace WildlifeTools.OnlineData.Stations
             return null;
         }
 
+        /// <summary>The folder a run uses when none is given, and what
+        /// there is to say about it.</summary>
+        internal sealed class FolderChoice
+        {
+            internal string Folder { get; set; }
+            /// <summary>The remembered folder that cannot be found, when
+            /// the default folder stands in for it; else null.</summary>
+            internal string Lost { get; set; }
+            /// <summary>The remembered folder is gone, and is made again
+            /// in the same place.</summary>
+            internal bool Remade { get; set; }
+        }
+
+        /// <summary>The folder of downloaded files the tool would use now:
+        /// weather_stations.choose_folder with nothing given, step for
+        /// step. The remembered folder; the same place again when only the
+        /// folder itself is gone; Weather_Station_downloads in the Windows
+        /// user folder when nothing is remembered, or when the remembered
+        /// folder's drive cannot be found.</summary>
+        internal static FolderChoice FolderInUse()
+        {
+            string home = Environment.GetEnvironmentVariable("USERPROFILE");
+            if (string.IsNullOrEmpty(home))
+            {
+                home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            }
+            string standard = Path.Combine(home, "Weather_Station_downloads");
+            string kept = RememberedFolder();
+            if (string.IsNullOrEmpty(kept) || SameFolder(kept, standard))
+            {
+                return new FolderChoice { Folder = standard };
+            }
+            if (Directory.Exists(kept))
+            {
+                return new FolderChoice { Folder = kept };
+            }
+            string above = Path.GetDirectoryName(kept.TrimEnd('\\', '/'));
+            if (!string.IsNullOrEmpty(above) && Directory.Exists(above))
+            {
+                return new FolderChoice { Folder = kept, Remade = true };
+            }
+            return new FolderChoice { Folder = standard, Lost = kept };
+        }
+
+        internal static bool SameFolder(string a, string b)
+        {
+            string Plain(string p) => (p ?? "").Trim().Trim('"').Trim().Replace('/', '\\').TrimEnd('\\');
+            return Plain(a).Length > 0 && string.Equals(Plain(a), Plain(b), StringComparison.OrdinalIgnoreCase);
+        }
+
         /// <summary>Where the folder dialog opens: the folder now in the box
         /// when it is there, else the nearest folder above it that is, else
         /// the folder the tool remembers, else null (Windows chooses).</summary>
@@ -445,12 +522,31 @@ namespace WildlifeTools.OnlineData.Stations
             return null;
         }
 
-        /// <summary>A name in the geodatabase that no dataset has yet:
-        /// stem, stem_2, stem_3 ... (on the worker thread).</summary>
-        internal static Task<string> FreeNameAsync(string gdb, string stem)
+        /// <summary>The open project's file, or "".</summary>
+        internal static string ProjectPath()
+        {
+            try
+            {
+                return Project.Current?.URI ?? "";
+            }
+            catch (Exception)
+            {
+                return "";
+            }
+        }
+
+        /// <summary>A name in the geodatabase or folder that no dataset has
+        /// yet: stem, stem_2, stem_3 ... (on the worker thread).</summary>
+        internal static Task<string> FreeNameAsync(StationOutputs.Place place, string stem)
         {
             return QueuedTask.Run(() =>
             {
+                string gdb = StationOutputs.GeodatabaseOf(place.Container);
+                if (gdb == null)
+                {
+                    return StationOutputs.FreeName(place, stem,
+                        n => File.Exists(Path.Combine(place.Container, n + place.Extension)));
+                }
                 var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 try
                 {
@@ -469,12 +565,7 @@ namespace WildlifeTools.OnlineData.Stations
                 {
                     // a geodatabase that cannot be opened: the name is offered as it is
                 }
-                string name = stem;
-                for (int i = 2; taken.Contains(name); i++)
-                {
-                    name = stem + "_" + i.ToString(CultureInfo.InvariantCulture);
-                }
-                return Path.Combine(gdb, name);
+                return StationOutputs.FreeName(place, stem, taken.Contains);
             });
         }
     }
