@@ -121,6 +121,15 @@
     <Border x:Name="CardBorder" CornerRadius="11"
             Background="{StaticResource ParchmentBrush}">
       <Grid>
+        <!-- Three rows. On a screen too short for the whole card (a laptop)
+             only the middle one scrolls: the title, the close button and the
+             row of buttons at the bottom always stay in view. -->
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto" />
+          <RowDefinition Height="*" />
+          <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
         <!-- Close button -->
         <Button Content="&#x2715;" Click="OnClose" Cursor="Hand"
                 HorizontalAlignment="Right" VerticalAlignment="Top"
@@ -128,15 +137,8 @@
                 Foreground="{StaticResource GreenBrush}" Background="Transparent"
                 BorderThickness="0" ToolTip="Close" />
 
-        <!-- Focusable="False" matters: a ScrollViewer that can take focus marks
-             MouseLeftButtonDown handled when it does, and the drag handler on
-             the outer Border would never see the press (the card could not be
-             dragged, Jeff 2026-10-13). -->
-        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
-                      Focusable="False" Padding="0" Margin="0,0,0,0">
-        <StackPanel Margin="34,22,34,18">
           <!-- Title block: the logo at the left, the name at the right. -->
-          <Grid>
+          <Grid Grid.Row="0" Margin="34,22,34,0">
             <Grid.ColumnDefinitions>
               <ColumnDefinition Width="Auto" />
               <ColumnDefinition Width="22" />
@@ -157,9 +159,32 @@
             </StackPanel>
           </Grid>
 
+        <!-- Focusable="False" matters: a ScrollViewer that can take focus marks
+             MouseLeftButtonDown handled when it does, and the drag handler on
+             the outer Border would never see the press (the card could not be
+             dragged, Jeff 2026-10-13). -->
+        <ScrollViewer x:Name="CardScroller" Grid.Row="1" Margin="0,16,8,0" Padding="0"
+                      VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                      Focusable="False">
+        <StackPanel>
+          <!-- The scroll bar, when there is one, takes its 17 units from the
+               margin at the right, so the text stays as wide as the title and
+               the buttons. -->
+          <StackPanel.Style>
+            <Style TargetType="StackPanel">
+              <Setter Property="Margin" Value="34,0,26,0" />
+              <Style.Triggers>
+                <DataTrigger Binding="{Binding ComputedVerticalScrollBarVisibility, ElementName=CardScroller}"
+                             Value="Visible">
+                  <Setter Property="Margin" Value="34,0,9,0" />
+                </DataTrigger>
+              </Style.Triggers>
+            </Style>
+          </StackPanel.Style>
+
           <!-- Version, build date, and whether a newer version exists. -->
           <Border Background="{StaticResource ParchmentDeepBrush}" CornerRadius="6"
-                  Padding="14,9,14,10" Margin="0,16,0,14">
+                  Padding="14,9,14,10" Margin="0,0,0,14">
             <Grid>
               <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
@@ -233,8 +258,23 @@
             </TextBlock>
           </Border>
 
-          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right"
-                      Margin="0,16,0,0">
+        </StackPanel>
+        </ScrollViewer>
+
+        <!-- A thin rule above the buttons while the text scrolls under them. -->
+        <Border Grid.Row="2" BorderThickness="0,1,0,0" Padding="34,15,34,18">
+          <Border.Style>
+            <Style TargetType="Border">
+              <Setter Property="BorderBrush" Value="Transparent" />
+              <Style.Triggers>
+                <DataTrigger Binding="{Binding ComputedVerticalScrollBarVisibility, ElementName=CardScroller}"
+                             Value="Visible">
+                  <Setter Property="BorderBrush" Value="#D8D1BC" />
+                </DataTrigger>
+              </Style.Triggers>
+            </Style>
+          </Border.Style>
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
             <Button Content="Tool Reference" Click="OnToolReference"
                     Style="{StaticResource LinkButton}"
                     ToolTip="Open the Tool Reference on the Jenness Enterprises web site: every tool, its help page and the download." />
@@ -250,8 +290,7 @@
             <Button Content="Close" Click="OnClose"
                     Style="{StaticResource QuietButton}" />
           </StackPanel>
-        </StackPanel>
-        </ScrollViewer>
+        </Border>
       </Grid>
     </Border>
   </Border>

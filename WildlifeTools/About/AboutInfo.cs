@@ -91,13 +91,11 @@ namespace WildlifeTools.About
             + "geoprocessing tools run from the Geoprocessing pane, ModelBuilder "
             + "and Python alike. All tools that generate data also generate "
             + "extensive metadata defining the dataset itself, parameters set by "
-            + "the user, attribute field definitions and more. Building the "
-            + "add-in took me roughly 800 hours, "
-            + "and I began with the research already read and most of the "
-            + "algorithms already written for the earlier ArcView and ArcMap "
-            + "versions of these tools; an organization setting out to build the "
-            + "same set in-house should expect to spend at least that long. What "
-            + "you have is that work, finished, tested and ready to use.";
+            + "the user, attribute field definitions and more. This is a fully "
+            + "functional, professional toolset: what you download is finished, "
+            + "tested and ready to use. I am also continually expanding its "
+            + "functionality, with new tools and with new capabilities for the "
+            + "tools already in it.";
 
         public const string Para3Lead = "Why give it away?";
 
