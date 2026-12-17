@@ -2764,9 +2764,11 @@ STATION_FIELDS = [
     ("Network", "TEXT", "Network", 50,
      "The numbering system of the ID's third character, as GHCN-Daily's readme defines it."),
     ("Hours_From", "DATE", "First day built from hourly reports", None,
-     "For a GHCN-Daily station whose daily record stops before the run's last day: the first of its days that "
-     "was built from the hourly reports NOAA files under the same ID (GHCNh). Empty when all of its rows came "
-     "from GHCN-Daily. Empty too for an hourly record, whose days are all built from its reports."),
+     "The first day that the tool built from hourly reports (GHCNh) because the station's daily record "
+     "(GHCN-Daily) had already stopped. For example, if you ask for data through December 10 and the daily "
+     "record stops on December 6, the tool builds December 7 to 10 from the hourly reports NOAA holds under the "
+     "same station ID, and Hours_From is December 7. Empty when all of the station's data came from GHCN-Daily. "
+     "Also empty for a GHCNh hourly record, because the tool takes nothing for it from GHCN-Daily."),
     ("Hourly_km", "DOUBLE", "Distance between NOAA's two locations of the ID (km)", None,
      "For a station that has a value in Hours_From: the distance between the place GHCN-Daily's station list "
      "gives for the ID (this point) and the place GHCNh's list gives for it, in kilometers."),
@@ -2778,8 +2780,13 @@ STATION_FIELDS = [
     ("Near_km", "DOUBLE", "Distance to that record (km)", None,
      "The distance to the record that Near_ID names, in kilometers."),
     ("UTC_Offset", "SHORT", "Day clock (hours ahead of UTC)", None,
-     "The hours the record's days (or local times) are ahead of UTC: local standard time from its longitude, "
-     "15 degrees to the hour, or 0 for UTC."),
+     "The hours that the tool's local standard time for this station is ahead of UTC (a negative number is "
+     "behind UTC). It is an estimate made from the station's longitude: one hour for every 15 degrees, to the "
+     "nearest whole hour, with no daylight saving time. NOAA's files do not give a station's time zone, and the "
+     "tool does not use a map of time zones, because the zones kept in practice follow political boundaries, some "
+     "are a half hour off, and they change over time. So the number can differ from the official time at the "
+     "station. It applies to days built from hourly reports and to the local times of an hourly table; days from "
+     "GHCN-Daily are the station's own observation days. 0 for every station when you choose UTC."),
     ("First_Row", "DATE", "First time step written", None, "The first day, month or hour of the record's rows."),
     ("Last_Row", "DATE", "Last time step written", None, "The last day, month or hour of the record's rows."),
     ("Rows", "LONG", "Rows written", None, "The number of rows of this record in the table."),
@@ -2802,8 +2809,9 @@ def _table_fields(result):
               "The UTC clock hour (in a dBASE table only the date is kept: see Hour_UTC)."],
              ["Hour_UTC", "SHORT", "Hour of the day (UTC)", None, "0 to 23."],
              ["Time_Local", "DATE", "Hour (local standard time)", None,
-              "The same hour in local standard time worked out from the record's longitude (15 degrees to the "
-              "hour; no daylight saving), or UTC when the run's day clock is UTC."],
+              "The same hour in local standard time estimated from the record's longitude (one hour for every 15 "
+              "degrees; no daylight saving time, and no map of time zones, so it can differ from the official time "
+              "there), or UTC when the run's day clock is UTC."],
              ["Hour_Local", "SHORT", "Hour of the day (local)", None, "0 to 23."],
              ["Wind_Code", "TEXT", "Wind code", 10,
               "calm or variable when the hour's last wind report said so (then WDIR is empty)."],
