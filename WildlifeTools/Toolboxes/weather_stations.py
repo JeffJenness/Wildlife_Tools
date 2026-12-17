@@ -76,7 +76,10 @@ THE RULES (each one Jeff's decision of 6 December 2026, recorded in the memory n
     Description Document v1.0.2, 19 February 2020): flagged values are left out; temperature-like values are
     missing when more than 5 days, or more than 3 days in a row, are missing; totals when more than 5 days
     are missing or an accumulation runs over more than 5 days; accumulations that cross a month's edge are
-    left out.
+    left out. A highest or lowest temperature read for several days together (MDTX, MDTN; only Australian
+    stations have them) counts as the value of one day, the others missing, and is left out when its days reach
+    back past the month's first day. TAVG is made of the month's means before they are rounded (Jeff, 16 December
+    2026: "Fix both"; compared that day with NOAA's own monthly files).
   * Values that fail NOAA's quality checks are left out and counted; a run can keep them in the daily or
     hourly table, marked, though the months still leave them out.
 """
@@ -2104,6 +2107,14 @@ def hour_rows(store, series, d0, d1, offset):
 # ---------------------------------------------------------------------------
 _ACCUMULATIONS = {"PRCP": ("MDPR", "DAPR"), "SNOW": ("MDSF", "DASF"), "EVAP": ("MDEV", "DAEV"),
                   "WDMV": ("MDWM", "DAWM")}
+# the highest and the lowest temperature of several days together, and the number of those days
+_MULTIDAY_TEMPERATURES = {"TMAX": ("MDTX", "DATX"), "TMIN": ("MDTN", "DATN")}
+
+
+def _month_elements(codes):
+    """The daily element codes the months are made of: ``codes``, and TMAX or TMIN also where the only readings
+    are of several days together."""
+    return set(codes) | set(c for c, (md, _da) in _MULTIDAY_TEMPERATURES.items() if md in codes)
 
 
 class MonthRow(object):
@@ -2145,12 +2156,28 @@ def month_from_days(series, rows, year, month, codes):
 
     def temp_rule(code):
         vals = [value(d, code) for d in days]
+        inside = set()
+        md, da = _MULTIDAY_TEMPERATURES.get(code, (None, None))
+        if md:
+            # GSOM: a temperature read for several days together is the value of one day, the day it is filed
+            # under; the other days stay missing. One that reaches back past the month's first day is left out.
+            # The days of such a reading do not count toward the 3 days in a row (not in GSOM's document: seen in
+            # NOAA's monthly files on 16 December 2026, where a reading of 5 days leaves the month its value).
+            # Compared with those files that day, 32 stations: 85,535 values equal, none different, 15 that NOAA
+            # gives and this rule does not, all in 6 months of TMAX with 4 or more other days in a row missing:
+            # there NOAA departs from its own written rule (its TMIN does not), and the written rule is kept.
+            for i, d in enumerate(days):
+                v, n = value(d, md), value(d, da)
+                if vals[i] is None and v is not None and n and i - int(n) + 1 >= 0:
+                    vals[i] = v
+                    inside.update(range(i - int(n) + 1, i))
         missing = [v is None and not (d in rows and code in rows[d].quiet) for d, v in zip(days, vals)]
         n = sum(missing)
-        ok = n <= 5 and _longest_run(missing) <= 3
+        ok = n <= 5 and _longest_run([m and i not in inside for i, m in enumerate(missing)]) <= 3
         return [v for v in vals if v is not None], n, ok
 
-    for code in codes:
+    means = {}                           # not rounded: TAVG is made of these
+    for code in _month_elements(codes):
         el = element(code)
         if el is None:
             continue
@@ -2162,7 +2189,8 @@ def month_from_days(series, rows, year, month, codes):
                 if fam == "sunshine":
                     out.values[code] = round(sum(vals), 1)
                 else:
-                    out.values[code] = round(sum(vals) / len(vals), 2)
+                    means[code] = sum(vals) / len(vals)
+                    out.values[code] = _half_up(means[code])
                 if fam == "tmax":
                     out.values["EMXT"] = max(vals)
                 elif fam == "tmin":
@@ -2209,9 +2237,15 @@ def month_from_days(series, rows, year, month, codes):
                 ext = MONTH_EXTREMES.get(code)
                 if ext:
                     out.values[ext[0]] = top
-    if "TMAX" in out.values and "TMIN" in out.values:
-        out.values["TAVG"] = round((out.values["TMAX"] + out.values["TMIN"]) / 2.0, 2)
+    if "TMAX" in means and "TMIN" in means:
+        out.values["TAVG"] = _half_up((means["TMAX"] + means["TMIN"]) / 2.0)
     return out
+
+
+def _half_up(v):
+    """A month's mean to hundredths as NOAA's monthly files have it: an exact half goes away from zero (Python's
+    round takes it to the even digit, or wherever the binary fraction falls)."""
+    return math.copysign(math.floor(abs(v) * 100.0 + 0.5 + 1e-7) / 100.0, v) + 0.0
 
 
 def _gsom_total(code, days, value):
@@ -2255,6 +2289,7 @@ def _gsom_total(code, days, value):
 
 def month_codes(codes):
     """The monthly table's columns made of the daily element codes: (code, alias) pairs in order."""
+    codes = _month_elements(codes)
     out = []
     for code in element_order(codes):
         el = element(code)
@@ -2841,9 +2876,13 @@ def _month_rule(code):
         return "Days missing count also the days whose values failed NOAA's checks (GSOM)."
     if code.endswith("_Acc"):
         return "A multiday total covers the days before it that have no daily value (GSOM)."
-    if code in ("EMXT", "EMNT", "TAVG"):
-        return ("Missing when more than 5 days, or more than 3 days in a row, of the month have no value (NOAA's "
-                "Global Summary of the Month).")
+    if code == "TAVG":
+        return ("The month's mean highest temperature (TMAX) and mean lowest temperature (TMIN), added and divided by "
+                "2. Missing when either is missing (NOAA's Global Summary of the Month).")
+    if code in ("EMXT", "EMNT", "TMAX", "TMIN"):
+        return ("Missing when more than 5 days, or more than 3 days in a row, of the month have no value. A "
+                "temperature read for several days together counts as the value of one day (NOAA's Global Summary of "
+                "the Month).")
     if code in ("EMXP", "EMSN", "EMSD") or (el is not None and el.family in ("total", "depth")):
         return ("Missing when more than 5 days of the month have no value, or a multiday total covers more than "
                 "5 days; multiday totals that reach back past the month's first day are left out (NOAA's Global "
@@ -3147,7 +3186,9 @@ def how_words(result):
                      "that failed NOAA's checks count as missing; means and extremes are missing when more than 5 "
                      "days, or more than 3 days in a row, have no value; totals when more than 5 days have none or "
                      "a multiday total covers more than 5 days; multiday totals that reach back past the month's "
-                     "first day are left out. TAVG is the mean of TMAX and TMIN, as there.")
+                     "first day are left out. A temperature read for several days together counts as the value of "
+                     "one day, the others missing. TAVG is the month's mean highest and mean lowest temperature "
+                     "added and divided by 2.")
     return words
 
 

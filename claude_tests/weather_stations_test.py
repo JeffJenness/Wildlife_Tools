@@ -539,7 +539,7 @@ check("months: a value that failed NOAA's checks counts as missing", M[10].missi
       and M[10].values.get("TMAX") == tmax_mean(10, extra_skip=(15,))[0], (M[10].values.get("TMAX"), M[10].missing))
 tmin7 = round(sum(5.0 + d.day / 10.0 for d in days_between(D(2025, 7, 1), D(2025, 7, 31))) / 31, 2)
 check("months: TAVG is the mean of TMAX and TMIN, as NOAA makes it",
-      M[7].values.get("TAVG") == round((tmax_mean(7)[0] + tmin7) / 2.0, 2) and "TAVG" not in M[6].values,
+      near(M[7].values.get("TAVG"), (tmax_mean(7)[0] + tmin7) / 2.0, 0.0101) and "TAVG" not in M[6].values,
       (M[7].values.get("TAVG"), tmax_mean(7)[0], tmin7))
 check("months: a multiday total covers the days before it", near(M[6].values.get("PRCP"), 27 * 1.0 + 6.0)
       and M[6].missing["PRCP"] == 0 and M[6].accumulated["PRCP"] == 3 and M[6].values.get("EMXP") == 1.0,
@@ -552,6 +552,51 @@ check("months: days with a weather type", M[6].values.get("WT03") == 3 and M[7].
 cols = [c for c, _a in W.month_codes(seen2)]
 check("months: the columns, in order", cols == ["TMAX", "EMXT", "TMAX_Mis", "TMIN", "EMNT", "TMIN_Mis", "TAVG", "PRCP",
                                                "EMXP", "PRCP_Mis", "PRCP_Acc", "WT03"], cols)
+
+
+def month_of(days, month=7):
+    """A month made of {day: {element: value}}."""
+    by, codes = {}, set()
+    for day, values in days.items():
+        r = W.DayRow("ASN00000001", "ASN00000001", day, W.SOURCE_DAILY)
+        r.values.update(values)
+        by[day] = r
+        codes.update(values)
+    return W.month_from_days("ASN00000001", by, 2025, month, codes), codes
+
+
+# NOAA averages the month's two means before it rounds them, and an exact half goes up
+_july = days_between(D(2025, 7, 1), D(2025, 7, 30))
+mr, _c = month_of({d: {"TMAX": 20.4 if d.day == 1 else 20.0, "TMIN": 10.5 if d.day == 1 else 10.0} for d in _july})
+check("months: TAVG is made of the means before they are rounded (20.0133, 10.0167: 15.015 = 15.02, not 15.01)",
+      mr.values["TMAX"] == 20.01 and mr.values["TMIN"] == 10.02 and mr.values["TAVG"] == 15.02, mr.values)
+check("months: an exact half goes away from zero, as in NOAA's monthly files",
+      [W._half_up(x) for x in (15.015, 15.025, 2.675, -0.125, -0.004, 0.0)] == [15.02, 15.03, 2.68, -0.13, 0.0, 0.0],
+      [W._half_up(x) for x in (15.015, 15.025, 2.675, -0.125, -0.004, 0.0)])
+# one temperature read for several days together (Australia): the value of one day, the others missing
+_week = {d: {"TMAX": 20.0, "TMIN": 10.0} for d in _july if d.day not in (12, 13, 14)}
+_week[D(2025, 7, 14)] = {"MDTX": 35.0, "DATX": 3.0, "MDTN": 2.0, "DATN": 3.0}
+mr, _c = month_of(_week)
+check("months: a temperature of 3 days together is one day's value", mr.missing["TMAX"] == 3 and mr.missing["TMIN"] == 3
+      and mr.values["TMAX"] == round((27 * 20.0 + 35.0) / 28, 2) and mr.values["EMXT"] == 35.0
+      and mr.values["EMNT"] == 2.0, (mr.values, mr.missing))
+_week = {d: {"TMAX": 20.0} for d in _july if d.day not in range(10, 15)}
+_week[D(2025, 7, 14)] = {"MDTX": 35.0, "DATX": 5.0}
+mr, _c = month_of(_week)
+check("months: the days of such a reading are not 'in a row' (5 days together: 4 missing, the month has its value)",
+      mr.missing["TMAX"] == 5 and mr.values.get("TMAX") == round((25 * 20.0 + 35.0) / 26, 2), (mr.values, mr.missing))
+_edge = {d: {"TMAX": 20.0} for d in _july if d.day > 2}
+_edge[D(2025, 7, 2)] = {"MDTX": 35.0, "DATX": 3.0}
+mr, _c = month_of(_edge)
+check("months: one that reaches back past the month's first day is left out", mr.missing["TMAX"] == 3
+      and mr.values["TMAX"] == 20.0 and mr.values["EMXT"] == 20.0, (mr.values, mr.missing))
+_edge[D(2025, 7, 2)] = {"MDTX": 35.0, "DATX": 2.0}
+mr, _c = month_of(_edge)
+check("months: one that begins on the month's first day counts", mr.missing["TMAX"] == 2 and mr.values["EMXT"] == 35.0,
+      (mr.values, mr.missing))
+mr, _c = month_of({D(2025, 7, 2): {"MDTX": 35.0, "DATX": 2.0}})
+check("months: a station with such readings only has the columns, and the days missing", mr.missing["TMAX"] == 30
+      and "TMAX" not in mr.values and "TMAX" in [c for c, _a in W.month_codes(_c)], (mr.values, mr.missing))
 # a month made of days built from hours: a whole day of wind without a gust is not a missing day
 hmonth = W.month_from_days("ZZ000000001", rows, 2025, 7, {"TMAX", "TMIN", "WSFG", "AWND", "PRCP"})
 check("months of hours: the peak gust of the month, the quiet days not missing",
