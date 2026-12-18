@@ -93,7 +93,7 @@
               <DatePicker x:Name="FirstDay" Grid.Column="1" />
               <TextBlock Grid.Column="2" VerticalAlignment="Center" Text="Last day" Margin="16,0,8,0" />
               <DatePicker x:Name="LastDay" Grid.Column="3"
-                          ToolTip="NOAA's newest days reach its files a few days after they pass, and in some countries a month or more: the run says how far the files reach." />
+                          ToolTip="NOAA's newest days reach its files a few days after they pass, and in some countries a month or more: the run's messages give the newest day that the files hold." />
             </Grid>
             <TextBlock Style="{StaticResource Head}" Text="Clock of the days built from hourly reports" Margin="0,14,0,4" />
             <RadioButton x:Name="ClockLocal" Content="Local standard time, from each station's longitude" IsChecked="True"

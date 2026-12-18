@@ -22534,8 +22534,8 @@ class WeatherStationData(object):
             elif d1 >= _dt.date.today() - _dt.timedelta(days=5):
                 P["date_to"].setWarningMessage(
                     "NOAA's newest days reach its files a few days after they "
-                    "pass (in some countries a month or more): the run says, "
-                    "country by country, how far the files reach.")
+                    "pass (in some countries a month or more): the run's messages "
+                    "give, country by country, the newest day that the files hold.")
         if not P["list_file"].valueAsText:
             for name, what in (("out_stations", "the station feature class"),
                                ("out_table", "the table of values")):
