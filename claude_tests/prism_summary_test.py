@@ -2169,11 +2169,12 @@ for cls in pyt.Toolbox().tools:
         (marked if getattr(cls, "folder_tables", False) else unmarked).append(cls.__name__)
     elif getattr(cls, "folder_tables", False):
         unmarked.append(cls.__name__ + " (marked, and writes no table)")
-check("every tool of the toolbox that writes a table carries the rule: eleven of them",
+check("every tool of the toolbox that writes a table carries the rule: twelve of them",
       not unmarked and not broke and sorted(marked) == sorted([
           "MahalanobisRaster", "MahalanobisPoints", "MahalanobisCovariance", "AspectZonalStatisticsAsTable",
           "SlopeZonalStatisticsAsTable", "WeightedSummaryStatistics", "ClassificationAccuracy",
-          "LoadBurnSeverityBundle", "SummarizePRISMData", "SummarizeERA5Data", "WeatherStationData"]),
+          "LoadBurnSeverityBundle", "SummarizePRISMData", "SummarizeERA5Data", "WeatherStationData",
+          "SummarizeWeatherStationData"]),
       (unmarked, broke, marked))
 wrong = []
 n_tables = 0

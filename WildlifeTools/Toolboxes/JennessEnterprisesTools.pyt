@@ -107,6 +107,7 @@ _HELP_PAGES = {
     "PRISMClimateData": "data-tools/prism-climate-data.html",
     "SummarizePRISMData": "ecological-analysis/summarize-prism-data-for-features.html",
     "SummarizeERA5Data": "ecological-analysis/summarize-era5-data-for-features.html",
+    "SummarizeWeatherStationData": "ecological-analysis/summarize-weather-station-data.html",
     "NAIPImagery": "data-tools/naip-imagery.html",
     "MultiSunHillshade": "cartography/multi-sun-hillshade.html",
     "NormalizeExistingHSM": "corridor-designer-tools/normalize-existing-hsm.html",
@@ -229,6 +230,7 @@ import naip_imagery  # noqa: E402
 import era5_climate  # noqa: E402
 import era5_summary  # noqa: E402
 import weather_stations  # noqa: E402
+import weather_station_summary  # noqa: E402
 import tool_metadata  # noqa: E402
 import error_report   # noqa: E402
 
@@ -1173,7 +1175,7 @@ class Toolbox(object):
                       LoadBurnSeverityBundle, PRISMClimateData,
                       SummarizePRISMData, NAIPImagery,
                       ERA5ClimateData, SummarizeERA5Data,
-                      WeatherStationData]
+                      WeatherStationData, SummarizeWeatherStationData]
 
 
 class LoCoHStandard(object):
@@ -22652,6 +22654,696 @@ class WeatherStationData(object):
         except Exception:
             importlib.reload(error_report)
             error_report.report(messages, self.label, parameters)
+
+
+@_folder_tables
+class SummarizeWeatherStationData(object):
+    """Summarize Weather Station Data for Features -- a table of the weather
+    at the stations of a run of Weather Station Data, or estimated from
+    those stations at the points of a layer. See
+    ``weather_station_summary.run``."""
+
+    def __init__(self):
+        self.label = "Summarize Weather Station Data for Features"
+        self.description = (
+            "Makes a table of weather from the station points and the table "
+            "of days or of months that the Weather Station Data tool writes. "
+            "With no points given, the table is for the stations themselves: "
+            "each station's own record, for every day or summarized by "
+            "month, season, calendar year, water year or a season of your "
+            "own, and optionally averaged across the years. With points "
+            "given, the weather is estimated at each point from the stations "
+            "near it: the nearest station alone, or the nearest stations "
+            "that have a value, weighted by distance. A temperature can be "
+            "adjusted for the difference in elevation between a station and "
+            "the point (the lapse rate). Every run that estimates also tests "
+            "itself, by estimating each station from the others, and reports "
+            "how far off those estimates were. Days are made into months by "
+            "the rules of the Weather Station Data tool, which are NOAA's; a "
+            "wind direction is a vector mean, never an average of degrees. "
+            "Counts of days at or above, or at or below, a value of your own "
+            "can be added. Missing values (Null, an empty cell or -999) are "
+            "never counted as data. Works at every license level.")
+        self.category = "Ecological Analysis Tools"
+        self.canRunInBackground = False
+
+    def getParameterInfo(self):
+        X = weather_station_summary
+        stations = arcpy.Parameter(
+            displayName="Weather stations (the station points from Weather "
+                        "Station Data; selection honored)",
+            name="in_stations", datatype="GPFeatureLayer",
+            parameterType="Required", direction="Input")
+        stations.filter.list = ["Point"]
+        table = arcpy.Parameter(
+            displayName="Table of values from the same run (its table of "
+                        "days or of months)",
+            name="in_table", datatype="GPTableView",
+            parameterType="Required", direction="Input")
+        points = arcpy.Parameter(
+            displayName="Points to estimate the weather at (empty: the "
+                        "table is for the stations themselves)",
+            name="in_points", datatype="GPFeatureLayer",
+            parameterType="Optional", direction="Input")
+        points.filter.list = ["Point"]
+        idf = arcpy.Parameter(
+            displayName="Field that names each point (the table always has "
+                        "the object ID)",
+            name="id_field", datatype="Field", parameterType="Optional",
+            direction="Input")
+        idf.parameterDependencies = [points.name]
+        idf.enabled = False
+        elements = arcpy.Parameter(
+            displayName="Elements (empty for all the table holds)",
+            name="elements", datatype="GPString", parameterType="Optional",
+            direction="Input", multiValue=True)
+        elements.filter.type = "ValueList"
+        elements.filter.list = []
+        date_from = arcpy.Parameter(
+            displayName="First day (empty for the first in the table)",
+            name="date_from", datatype="GPDate", parameterType="Optional",
+            direction="Input")
+        date_to = arcpy.Parameter(
+            displayName="Last day (empty for the last in the table)",
+            name="date_to", datatype="GPDate", parameterType="Optional",
+            direction="Input")
+        summary = arcpy.Parameter(
+            displayName="Summarize by", name="summarize_by",
+            datatype="GPString", parameterType="Required", direction="Input")
+        summary.filter.type = "ValueList"
+        summary.filter.list = list(X.SUMMARIES)
+        summary.value = X.S_MONTH
+        first_month = arcpy.Parameter(
+            displayName="First month of the year or of the season",
+            name="first_month", datatype="GPString",
+            parameterType="Optional", direction="Input")
+        first_month.filter.type = "ValueList"
+        first_month.filter.list = list(prism_summary.MONTHS)
+        first_month.enabled = False
+        last_month = arcpy.Parameter(
+            displayName="Last month of the season", name="last_month",
+            datatype="GPString", parameterType="Optional", direction="Input")
+        last_month.filter.type = "ValueList"
+        last_month.filter.list = list(prism_summary.MONTHS)
+        last_month.enabled = False
+        across = arcpy.Parameter(
+            displayName="Then average each period across the years (the "
+                        "mean January, the mean water year)",
+            name="across_years", datatype="GPBoolean",
+            parameterType="Optional", direction="Input")
+        across.value = False
+        keep = arcpy.Parameter(
+            displayName="Keep periods that lack some of their months",
+            name="keep_incomplete", datatype="GPBoolean",
+            parameterType="Optional", direction="Input")
+        keep.value = False
+        counts = arcpy.Parameter(
+            displayName="Also count the days of each period (each row here "
+                        "makes a column of the table)",
+            name="day_counts", datatype="GPValueTable",
+            parameterType="Optional", direction="Input")
+        counts.columns = [["GPString", "Element"],
+                          ["GPString", "Days that are"],
+                          ["GPDouble", "Value (in the element's units)"],
+                          ["GPString", "Column name"]]
+        counts.filters[0].type = "ValueList"
+        counts.filters[0].list = []
+        counts.filters[1].type = "ValueList"
+        counts.filters[1].list = list(X.CONDITIONS)
+        layout = arcpy.Parameter(
+            displayName="Layout of the table", name="layout",
+            datatype="GPString", parameterType="Required", direction="Input")
+        layout.filter.type = "ValueList"
+        layout.filter.list = list(X.LAYOUTS)
+        layout.value = X.L_LONG
+        method = arcpy.Parameter(
+            displayName="Estimate at a point from", name="method",
+            datatype="GPString", parameterType="Optional", direction="Input")
+        method.filter.type = "ValueList"
+        method.filter.list = list(X.METHODS)
+        method.value = X.M_WEIGHTED
+        method.enabled = False
+        n_stations = arcpy.Parameter(
+            displayName="Number of stations to use (the nearest that have "
+                        "a value)",
+            name="n_stations", datatype="GPLong", parameterType="Optional",
+            direction="Input")
+        n_stations.value = X.DEFAULT_N
+        n_stations.enabled = False
+        max_distance = arcpy.Parameter(
+            displayName="Farthest a station may be from the point",
+            name="max_distance", datatype="GPLinearUnit",
+            parameterType="Optional", direction="Input")
+        # The box is a number with a list of units beside it. ArcGIS's own
+        # list has Decimal Degrees and Unknown in it; this list offers
+        # lengths on the ground only (Jeff, 18 December 2026), and ArcGIS
+        # refuses any other unit a script gives (ERROR 000800).
+        max_distance.filter.list = list(X.DISTANCE_UNITS)
+        max_distance.value = "{:g} Kilometers".format(X.DEFAULT_KM)
+        max_distance.enabled = False
+        power = arcpy.Parameter(
+            displayName="Power of the distance in the weights (0: every "
+                        "station used counts the same)",
+            name="power", datatype="GPDouble", parameterType="Optional",
+            direction="Input")
+        power.value = X.DEFAULT_POWER
+        power.enabled = False
+        adjust = arcpy.Parameter(
+            displayName="Adjust temperature for elevation (aka the \"Lapse "
+                        "Rate\")",
+            name="adjust_elevation", datatype="GPBoolean",
+            parameterType="Optional", direction="Input")
+        adjust.value = True
+        adjust.enabled = False
+        elev_source = arcpy.Parameter(
+            displayName="Elevations of the points come from",
+            name="elevation_source", datatype="GPString",
+            parameterType="Optional", direction="Input")
+        elev_source.filter.type = "ValueList"
+        elev_source.filter.list = list(X.ELEV_SOURCES)
+        elev_source.enabled = False
+        elev_field = arcpy.Parameter(
+            displayName="Field with the points' elevations",
+            name="elevation_field", datatype="Field",
+            parameterType="Optional", direction="Input")
+        elev_field.parameterDependencies = [points.name]
+        elev_field.filter.list = ["Short", "Long", "Float", "Double"]
+        elev_field.enabled = False
+        elev_raster = arcpy.Parameter(
+            displayName="Elevation raster", name="elevation_raster",
+            datatype="GPRasterLayer", parameterType="Optional",
+            direction="Input")
+        elev_raster.enabled = False
+        elev_units = arcpy.Parameter(
+            displayName="Units of the elevations", name="elevation_units",
+            datatype="GPString", parameterType="Optional", direction="Input")
+        elev_units.filter.type = "ValueList"
+        elev_units.filter.list = list(X.ELEV_UNITS)
+        elev_units.enabled = False
+        rate_max = arcpy.Parameter(
+            displayName="The day's highest temperature falls by (degrees C "
+                        "for every 1,000 meters higher)",
+            name="rate_max", datatype="GPDouble", parameterType="Optional",
+            direction="Input")
+        rate_max.value = X.RATE_MAX
+        rate_max.enabled = False
+        rate_min = arcpy.Parameter(
+            displayName="The day's lowest temperature falls by (degrees C "
+                        "for every 1,000 meters higher)",
+            name="rate_min", datatype="GPDouble", parameterType="Optional",
+            direction="Input")
+        rate_min.value = X.RATE_MIN
+        rate_min.enabled = False
+        station_columns = arcpy.Parameter(
+            displayName="Add columns that describe the stations used for "
+                        "each estimate",
+            name="station_columns", datatype="GPBoolean",
+            parameterType="Optional", direction="Input")
+        station_columns.value = True
+        station_columns.enabled = False
+        out_table = arcpy.Parameter(
+            displayName="Output table", name="out_table", datatype="DETable",
+            parameterType="Required", direction="Output")
+        out_accuracy = arcpy.Parameter(
+            displayName="Output table of the accuracy test, a row for each "
+                        "station and element (optional)",
+            name="out_accuracy", datatype="DETable",
+            parameterType="Optional", direction="Output")
+        open_chart = arcpy.Parameter(
+            displayName="Open the charts of the table (one for each "
+                        "element but the directions)",
+            name="open_chart", datatype="GPBoolean",
+            parameterType="Optional", direction="Input")
+        open_chart.value = False
+        written = arcpy.Parameter(
+            displayName="Rows written", name="rows_written",
+            datatype="GPLong", parameterType="Derived", direction="Output")
+        return [stations, table, points, idf, elements, date_from, date_to,
+                summary, first_month, last_month, across, keep, counts,
+                layout, method, n_stations, max_distance, power, adjust,
+                elev_source, elev_field, elev_raster, elev_units, rate_max,
+                rate_min, station_columns, out_table, out_accuracy,
+                open_chart, written]
+
+    def isLicensed(self):
+        return True
+
+    @staticmethod
+    def _item(p):
+        """A layer or table parameter's value as the tools read it: the
+        value object (which carries a layer's selection and definition
+        query) or, failing that, its text. None when it is empty."""
+        if not p.valueAsText:
+            return None
+        try:
+            return p.value or p.valueAsText
+        except Exception:
+            return p.valueAsText
+
+    @staticmethod
+    def _outline(P):
+        """What the table of values is (weather_station_summary.outline), or
+        None when no table is given, or when it cannot be read yet (an
+        earlier step of a model writes it)."""
+        item = SummarizeWeatherStationData._item(P["in_table"])
+        if item is None:
+            return None
+        o = weather_station_summary.outline(item)
+        return None if o.get("unreadable") else o
+
+    @staticmethod
+    def _count_rows(P):
+        """The rows of the counts of days, each of four cells."""
+        try:
+            rows = P["day_counts"].value or []
+        except Exception:
+            rows = []
+        rows = [(list(r) + [None] * 4)[:4] for r in rows]
+        return [r for r in rows
+                if any(c not in (None, "", "#") for c in r)]
+
+    @staticmethod
+    def _counting(P, o):
+        """Counts of days are taken of a table of days, for periods of a
+        month or longer."""
+        X = weather_station_summary
+        summary = P["summarize_by"].valueAsText or X.S_MONTH
+        return summary != X.S_EACH and (o is None or o["step"] != X.MONTHLY)
+
+    def updateParameters(self, parameters):
+        X = weather_station_summary
+        P = {p.name: p for p in parameters}
+        first = _first_validation_cycle(parameters)
+        table_new = not first and not P["in_table"].hasBeenValidated
+        o = self._outline(P)
+        usable = o is not None and o["step"] is not None
+        summary = P["summarize_by"].valueAsText or X.S_MONTH
+        vp = P["elements"]
+        current = [str(v) for v in (vp.values or [])]
+        old = [str(v) for v in (vp.filter.list or [])]
+        if usable:
+            labels = X.element_choices(o["codes"], o["step"], summary)
+            by_code = {X.code_of(l): l for l in labels}
+            held = [by_code[X.code_of(v)] for v in current
+                    if X.code_of(v) in by_code]
+            if labels != old:
+                vp.filter.list = labels
+            if table_new:
+                # What the USER checked stays checked where this table holds
+                # it; what the tool had checked gives way to every element
+                # of this table (as in Summarize PRISM Data).
+                vp.values = held if (vp.altered and held) else labels
+            elif old and labels != old and not first:
+                # another way to summarize lists other elements (a table of
+                # days gives a month its own, the days theirs): all of them
+                # when all were checked, else those still listed
+                every = set(current) >= set(old)
+                vp.values = labels if (every or not held) else held
+            elif any(v not in labels for v in current):
+                # an element named by its code alone (a script): its label
+                vp.values = [by_code.get(X.code_of(v), v) for v in current]
+        else:
+            # no table yet, or one that an earlier step of a model has yet to
+            # write: nothing to list, and anything named is looked at when
+            # the tool runs
+            if old:
+                vp.filter.list = []
+            if table_new and not vp.altered:
+                vp.values = None
+        P["first_month"].enabled = summary in (X.S_YEAR_FROM, X.S_OWN)
+        P["last_month"].enabled = summary == X.S_OWN
+        P["across_years"].enabled = summary != X.S_ALL
+        P["keep_incomplete"].enabled = summary != X.S_EACH
+        # counts of days
+        dc = P["day_counts"]
+        dc.enabled = self._counting(P, o)
+        can_count = X.countable(o["codes"]) if usable else []
+        try:
+            if list(dc.filters[0].list or []) != can_count:
+                dc.filters[0].list = can_count
+        except Exception:
+            pass
+        rows = self._count_rows(P)
+        if rows and all(r[2] is not None for r in rows):
+            # an element named by its code alone gets its label, and a row
+            # with no name for its column gets Days_ and the row's number
+            # (the name the tool itself gives it; the next free number when
+            # another row has taken that name)
+            by_code = {X.code_of(l): l for l in can_count}
+            taken = set(str(r[3]).strip().lower() for r in rows if r[3])
+            new, changed = [], False
+            for k, (el, cond, value, name) in enumerate(rows, 1):
+                el2, cond2, name2 = el, cond, name
+                if el and str(el) not in can_count:
+                    el2 = by_code.get(X.code_of(str(el)), el)
+                if cond and str(cond).strip().lower() in X.CONDITIONS:
+                    cond2 = str(cond).strip().lower()
+                if el and str(name or "").strip() in ("", "#"):
+                    while "days_{}".format(k) in taken:
+                        k += 1
+                    name2 = "Days_{}".format(k)
+                    taken.add(name2.lower())
+                changed = changed or (el2, cond2, name2) != (el, cond, name)
+                new.append([el2, cond2, value, name2])
+            if changed:
+                try:
+                    dc.value = new
+                except Exception:
+                    pass
+        # estimating: at points, or the accuracy test of the stations
+        pts = bool(P["in_points"].valueAsText)
+        est = pts or bool(P["out_accuracy"].valueAsText)
+        weighted = (P["method"].valueAsText or X.M_WEIGHTED) == X.M_WEIGHTED
+        adjust = bool(P["adjust_elevation"].value)
+        layout = P["layout"].valueAsText or X.L_LONG
+        P["id_field"].enabled = pts
+        P["method"].enabled = est
+        P["n_stations"].enabled = est and weighted
+        P["max_distance"].enabled = est
+        P["power"].enabled = est and weighted
+        P["adjust_elevation"].enabled = est
+        P["rate_max"].enabled = est and adjust
+        P["rate_min"].enabled = est and adjust
+        ask = pts and adjust
+        src = P["elevation_source"].valueAsText if ask else None
+        P["elevation_source"].enabled = ask
+        P["elevation_field"].enabled = src == X.E_FIELD
+        P["elevation_raster"].enabled = src == X.E_RASTER
+        stated = None
+        if src:
+            stated = X.states_units(
+                src, self._item(P["in_points"]),
+                _resolve_raster_path(P["elevation_raster"]))
+        # the units are asked for only of a source that does not say them
+        P["elevation_units"].enabled = bool(src) and stated is not True
+        P["station_columns"].enabled = pts and layout == X.L_LONG
+        P["open_chart"].enabled = (layout == X.L_LONG
+                                   and summary != X.S_ALL)
+        outp = P["out_table"]
+        # a name the tool suggests is one that is free now, and follows the
+        # points (or, with none, the stations); a name the user gave is
+        # never touched
+        lead = P["in_points"] if pts else P["in_stations"]
+        if not outp.altered and lead.valueAsText:
+            try:
+                ws = str(arcpy.env.workspace or arcpy.env.scratchGDB or "")
+                if ws and not mahalanobis.is_memory_workspace(ws):
+                    stem = os.path.splitext(os.path.basename(
+                        str(lead.valueAsText)))[0]
+                    name = arcpy.ValidateTableName(
+                        stem + ("_weather" if pts else "_summary"), ws)
+                    sug = _unique_name(name, ws)
+                    if not _same_suggestion(outp.valueAsText, sug):
+                        outp.value = sug
+            except Exception:
+                pass
+        return
+
+    def updateMessages(self, parameters):
+        X = weather_station_summary
+        P = {p.name: p for p in parameters}
+        for name in ("out_table", "out_accuracy"):
+            try:
+                given = P[name].valueAsText
+                nowhere = (None if (not given
+                                    or mahalanobis.has_model_variable(given))
+                           else X.output_problem(given))
+            except Exception:
+                nowhere = None
+            if nowhere:
+                P[name].setErrorMessage(nowhere)
+        try:
+            a, b = P["out_table"].valueAsText, P["out_accuracy"].valueAsText
+            if a and b and X._same_path(a, b):
+                P["out_accuracy"].setErrorMessage(
+                    "The table of the accuracy test needs a name of its "
+                    "own: it is the same as the output table.")
+        except Exception:
+            pass
+        st = P["in_stations"]
+        try:
+            if st.valueAsText and not st.hasError():
+                why = X.stations_problem(self._item(st))
+                if why:
+                    st.setErrorMessage(why)
+        except Exception:
+            pass
+        o = self._outline(P)
+        if o is not None and o["step"] is None:
+            # a table that an earlier step of a model writes is looked at
+            # when the model runs
+            if not SummarizePRISMData._derived(P["in_table"]):
+                P["in_table"].setErrorMessage(
+                    o.get("why") or "The table of values cannot be used.")
+            return
+        summary = P["summarize_by"].valueAsText or X.S_MONTH
+        fm, lm = P["first_month"].valueAsText, P["last_month"].valueAsText
+        if summary == X.S_YEAR_FROM and not fm:
+            P["first_month"].setErrorMessage(
+                "Choose the month the year starts in.")
+        if summary == X.S_OWN:
+            if not fm:
+                P["first_month"].setErrorMessage(
+                    "Choose the first month of the season.")
+            if not lm:
+                P["last_month"].setErrorMessage(
+                    "Choose the last month of the season. A season may run "
+                    "across the new year: November to March, for example.")
+        try:
+            d0 = X.as_day(P["date_from"].value)
+            d1 = X.as_day(P["date_to"].value)
+            if d0 is not None and d1 is not None and d0 > d1:
+                P["date_to"].setErrorMessage(
+                    "The first day is later than the last day.")
+        except Exception:
+            pass
+        # counts of days
+        rows = self._count_rows(P) if self._counting(P, o) else []
+        if rows and o is not None:
+            try:
+                X.parse_day_counts(rows, set(o["codes"]))
+            except X.StationSummaryError as e:
+                P["day_counts"].setErrorMessage(str(e))
+            except Exception:
+                pass
+        # the settings of an estimate
+        pts = bool(P["in_points"].valueAsText)
+        est = pts or bool(P["out_accuracy"].valueAsText)
+        if not est:
+            return
+        weighted = (P["method"].valueAsText or X.M_WEIGHTED) == X.M_WEIGHTED
+        n = P["n_stations"].value
+        if weighted and n is not None and not 1 <= int(n) <= X.MAX_N:
+            P["n_stations"].setErrorMessage(
+                "The number of stations must be from 1 to {}.".format(
+                    X.MAX_N))
+        md = P["max_distance"]
+        if md.valueAsText and not md.hasError():
+            meters = _meters_of(md)
+            if meters is None:
+                # (the list of units does not offer degrees; this is for
+                # a value that reaches the tool some other way)
+                md.setErrorMessage(
+                    "Give the distance in a unit of length on the ground "
+                    "(kilometers or miles, for example), not in degrees.")
+            elif not meters > 0:
+                md.setErrorMessage(
+                    "The distance must be more than 0: it is how far away a "
+                    "station may be and still be used.")
+            elif meters > 100000.0:
+                md.setWarningMessage(
+                    "A station more than 100 kilometers away may have little "
+                    "to say about the weather at the point. The run's "
+                    "accuracy test shows what the estimates are worth with "
+                    "this distance.")
+        pw = P["power"].value
+        if weighted and pw is not None and not (
+                X.POWER_RANGE[0] <= float(pw) <= X.POWER_RANGE[1]):
+            P["power"].setErrorMessage(
+                "The power of the distance must be from {:g} to {:g}. 0 "
+                "gives every station used the same weight; 2 is the usual "
+                "choice.".format(*X.POWER_RANGE))
+        if not bool(P["adjust_elevation"].value):
+            return
+        for name in ("rate_max", "rate_min"):
+            r = P[name].value
+            if r is not None and abs(float(r)) > 20:
+                P[name].setErrorMessage(
+                    "A rate must be between -20 and 20 degrees C for every "
+                    "1,000 meters.")
+        if not pts:
+            return
+        # elevations of the points are needed only when a temperature is
+        # among what is asked for
+        try:
+            chosen = [str(v) for v in (P["elements"].values or [])] or None
+            wanted = o is None or X.wants_temperature(
+                o["codes"], chosen, [r for r in rows if r[0]] or None)
+        except Exception:
+            wanted = True
+        if not wanted:
+            return
+        src = P["elevation_source"].valueAsText
+        if not src:
+            P["elevation_source"].setErrorMessage(
+                "Choose where the points' elevations come from: a field, an "
+                "elevation raster or the points' Z values. Or uncheck the "
+                "adjustment above: the points are then given the "
+                "temperatures of the stations near them, whatever their "
+                "elevations.")
+            return
+        item = self._item(P["in_points"])
+        raster = _resolve_raster_path(P["elevation_raster"])
+        if src == X.E_FIELD and not P["elevation_field"].valueAsText:
+            P["elevation_field"].setErrorMessage(
+                "Choose the field that holds the points' elevations.")
+        if src == X.E_RASTER and not raster:
+            P["elevation_raster"].setErrorMessage(
+                "Choose the elevation raster.")
+        if src == X.E_Z and X.has_z(item) is False:
+            P["elevation_source"].setErrorMessage(
+                "The points have no Z values. Choose a field or an "
+                "elevation raster for their elevations.")
+            return
+        if P["elevation_units"].valueAsText:
+            return
+        stated = X.states_units(src, item, raster)
+        if src == X.E_FIELD:
+            P["elevation_units"].setErrorMessage(
+                X.NEED_UNITS.format("a field does"))
+        elif src == X.E_Z and stated is False:
+            P["elevation_units"].setErrorMessage(X.NEED_UNITS.format(
+                "the points have no vertical coordinate system, so their Z "
+                "values do"))
+        elif src == X.E_RASTER and raster and stated is False:
+            P["elevation_units"].setErrorMessage(X.NEED_UNITS.format(
+                "the raster has no vertical coordinate system, so it does"))
+        return
+
+    def execute(self, parameters, messages):
+        P = {p.name: p for p in parameters}
+        try:
+            _scripting_hint(messages, type(self).__name__)
+            importlib.reload(gbif_occurrences)
+            importlib.reload(prism_summary)
+            importlib.reload(weather_stations)
+            importlib.reload(weather_station_summary)
+            X = weather_station_summary
+            summary = P["summarize_by"].valueAsText or X.S_MONTH
+            layout = P["layout"].valueAsText or X.L_LONG
+            pts = self._item(P["in_points"])
+            out_accuracy = P["out_accuracy"].valueAsText or None
+            # A hidden parameter keeps its value, so each is handed on only
+            # where it means something.
+            est = pts is not None or bool(out_accuracy)
+            adjust = est and bool(P["adjust_elevation"].value)
+            src = (P["elevation_source"].valueAsText or None) \
+                if (pts is not None and adjust) else None
+            km = X.DEFAULT_KM
+            if est and P["max_distance"].valueAsText:
+                meters = _meters_of(P["max_distance"])
+                if meters is None:
+                    messages.addErrorMessage(
+                        "Give the farthest distance to a station in a unit "
+                        "of length on the ground (kilometers or miles, for "
+                        "example), not in degrees.")
+                    return
+                km = meters / 1000.0
+            o = self._outline(P)
+            rows = self._count_rows(P) if self._counting(P, o) else []
+            out = X.run(
+                self._item(P["in_stations"]),
+                self._item(P["in_table"]),
+                P["out_table"].valueAsText,
+                in_points=pts,
+                id_field=(P["id_field"].valueAsText or None)
+                if pts is not None else None,
+                elements=[str(v) for v in (P["elements"].values or [])]
+                or None,
+                date_from=P["date_from"].value, date_to=P["date_to"].value,
+                summary=summary,
+                first_month=P["first_month"].valueAsText or None,
+                last_month=P["last_month"].valueAsText or None,
+                across_years=bool(P["across_years"].value)
+                and summary != X.S_ALL,
+                layout=layout,
+                keep_incomplete=bool(P["keep_incomplete"].value)
+                and summary != X.S_EACH,
+                day_counts=rows or None,
+                method=P["method"].valueAsText or X.M_WEIGHTED,
+                n_stations=P["n_stations"].value,
+                max_km=km,
+                power=P["power"].value,
+                adjust=adjust,
+                elev_source=src,
+                elev_field=(P["elevation_field"].valueAsText or None)
+                if src == X.E_FIELD else None,
+                elev_raster=_resolve_raster_path(P["elevation_raster"])
+                if src == X.E_RASTER else None,
+                elev_units=P["elevation_units"].valueAsText or None,
+                rate_max=P["rate_max"].value, rate_min=P["rate_min"].value,
+                station_columns=bool(P["station_columns"].value)
+                or P["station_columns"].value is None,
+                out_accuracy=out_accuracy,
+                messages=messages,
+                stations_name=os.path.basename(
+                    str(P["in_stations"].valueAsText)),
+                points_name=os.path.basename(str(P["in_points"].valueAsText))
+                if pts is not None else None,
+                values_name=os.path.basename(str(P["in_table"].valueAsText)))
+            P["rows_written"].value = int(out.written or 0)
+            if out.table and out.table != P["out_table"].valueAsText:
+                try:
+                    P["out_table"].value = out.table
+                except Exception:
+                    pass
+            if out.accuracy_table and out.accuracy_table != out_accuracy:
+                try:
+                    P["out_accuracy"].value = out.accuracy_table
+                except Exception:
+                    pass
+            if P["open_chart"].value:
+                specs = out.charts or []
+                if specs:
+                    try:
+                        P["out_table"].charts = X.build_charts(specs)
+                        messages.addMessage(
+                            "{} chart(s) of the table were made, one for "
+                            "each element but the directions. In ArcGIS Pro "
+                            "they are opened, and listed under the table in "
+                            "the Contents pane: {}.".format(
+                                len(specs),
+                                "; ".join(s["title"] for s in specs)))
+                    except Exception as e:
+                        messages.addWarningMessage(
+                            "The charts could not be made: {}".format(e))
+                else:
+                    messages.addWarningMessage("No chart was made. {}".format(
+                        out.no_charts or "").strip())
+        except weather_station_summary.Cancelled:
+            messages.addWarningMessage("Cancelled. No table was written.")
+        except (weather_station_summary.StationSummaryError,
+                prism_summary.PrismError) as e:
+            # a failure the user can act on: an error message and a clean
+            # return fail the tool without a traceback
+            messages.addErrorMessage(str(e))
+        except arcpy.ExecuteError as e:
+            messages.addErrorMessage(str(e) or arcpy.GetMessages(2))
+        except Exception:
+            importlib.reload(error_report)
+            error_report.report(messages, self.label, parameters)
+
+    def postExecute(self, parameters):
+        """After ArcGIS Pro has put the table in the map: opens its charts,
+        when charts were asked for (as Summarize PRISM Data does)."""
+        try:
+            P = {p.name: p for p in parameters}
+            if P["open_chart"].value and P["out_table"].valueAsText:
+                weather_station_summary.open_charts(
+                    P["out_table"].valueAsText)
+        except Exception:
+            pass
+        return
 
 
 # Every tool of the toolbox checks where it is asked to write

@@ -293,6 +293,10 @@
     <Content Include="Images\WeatherStationData_32.png" />
     <Content Include="DarkImages\WeatherStationData_16.png" />
     <Content Include="DarkImages\WeatherStationData_32.png" />
+    <Content Include="Images\SummarizeWeatherStationData_16.png" />
+    <Content Include="Images\SummarizeWeatherStationData_32.png" />
+    <Content Include="DarkImages\SummarizeWeatherStationData_16.png" />
+    <Content Include="DarkImages\SummarizeWeatherStationData_32.png" />
     <Content Include="Images\NAIPImagery_16.png" />
     <Content Include="Images\NAIPImagery_32.png" />
     <Content Include="DarkImages\NAIPImagery_16.png" />

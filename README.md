@@ -216,6 +216,14 @@ inside ArcGIS Pro.
   calendar year, water year or a season of your own, and averaged across the
   years. Wind and wave directions are vector means, with their circular
   standard deviations.
+- **Summarize Weather Station Data for Features** – a table of weather from the
+  station points and the table of days or months that Weather Station Data
+  writes: each station's own record by day, month, season, calendar year,
+  water year or a season of your own, or the weather estimated at the points
+  of a layer from the stations near them (the nearest station, or the nearest
+  stations weighted by distance), with temperatures adjusted for elevation.
+  Every run that estimates tests itself by estimating each station from the
+  others. Counts of days over or under a value of your own can be added.
 
 ### Geometric Tools
 

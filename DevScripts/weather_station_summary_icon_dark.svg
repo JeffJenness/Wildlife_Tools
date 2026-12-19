@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+<!-- Summarize Weather Station Data for Features: a thermometer and a cup anemometer on its mast, on a map tile (as Weather Station Data), and a table, dark theme -->
+<rect x="1.5" y="1.5" width="24" height="24" rx="3" fill="#1F3A52" stroke="#9CC9EA" stroke-width="1.2"/>
+<rect x="5.3" y="3.6" width="3.4" height="13" rx="1.7" fill="#1E2A36" stroke="#BFE0F2" stroke-width="0.9"/>
+<path d="M7 8 V16" fill="none" stroke="#FF6B5E" stroke-width="1.7" stroke-linecap="round"/>
+<circle cx="7" cy="18.4" r="3.4" fill="#FF6B5E" stroke="#BFE0F2" stroke-width="0.9"/>
+<path d="M13.8 22.6 H18.4" fill="none" stroke="#BFE0F2" stroke-width="1.6" stroke-linecap="round"/>
+<path d="M17 22.4 V7" fill="none" stroke="#BFE0F2" stroke-width="2"/>
+<path d="M12.6 7 H21.2" fill="none" stroke="#BFE0F2" stroke-width="1.8"/>
+<path d="M12.7 4.1 A2.9 2.9 0 0 0 12.7 9.9 Z" fill="#FFB45C" stroke="#FFE3BF" stroke-width="0.8" stroke-linejoin="round"/>
+<path d="M23.6 4.1 A2.9 2.9 0 0 0 23.6 9.9 Z" fill="#D98A2B" stroke="#FFE3BF" stroke-width="0.8" stroke-linejoin="round"/>
+<circle cx="17" cy="7" r="2.4" fill="#FFB45C" stroke="#FFE3BF" stroke-width="0.8"/>
+<rect x="15.5" y="16.5" width="15" height="14" rx="1.5" fill="#1E2A36" stroke="#BFE0F2" stroke-width="1.2"/>
+<path d="M16.1 17.1 H29.9 V21 H16.1 Z" fill="#BFE0F2"/>
+<path d="M16.1 24 H29.9 M16.1 27 H29.9 M20.5 21 V29.9 M25.2 21 V29.9" fill="none" stroke="#BFE0F2" stroke-width="1"/>
+</svg>

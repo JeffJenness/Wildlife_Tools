@@ -186,6 +186,7 @@ namespace WildlifeTools
             {
                 "WildlifeTools_SummarizePRISMData",
                 "WildlifeTools_SummarizeERA5Data",
+                "WildlifeTools_SummarizeWeatherStationData",
             }),
         })
         {

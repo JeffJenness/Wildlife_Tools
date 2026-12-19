@@ -1,0 +1,1632 @@
+# Wildlife and Forestry Tools for ArcGIS Pro
+# Copyright (C) 2000-2026 Jeff Jenness, Jenness Enterprises, Flagstaff, Arizona
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version, together with the additional terms
+# in LICENSE-ADDITIONAL-TERMS.md (preservation of the Lois Engelman
+# Memorial Award notice, marking of modified versions, use of names,
+# and an additional permission to link with ArcGIS Pro).
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Summarize Weather Station Data for Features (weather_station_summary.py).
+
+Nothing touches NOAA. The stations and their weather are made up here, and written as the Weather Station Data
+tool writes its station points and its tables (the tables' columns come from that tool's own code). One part
+runs Weather Station Data itself against its stand-in for NOAA (weather_stand_in.py) and summarizes what it
+wrote, so that the months this tool makes of a table of days can be held against that tool's own table of
+months.
+
+The numbers are checked against work done here by other means: distances against ArcGIS's geodesic distance,
+estimates and the accuracy test against plain loops over the stations, months against
+weather_stations.month_from_days, periods against sums written out by hand.
+
+Run with Pro's Python:
+  "C:\\Program Files\\ArcGIS\\Pro\\bin\\Python\\envs\\arcgispro-py3\\python.exe" weather_station_summary_test.py
+"""
+import datetime
+import math
+import os
+import shutil
+import sys
+import tempfile
+import types
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOLBOXES = os.path.join(HERE, "..", "WildlifeTools", "Toolboxes")
+sys.path.insert(0, TOOLBOXES)
+sys.path.insert(0, HERE)
+from stand_in_service import StandIn, no_internet  # noqa: E402
+
+guard = no_internet()
+import arcpy  # noqa: E402
+import mahalanobis as MH  # noqa: E402
+import weather_station_summary as X  # noqa: E402
+import weather_stations as W  # noqa: E402
+import weather_stand_in  # noqa: E402
+from weather_stand_in import FakeNoaa  # noqa: E402
+
+D = datetime.date
+passed = failed = 0
+
+
+def check(name, ok, detail=""):
+    global passed, failed
+    if ok:
+        passed += 1
+    else:
+        failed += 1
+        print("FAIL  %s  %s" % (name, str(detail)[:500]))
+
+
+def raises(name, kind, fn, has=None):
+    try:
+        fn()
+        check(name, False, "nothing was raised")
+    except kind as e:
+        check(name, has is None or has in str(e), "raised, but said: %s" % e)
+    except Exception as e:                                       # noqa: BLE001
+        check(name, False, "raised %s: %s" % (type(e).__name__, e))
+
+
+def near(a, b, tol=1e-6):
+    if a is None or b is None:
+        return a is None and b is None
+    return abs(float(a) - float(b)) <= tol
+
+
+class Messages(object):
+    def __init__(self):
+        self.lines = []
+
+    def addMessage(self, t):
+        self.lines.append(("i", t))
+
+    def addWarningMessage(self, t):
+        self.lines.append(("w", t))
+
+    def text(self, kind=None):
+        return "\n".join(t for k, t in self.lines if kind is None or k == kind)
+
+
+work = tempfile.mkdtemp(prefix="wss_test_")
+arcpy.env.overwriteOutput = True
+arcpy.env.scratchWorkspace = work
+gdb = arcpy.management.CreateFileGDB(work, "t.gdb").getOutput(0)
+WGS = arcpy.SpatialReference(4326)
+
+# ===========================================================================================================
+#  1. small pieces
+# ===========================================================================================================
+check("number: Null, an empty cell, text and -999 are no value",
+      [X.number(v) for v in (None, "", "  ", "x", -999, -999.0, "-999", float("nan"), True)] == [None] * 9
+      and X.number("1.5") == 1.5 and X.number(0) == 0.0 and X.number(-99.9) == -99.9)
+check("as_day: dates, date-times and text",
+      [X.as_day(v) for v in (D(2020, 2, 29), datetime.datetime(2020, 2, 29, 13), "2020-02-29", "2020-02-29 00:00:00",
+                             "2/29/2020", None, "", "soon")]
+      == [D(2020, 2, 29)] * 5 + [None] * 3)
+check("canonical: a column of Weather Station Data, whatever the case of its name",
+      [X.canonical(n) for n in ("TMAX", "tmax", "TMAX_MIS", "prcp_acc", "EMXT", "emsd", "WT16", "SN32", "TAVG",
+                                "Shape_Length", "Elev_m", "Days")]
+      == ["TMAX", "TMAX", "TMAX_Mis", "PRCP_Acc", "EMXT", "EMSD", "WT16", "SN32", "TAVG", None, None, None])
+check("kind of a table: days, months, hours refused, another table refused",
+      X.kind_of_fields(["Station_ID", "Day", "TMAX"])[0] == X.DAILY
+      and X.kind_of_fields(["STATION_ID", "YEAR", "MONTH", "TMAX"])[0] == X.MONTHLY
+      and X.kind_of_fields(["Station_ID", "Time_UTC", "Hour_UTC", "TEMP"]) == (None, X.HOURLY_REFUSED)
+      and X.kind_of_fields(["OBJECTID", "Name"])[0] is None and "Station_ID" in X.kind_of_fields(["OBJECTID"])[1])
+
+# --- distances against ArcGIS
+rng = np.random.default_rng(11)
+worst = 0.0
+for _ in range(300):
+    a = (rng.uniform(-180, 180), rng.uniform(-85, 85))
+    b = (a[0] + rng.uniform(-4, 4), max(-89.5, min(89.5, a[1] + rng.uniform(-4, 4))))
+    d = arcpy.PointGeometry(arcpy.Point(*a), WGS).angleAndDistanceTo(arcpy.PointGeometry(arcpy.Point(*b), WGS),
+                                                                    "GEODESIC")[1] / 1000.0
+    worst = max(worst, abs(d - float(X.geodesic_km(a[1], a[0], b[1], b[0]))))
+check("distance: the ellipsoid's, as ArcGIS measures it (300 pairs, to a millimeter)", worst < 1e-6, worst)
+check("distance: the same place is 0; across the date line; pole to pole falls back without failing",
+      float(X.geodesic_km(10, 20, 10, 20)) == 0.0
+      and near(float(X.geodesic_km(0, 179.5, 0, -179.5)), 111.319, 0.01)
+      and 19900 < float(X.geodesic_km(-90, 0, 90, 0)) < 20100 and np.isfinite(X.geodesic_km(0, 0, 0, 180)))
+check("distance: the sphere's first look is within 0.6% of the ellipsoid's",
+      all(abs(float(X.sphere_km(la, 10, la + 0.3, 10.4)) / float(X.geodesic_km(la, 10, la + 0.3, 10.4)) - 1) < 0.006
+          for la in (-80, -45, 0, 30, 60, 85)))
+
+
+# ===========================================================================================================
+#  2. a made-up network
+# ===========================================================================================================
+def arc_km(lon1, lat1, lon2, lat2):
+    return arcpy.PointGeometry(arcpy.Point(lon1, lat1), WGS).angleAndDistanceTo(
+        arcpy.PointGeometry(arcpy.Point(lon2, lat2), WGS), "GEODESIC")[1] / 1000.0
+
+
+N_ST = 14
+SIDS = ["ZZ0000%05d" % (i + 1) for i in range(N_ST)]
+rng = np.random.default_rng(5)
+LON = (-111.6 + rng.uniform(-0.35, 0.35, N_ST)).round(4)
+LAT = (35.2 + rng.uniform(-0.28, 0.28, N_ST)).round(4)
+ELEV = rng.uniform(1500, 2900, N_ST).round(1)
+LON[12], LAT[12] = -109.0, 36.5                    # far from every other station
+ELEV_GIVEN = list(ELEV)
+ELEV_GIVEN[11] = None                              # NOAA gives no elevation
+FIRST, LAST = D(2018, 1, 1), D(2020, 12, 31)
+DAYS = [FIRST + datetime.timedelta(days=i) for i in range((LAST - FIRST).days + 1)]
+CODES = ["TMAX", "TMIN", "PRCP", "SNOW", "SNWD", "AWND", "AWDR", "WSFG", "WDFG", "ASTP", "WT16", "FMTM"]
+DAY_ROWS = {}                                      # {(station, day): (values, failed codes, built)}
+for j, sid in enumerate(SIDS):
+    for t, day in enumerate(DAYS):
+        if j == 3 and day < D(2018, 9, 12):
+            continue                               # a station that starts late
+        if j == 4 and D(2019, 3, 5) <= day <= D(2019, 3, 10):
+            continue                               # six days in a row: no March 2019
+        if rng.random() < 0.012:
+            continue
+        season = -10.0 * math.cos(2 * math.pi * (day.timetuple().tm_yday - 15) / 365.25)
+        z = ELEV[j]
+        v = {"TMAX": round(22 + season - 7.2 * (z - 2000) / 1000 + rng.normal(0, 1.5), 1),
+             "TMIN": round(6 + season - 3.1 * (z - 2000) / 1000 + rng.normal(0, 1.5), 1),
+             "PRCP": round(max(0.0, rng.normal(-3, 5)), 1), "SNOW": 0.0, "SNWD": float(rng.integers(0, 3)) * 10.0,
+             "AWND": round(abs(rng.normal(4, 1.5)), 1), "AWDR": float(rng.integers(0, 360)),
+             "WSFG": round(8 + abs(rng.normal(4, 3)), 1), "WDFG": float(rng.integers(0, 36) * 10),
+             "ASTP": round(1013 - z / 8.5 + rng.normal(0, 2), 1), "FMTM": float(rng.integers(0, 24) * 100)}
+        if v["PRCP"] > 6:
+            v["WT16"] = 1.0
+        if j == 5:
+            v = {"PRCP": v["PRCP"]}                # a rain gauge
+        if j == 6 and rng.random() < 0.3:
+            del v["TMAX"]                          # many days without a highest temperature
+        flagged = set()
+        if j == 7 and t % 97 == 0:
+            flagged.add("TMIN")                    # failed NOAA's checks, kept by the run
+        DAY_ROWS[(sid, day)] = (v, flagged, j == 8)
+
+# the days as the Weather Station Data tool holds them, and its months of them
+SERIES = {}
+for (sid, day), (v, flagged, built) in DAY_ROWS.items():
+    r = W.DayRow(sid, sid, day, W.SOURCE_HOURS if built else W.SOURCE_DAILY)
+    r.values.update(v)
+    r.failed = set(flagged)
+    SERIES.setdefault(sid, {})[day] = r
+MONTHS = [D(y, m, 1) for y in (2018, 2019, 2020) for m in range(1, 13)]
+TRUE_MONTH = {}
+for sid in SIDS:
+    have = sorted(set(c for r in SERIES[sid].values() for c in r.values))
+    for m in MONTHS:
+        if any(d.year == m.year and d.month == m.month for d in SERIES[sid]):
+            TRUE_MONTH[(sid, m)] = W.month_from_days(sid, SERIES[sid], m.year, m.month, have)
+
+
+def as_rows(daily=True):
+    if daily:
+        out = []
+        for (sid, day), (v, failed, built) in DAY_ROWS.items():
+            out.append((sid, day, {k: x for k, x in v.items() if k not in failed}, built))
+        return out
+    out = []
+    for (sid, m), row in TRUE_MONTH.items():
+        vals = dict(row.values)
+        vals.update({k + "_Mis": x for k, x in row.missing.items()})
+        vals.update({k + "_Acc": x for k, x in row.accumulated.items()})
+        out.append((sid, m, vals, False))
+    return out
+
+
+ST = X.Stations(SIDS, LON, LAT, ELEV_GIVEN, ["Station %d" % (i + 1) for i in range(N_ST)])
+RAW = X.raw_from_rows(X.DAILY, SIDS, as_rows())
+RAW_M = X.raw_from_rows(X.MONTHLY, SIDS, as_rows(False))
+check("raw: every day from the first to the last, every station a column, NaN where there is no value",
+      RAW.dates == DAYS and RAW.values["TMAX"].shape == (len(DAYS), N_ST) and RAW.rows == len(DAY_ROWS)
+      and np.isnan(RAW.values["TMAX"][:, 5]).all() and np.isnan(RAW.values["TMAX"][0, 3])
+      and near(RAW.values["PRCP"][10, 0], DAY_ROWS.get((SIDS[0], DAYS[10]), ({"PRCP": np.nan},))[0]["PRCP"])
+      or (SIDS[0], DAYS[10]) not in DAY_ROWS)
+check("raw: the days built from hourly reports are marked", RAW.built[:, 8].sum() == sum(
+    1 for (s, _d) in DAY_ROWS if s == SIDS[8]) and RAW.built.sum() == RAW.built[:, 8].sum())
+r_ = X.raw_from_rows(X.DAILY, ["A", "B"], [("A", D(2020, 1, 1), {"TMAX": -999, "TMIN": None, "PRCP": "", "SNOW": 1}, False),
+                                           ("C", D(2020, 1, 2), {"TMAX": 5}, False),
+                                           ("B", "2020-01-05", {"TMAX": "7.5"}, False),
+                                           ("B", D(2021, 1, 5), {"TMAX": 9}, False),
+                                           ("B", D(2020, 1, 5), {"TMAX": 8.5}, False)],
+                     date_to=D(2020, 12, 31))
+check("raw: -999, Null and an empty cell are no value; other stations and other dates are counted and left out; "
+      "of two rows of a station and day the later counts",
+      list(r_.values) == ["SNOW", "TMAX"] and r_.other == 1 and r_.outside == 1 and len(r_.dates) == 5
+      and r_.values["TMAX"][4, 1] == 8.5 and np.isnan(r_.values["TMAX"][0, 0]) and r_.rows == 3,
+      (list(r_.values), r_.other, r_.outside, r_.rows))
+raises("raw: a first day after the last day", X.StationSummaryError,
+       lambda: X.raw_from_rows(X.DAILY, ["A"], [], D(2021, 1, 1), D(2020, 1, 1)), "later than the last day")
+raises("raw: a date that is not one of the record", X.StationSummaryError,
+       lambda: X.raw_from_rows(X.DAILY, ["A"], [("A", D(1200, 1, 1), {"TMAX": 1}, False),
+                                               ("A", D(2020, 1, 1), {"TMAX": 1}, False)]), "more than 400 years")
+
+# ===========================================================================================================
+#  3. months of the days: the Weather Station Data tool's own
+# ===========================================================================================================
+MON = X.months_of_days(RAW)
+bad = []
+n_cmp = 0
+for j, sid in enumerate(SIDS):
+    for i, m in enumerate(MON.dates):
+        truth = TRUE_MONTH.get((sid, m))
+        for code in MON.codes:
+            mine = MON.values[code][i, j]
+            if code.endswith("_Mis"):
+                want = truth.missing.get(code[:-4]) if truth else None
+            elif code.endswith("_Acc"):
+                want = truth.accumulated.get(code[:-4]) if truth else None
+            else:
+                want = truth.values.get(code) if truth else None
+            n_cmp += 1
+            if not near(None if mine != mine else mine, want, 1e-9):
+                bad.append((sid, m, code, mine, want))
+check("months: every value of every month is that of weather_stations.month_from_days (%d compared)" % n_cmp,
+      MON.dates == MONTHS and not bad and n_cmp > 5000, bad[:5])
+check("months: a station with six days in a row missing has no March 2019, and its days missing are counted",
+      np.isnan(MON.values["TMAX"][14, 4]) and MON.values["TMAX_Mis"][14, 4] >= 6
+      and np.isfinite(MON.values["TMAX"][13, 4]))
+check("months: a value that failed NOAA's checks is a day missing",
+      MON.values["TMIN_Mis"][0, 7] >= 1 and TRUE_MONTH[(SIDS[7], MONTHS[0])].missing["TMIN"]
+      == MON.values["TMIN_Mis"][0, 7])
+# a day of wind built from hours with no gust is not a day missing
+quiet_rows = [("Q", D(2020, 6, d), {"AWND": 3.0, "WSFG": 9.0 if d % 2 else None}, True) for d in range(1, 31)]
+loud_rows = [("Q", D(2020, 6, d), {"AWND": 3.0, "WSFG": 9.0 if d % 2 else None}, False) for d in range(1, 31)]
+mq = X.months_of_days(X.raw_from_rows(X.DAILY, ["Q"], quiet_rows))
+ml = X.months_of_days(X.raw_from_rows(X.DAILY, ["Q"], loud_rows))
+check("months: a day built from hours with wind and no gust is not missing a gust; a GHCN-Daily day is",
+      mq.values["WSFG"][0, 0] == 9.0 and mq.values["WSFG_Mis"][0, 0] == 0 and "WSFG" not in ml.values
+      and ml.values["WSFG_Mis"][0, 0] == 15, (list(mq.values), list(ml.values)))
+
+# ===========================================================================================================
+#  4. periods of the months
+# ===========================================================================================================
+two = X.raw_from_rows(X.MONTHLY, ["A", "B"], [
+    ("A", D(2020, 1, 1), {"TMAX": 10.0, "PRCP": 31.0, "EMXT": 15.0, "EMNT": -8.0, "AWDR": 350.0, "WSFG": 12.0, "WDFG": 90.0}, False),
+    ("A", D(2020, 2, 1), {"TMAX": 20.0, "PRCP": 28.0, "EMXT": 25.0, "EMNT": -3.0, "AWDR": 10.0, "WSFG": 20.0, "WDFG": 180.0}, False),
+    ("B", D(2020, 1, 1), {"TMAX": 4.0, "PRCP": 5.0}, False),
+    ("B", D(2020, 3, 1), {"TMAX": 6.0, "PRCP": 7.0}, False)])
+pl = X.plan_periods(two.dates, X.MONTHLY, X.S_OWN, "January", "February")
+v, lack = X.combine(two.values["TMAX"], pl, "mean")
+check("periods: a mean weights each month by its days (January 10 and February 20 of 2020, 31 and 29 days, make "
+      "14.83, not 15), and a station that lacks a month has none",
+      len(pl) == 1 and near(v[0, 0], (10.0 * 31 + 20.0 * 29) / 60.0, 1e-12) and np.isnan(v[0, 1])
+      and list(lack[0]) == [0, 1] and list(pl.weights) == [31.0, 29.0, 31.0], (v, lack, pl.weights))
+check("periods: total, highest, lowest", X.combine(two.values["PRCP"], pl, "sum")[0][0, 0] == 59.0
+      and X.combine(two.values["EMXT"], pl, "highest")[0][0, 0] == 25.0
+      and X.combine(two.values["EMNT"], pl, "lowest")[0][0, 0] == -8.0)
+dir_hand = math.degrees(math.atan2(31 * math.sin(math.radians(350.0)) + 29 * math.sin(math.radians(10.0)),
+                                   31 * math.cos(math.radians(350.0)) + 29 * math.cos(math.radians(10.0)))) % 360.0
+check("periods: a mean direction is that of the mean unit vector, each month weighted by its days (350 for 31 "
+      "days and 10 for 29 make 359.7, not 180 and not 0)",
+      near(X.combine(two.values["AWDR"], pl, "vector")[0][0, 0], dir_hand, 1e-9) and 359.6 < dir_hand < 359.7,
+      (X.combine(two.values["AWDR"], pl, "vector")[0][0, 0], dir_hand))
+check("periods: the direction of a fastest wind is that of the month with the highest speed",
+      X.combine(two.values["WDFG"], pl, "dirof", speed=two.values["WSFG"])[0][0, 0] == 180.0)
+vk, lk = X.combine(two.values["TMAX"], pl, "mean", keep_incomplete=True)
+check("periods kept though incomplete: made of the months there are, with the months lacking counted",
+      vk[0, 1] == 4.0 and lk[0, 1] == 1 and near(vk[0, 0], 890.0 / 60.0, 1e-12))
+plm = X.plan_periods(MON.dates, X.MONTHLY, X.S_YEAR)
+for kind in ("sum", "mean", "highest", "lowest", "vector"):
+    pass
+a_, la_ = X.combine(MON.values["PRCP"], plm, "sum", True)
+b_, lb_ = plm.sums(MON.values["PRCP"], True)
+check("periods: the sums made in one multiplication are those made period by period",
+      np.allclose(a_, b_, equal_nan=True) and np.array_equal(la_, lb_))
+a_, _l = X.combine(MON.values["PRCP"], plm, "sum", False)
+b_, _l = plm.sums(MON.values["PRCP"], False)
+check("periods: and so when every month is asked for", np.allclose(a_, b_, equal_nan=True) and np.isnan(a_[0, 3])
+      and np.isfinite(a_[1, 3]))
+DIM = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+t_hand = sum(TRUE_MONTH[(SIDS[0], D(2019, m, 1))].values["TMAX"] * DIM[m - 1] for m in range(1, 13)) / 365.0
+t_plain = sum(TRUE_MONTH[(SIDS[0], D(2019, m, 1))].values["TMAX"] for m in range(1, 13)) / 12.0
+t_got = X.combine(MON.values["TMAX"], plm, "mean")[0][1, 0]
+check("periods: a year's mean temperature is its months' means weighted by their days, by hand (and that is not "
+      "the plain mean of the twelve)", near(t_got, t_hand, 1e-9) and abs(t_hand - t_plain) > 1e-6,
+      (t_got, t_hand, t_plain))
+ply_s = X.plan_periods(MON.dates, X.MONTHLY, X.S_SEASON)
+check("periods: the weights are the months' own days, leap year and all, and a plan cut down keeps them",
+      list(plm.weights[:3]) == [31.0, 28.0, 31.0] and plm.weights[25] == 29.0 and len(plm.weights) == 36
+      and np.array_equal(ply_s.only(lambda p_: p_.year == 2019).weights, plm.weights)
+      and np.array_equal(X.plan_periods(RAW.dates, X.DAILY, X.S_EACH).weights, np.ones(len(RAW.dates))))
+hand = sum(TRUE_MONTH[(SIDS[0], D(2019, m, 1))].values["PRCP"] for m in range(1, 13))
+check("periods: a year's precipitation is the sum of its twelve months, by hand", near(a_[1, 0], hand, 1e-6),
+      (a_[1, 0], hand))
+ident = X.plan_periods(MON.dates, X.MONTHLY, X.S_MONTH)
+check("periods: each month is the month itself", ident.identity and np.array_equal(
+    X.combine(MON.values["TMAX"], ident, "mean")[0], MON.values["TMAX"], equal_nan=True))
+sp = X.sum_present(MON.values["TMAX_Mis"], plm)
+check("periods: days missing add up over the months there are",
+      near(sp[1, 0], sum(TRUE_MONTH[(SIDS[0], D(2019, m, 1))].missing["TMAX"] for m in range(1, 13))))
+yrs = np.array([[1.0, 350.0], [2.0, 10.0], [6.0, np.nan], [np.nan, np.nan]])
+pl4 = X.plan_periods([D(2017 + i, 7, 1) for i in range(4)], X.MONTHLY, X.S_OWN, "July", "July")
+g, mem, got = X.across_the_years(yrs, pl4, "mean")
+check("across the years: mean, lowest and highest year, sample standard deviation, years counted",
+      len(g) == 1 and near(got["mean"][0, 0], 3.0) and got["ylo"][0, 0] == 1 and got["yhi"][0, 0] == 6
+      and near(got["ysd"][0, 0], math.sqrt(((1 - 3) ** 2 + (2 - 3) ** 2 + (6 - 3) ** 2) / 2.0)) and got["yn"][0, 0] == 3)
+got = X.across_the_years(yrs, pl4, "vector")[2]
+check("across the years: a direction is the mean of its years' unit vectors",
+      near(got["mean"][0, 1] % 360.0, 0.0, 1e-9) or near(got["mean"][0, 1], 360.0, 1e-9))
+
+# ===========================================================================================================
+#  5. counts of days
+# ===========================================================================================================
+jan = [("H", D(2021, 1, d), {"TMAX": float(d), "PRCP": 0.0 if d % 3 else 2.0}, False) for d in range(1, 32)
+       if d not in (4, 5, 6)]
+feb = [("H", D(2021, 2, d), {"TMAX": 30.0, "PRCP": 1.0}, False) for d in range(1, 29) if d not in (10, 11, 12, 13)]
+mar = [("H", D(2021, 3, d), {"TMAX": 30.0, "PRCP": 1.0}, False) for d in range(1, 32) if d not in (2, 9, 16, 20, 25, 30)]
+rh = X.raw_from_rows(X.DAILY, ["H"], jan + feb + mar)
+mh = X.months_of_days(rh)
+dcs = X.parse_day_counts([["TMAX", "at or above", 20, "Hot"], ["PRCP", "at or above", 1, ""],
+                          ["TMAX", "at or below", 3.0, None]], set(rh.codes))
+for dc in dcs:
+    dc.prepare(rh, mh.dates)
+c0, c1, c2 = [dc.counts()[:, 0] for dc in dcs]
+check("count of days: by hand; three days in a row missing is allowed for a temperature, four are not, six "
+      "days of a month are not; the days missing are counted",
+      c0[0] == 12 and np.isnan(c0[1]) and np.isnan(c0[2]) and list(dcs[0].missing[:, 0]) == [3, 4, 6]
+      and c2[0] == 3, (c0, dcs[0].missing[:, 0], c2))
+check("count of days: a total needs all but five days, in a row or not",
+      c1[0] == sum(1 for d in range(1, 32) if d not in (4, 5, 6) and d % 3 == 0) and c1[1] == 24 and np.isnan(c1[2]),
+      c1)
+check("count of days: each station's days moved before they are counted",
+      dcs[0].counts(shift=np.array([5.0]))[0, 0] == 17 and dcs[0].counts(np.array([0]), np.array([-5.0]))[0, 0] == 7)
+check("count of days: names (Days_n unless given) and the stems of their companions",
+      [(d.name, d.stem) for d in dcs] == [("Hot", "D1"), ("Days_2", "D2"), ("Days_3", "D3")])
+txt = X.parse_day_counts("'TMAX: Highest temperature of the day (degrees C)' 'at or above' 32.2 Hot90; "
+                         "PRCP 'at or below' 0", {"TMAX", "PRCP"})
+check("count of days: as the dialog's table hands it over", [(d.element, d.condition, d.value, d.name) for d in txt]
+      == [("TMAX", X.C_ABOVE, 32.2, "Hot90"), ("PRCP", X.C_BELOW, 0.0, "Days_2")])
+for spec, has in (([["XXXX", "at or above", 1]], "no element XXXX"), ([["TMAX", "over", 1]], "at or above"),
+                  ([["TMAX", "at or above", "hot"]], "not a number"), ([["AWDR", "at or above", 1]], "not a quantity"),
+                  ([["TMAX", "at or above", 1, "a b"]], "cannot be a column"),
+                  ([["TMAX", "at or above", 1, "TMIN"]], "already the name"),
+                  ([["TMAX", "at or above", 1, "Same"], ["TMAX", "at or above", 2, "same"]], "already the name")):
+    raises("count of days refused: %s" % has, X.StationSummaryError,
+           lambda spec=spec: X.parse_day_counts(spec, {"TMAX", "PRCP", "AWDR", "TMIN"}), has)
+
+
+# ===========================================================================================================
+#  6. the estimate at a point, against plain loops
+# ===========================================================================================================
+def plain(values_row, order, kms, n, power, rate=None, zp=None, direction=False, wet_dry=False):
+    """One value by a plain loop: the nearest n stations of ``order`` (nearest first) that have a value."""
+    use = []
+    for j, km in zip(order, kms):
+        v = values_row[j]
+        if v != v:
+            continue
+        if rate is not None and ELEV_GIVEN[j] is None:
+            continue
+        use.append((j, km, v))
+        if len(use) == n:
+            break
+    if not use or (rate is not None and zp is None):
+        return None, use
+    w = [1.0 / max(km, 0.001) ** power for _j, km, _v in use]
+    if direction:
+        e = sum(wi * math.sin(math.radians(v)) for wi, (_j, _k, v) in zip(w, use))
+        nn = sum(wi * math.cos(math.radians(v)) for wi, (_j, _k, v) in zip(w, use))
+        return math.degrees(math.atan2(e, nn)) % 360.0, use
+    vals = [v - (rate / 1000.0) * (zp - ELEV_GIVEN[j]) if rate is not None else v for j, _k, v in use]
+    if wet_dry:
+        wet = [(wi, v) for wi, v in zip(w, vals) if v > 0]
+        if sum(wi for wi, _v in wet) / sum(w) >= 0.5:
+            return sum(wi * v for wi, v in wet) / sum(wi for wi, _v in wet), use
+        return 0.0, use
+    return sum(wi * v for wi, v in zip(w, vals)) / sum(w), use
+
+
+PTS = [(1, -111.60, 35.20, 2150.0, "a"), (2, -111.45, 35.31, 1800.0, "b"), (3, -111.80, 35.05, None, "c"),
+       (4, -100.00, 30.00, 500.0, "d"), (5, float(LON[0]), float(LAT[0]), float(ELEV[0]), "e")]
+PO = X.Points([p[0] for p in PTS], [p[1] for p in PTS], [p[2] for p in PTS], [p[3] for p in PTS],
+              [p[4] for p in PTS])
+KM = 60.0
+NB = X.find_neighbors(PO.lat, PO.lon, ST.lat, ST.lon, KM)
+ok = True
+for p, pt in enumerate(PTS):
+    d = sorted((arc_km(pt[1], pt[2], float(LON[j]), float(LAT[j])), j) for j in range(N_ST))
+    inside = [(km, j) for km, j in d if km <= KM]
+    ok &= [j for _k, j in inside] == list(NB.idx[p]) and all(near(a, b, 1e-6) for (a, _j), b in zip(inside, NB.km[p]))
+check("neighbors: the stations within the distance, nearest first, as ArcGIS measures them", ok
+      and NB.none() == [3] and len(NB.idx[0]) > 5)
+BETWEEN = X.find_neighbors(ST.lat, ST.lon, ST.lat, ST.lon, KM, True)
+check("neighbors among the stations: a station is not its own neighbor, and the far one has none",
+      all(j not in BETWEEN.idx[j] for j in range(N_ST)) and not len(BETWEEN.idx[12]))
+
+PLY = X.plan_periods(MON.dates, X.MONTHLY, X.S_YEAR)
+TMAXY = X.combine(MON.values["TMAX"], PLY, "mean")[0]
+got = X.estimate(TMAXY, NB, 5, 2.0, with_used=True)
+bad = []
+for p in range(len(PTS)):
+    for k in range(len(PLY)):
+        want, use = plain(TMAXY[k], NB.idx[p], NB.km[p], 5, 2.0)
+        if not near(None if got["value"][k, p] != got["value"][k, p] else got["value"][k, p], want, 1e-9):
+            bad.append((p, k, got["value"][k, p], want))
+        if use and (got["n"][k, p] != len(use) or [u for u in got["used"][k, p] if u >= 0] != [u[0] for u in use]
+                    or not near(got["km_near"][k, p], use[0][1], 1e-9) or not near(got["km_max"][k, p], use[-1][1], 1e-9)
+                    or not near(got["km_mean"][k, p], sum(u[1] for u in use) / len(use), 1e-9)):
+            bad.append((p, k, "stations", got["used"][k, p], use))
+check("estimate: the nearest 5 stations WITH A VALUE, weighted by 1 / distance squared; the stations used, and "
+      "their nearest, mean and farthest distance", not bad and np.isnan(got["value"][:, 3]).all()
+      and np.isfinite(got["value"][:, 0]).all(), bad[:3])
+check("estimate: a rain gauge (no temperature) is passed over for the next station",
+      all(5 not in got["used"][k, p] for k in range(3) for p in range(5)) and 5 in list(NB.idx[0][:14]))
+for n, pw in ((1, 2.0), (3, 0.0), (4, 1.0), (20, 3.5)):
+    g = X.estimate(TMAXY, NB, n, pw)
+    bad = [(p, k) for p in range(5) for k in range(3)
+           if not near(None if g["value"][k, p] != g["value"][k, p] else g["value"][k, p],
+                       plain(TMAXY[k], NB.idx[p], NB.km[p], n, pw)[0], 1e-9)]
+    check("estimate: %d station(s), power %g" % (n, pw), not bad, bad[:3])
+g0 = X.estimate(TMAXY, NB, 3, 0.0, with_used=True)
+check("estimate: power 0 is the plain mean of the stations used",
+      near(g0["value"][1, 0], np.mean([TMAXY[1, j] for j in g0["used"][1, 0]]), 1e-9))
+check("estimate: a point on a station gets (nearly) that station's value",
+      abs(got["value"][1, 4] - TMAXY[1, 0]) < 1e-3 and got["km_near"][1, 4] < 1e-6)
+ga = X.estimate(TMAXY, NB, 5, 2.0, rate=7.0, needs_z=True, z_points=PO.elev, z_stations=ST.elev, with_used=True)
+bad = []
+for p in range(5):
+    for k in range(3):
+        want, use = plain(TMAXY[k], NB.idx[p], NB.km[p], 5, 2.0, rate=7.0, zp=PTS[p][3])
+        mine = ga["value"][k, p]
+        if not near(None if mine != mine else mine, want, 1e-9):
+            bad.append((p, k, mine, want))
+        if want is not None:
+            w = [1.0 / max(u[1], 0.001) ** 2 for u in use]
+            dz = sum(wi * (PTS[p][3] - ELEV_GIVEN[u[0]]) for wi, u in zip(w, use)) / sum(w)
+            if not near(ga["dz"][k, p], dz, 1e-9):
+                bad.append((p, k, "dz", ga["dz"][k, p], dz))
+check("estimate with elevation: each station's value moved to the point's elevation by the rate; a point with "
+      "no elevation has no value; a station with no elevation is not used; dz is the weighted mean difference",
+      not bad and np.isnan(ga["value"][:, 2]).all() and np.isfinite(ga["value"][:, 0]).all()
+      and all(11 not in ga["used"][k, p] for k in range(3) for p in range(5)), bad[:3])
+check("estimate with elevation: a higher point is cooler",
+      X.estimate(TMAXY, NB, 5, 2.0, rate=7.0, needs_z=True, z_points=PO.elev + 1000.0, z_stations=ST.elev)["value"][1, 0]
+      < ga["value"][1, 0] - 6.99)
+AWDRY = X.combine(MON.values["AWDR"], PLY, "vector")[0]
+gd = X.estimate(AWDRY, NB, 4, 2.0, direction=True)
+bad = [(p, k) for p in range(5) for k in range(3)
+       if not near(None if gd["value"][k, p] != gd["value"][k, p] else gd["value"][k, p],
+                   plain(AWDRY[k], NB.idx[p], NB.km[p], 4, 2.0, direction=True)[0], 1e-7)]
+one = X.Neighbors([np.array([0, 1])], [np.array([10.0, 10.0])])
+check("estimate of a direction: the weighted mean of unit vectors (350 and 10 at the same distance make 0)",
+      not bad and min(X.estimate(np.array([[350.0, 10.0]]), one, 2, 2.0, direction=True)["value"][0, 0],
+                      360 - X.estimate(np.array([[350.0, 10.0]]), one, 2, 2.0, direction=True)["value"][0, 0]) < 1e-9, bad[:3])
+three = X.Neighbors([np.array([0, 1, 2])], [np.array([10.0, 20.0, 20.0])])
+wd = X.estimate(np.array([[4.0, 0.0, 0.0], [0.0, 3.0, 5.0], [0.0, 0.0, 6.0], [np.nan, 2.0, 0.0]]), three, 3, 2.0,
+                wet_dry=True)["value"][:, 0]
+check("a day's precipitation, wet or dry first (Daymet): wet when the wet stations carry half the weight; then "
+      "the weighted mean of the wet stations only",
+      near(wd[0], 4.0) and near(wd[1], 0.0) and near(wd[2], 0.0) and near(wd[3], 2.0)
+      and near(X.estimate(np.array([[0.0, 3.0, 5.0]]), X.Neighbors([np.array([0, 1, 2])], [np.array([20.0, 10.0, 20.0])]),
+                          3, 2.0, wet_dry=True)["value"][0, 0], (4 * 3.0 + 1 * 5.0) / 5.0), wd)
+ex = X.estimate(TMAXY, NB, 3, 2.0, with_used=True, extras={"Mis": np.arange(3 * N_ST, dtype=float).reshape(3, N_ST)})
+check("estimate: a companion of the estimate is the most at any station used",
+      all(ex["Mis"][k, 0] == max(k * N_ST + j for j in ex["used"][k, 0] if j >= 0) for k in range(3)))
+# more neighbors than the first look takes
+big = np.random.default_rng(2)
+BS = 300
+blon, blat = -100 + big.uniform(-1, 1, BS), 40 + big.uniform(-1, 1, BS)
+bval = big.normal(10, 3, (6, BS))
+bval[big.random((6, BS)) < 0.85] = np.nan
+bnb = X.find_neighbors(np.array([40.0, 40.3]), np.array([-100.0, -100.2]), blat, blon, 150.0)
+gb = X.estimate(bval, bnb, 4, 2.0)
+bad = []
+for p in range(2):
+    for k in range(6):
+        use = [(j, km) for j, km in zip(bnb.idx[p], bnb.km[p]) if bval[k, j] == bval[k, j]][:4]
+        want = (sum(bval[k, j] / km ** 2 for j, km in use) / sum(1 / km ** 2 for _j, km in use)) if use else None
+        if not near(None if gb["value"][k, p] != gb["value"][k, p] else gb["value"][k, p], want, 1e-9):
+            bad.append((p, k, gb["value"][k, p], want))
+check("estimate: rows that do not find their stations among the nearest few look farther (%d neighbors)"
+      % len(bnb.idx[0]), not bad and len(bnb.idx[0]) > X.FIRST_PICK * 4 + 10, bad[:3])
+slope_t = 25.0 - 6.5 * (ST.elev - 2000.0) / 1000.0
+rate, pairs = X.implied_rate(np.vstack([slope_t, slope_t + 1.0]), BETWEEN, ST.elev)
+check("the rate the stations imply: 6.5 from stations made with 6.5; none where no pair is 200 m apart",
+      near(rate, 6.5, 1e-9) and pairs > 5
+      and X.implied_rate(np.vstack([slope_t]), BETWEEN, np.full(N_ST, 2000.0)) == (None, 0)
+      and X.implied_rate(None, BETWEEN, ST.elev) == (None, 0), (rate, pairs))
+
+# ===========================================================================================================
+#  7. the whole of it: summarize
+# ===========================================================================================================
+res = X.summarize(RAW, ST, summary=X.S_MONTH)
+names = [c.name for c in res.cols]
+check("stations, by month: the columns of the Weather Station Data tool's table of months, and no accuracy test",
+      names == ["TMAX", "EMXT", "TMIN", "EMNT", "TAVG", "PRCP", "EMXP", "SNOW", "EMSN", "EMSD", "ASTP", "AWND",
+                "AWDR", "WSFG", "WDFG", "WT16"] and res.accuracy is None and not res.estimated
+      and len(res.rows) == 36 and res.values["TMAX"].shape == (36, N_ST), names)
+check("stations, by month: the values are the months'", np.array_equal(res.values["TMAX"], MON.values["TMAX"],
+                                                                      equal_nan=True)
+      and np.array_equal(res.extra["TMAX"]["Mis"][np.isfinite(MON.values["TMAX"])],
+                         MON.values["TMAX_Mis"][np.isfinite(MON.values["TMAX"])])
+      and "Mis" not in res.extra["EMXT"] and "Mis" in res.extra["EMSD"] and "MoMis" not in res.extra["TMAX"])
+res_m = X.summarize(RAW_M, ST, summary=X.S_YEAR)
+res_d = X.summarize(RAW, ST, summary=X.S_YEAR)
+check("a table of months gives what the table of days gives",
+      [c.name for c in res_m.cols] == [c.name for c in res_d.cols]
+      and all(np.allclose(res_m.values[c.name], res_d.values[c.name], equal_nan=True) for c in res_d.cols)
+      and all(np.allclose(res_m.extra[c.name].get("Mis", 0), res_d.extra[c.name].get("Mis", 0), equal_nan=True)
+              for c in res_d.cols))
+check("stations, by year: a year with a month missing has no value; the station that starts in September has "
+      "no 2018", np.isnan(res_d.values["TMAX"][1, 4]) and np.isnan(res_d.values["TMAX"][0, 3])
+      and np.isfinite(res_d.values["TMAX"][1, 3]) and [r.label for r in res_d.rows] == ["2018", "2019", "2020"])
+res_k = X.summarize(RAW, ST, summary=X.S_YEAR, keep_incomplete=True)
+check("incomplete periods kept: the year has a value made of 11 months, and the months missing are counted",
+      np.isfinite(res_k.values["TMAX"][1, 4]) and res_k.extra["TMAX"]["MoMis"][1, 4] == 1
+      and res_k.extra["TMAX"]["MoMis"][1, 0] == 0 and res_k.extra["TMAX"]["MoMis"][0, 3] == 9
+      and near(res_k.values["TMAX"][1, 4], np.nansum(MON.values["TMAX"][12:24, 4] * np.array(DIM))
+               / np.array(DIM)[np.isfinite(MON.values["TMAX"][12:24, 4])].sum(), 1e-9),
+      (res_k.values["TMAX"][1, 4], res_k.extra["TMAX"]["MoMis"][:, [0, 3, 4]]))
+res_e = X.summarize(RAW, ST, summary=X.S_EACH, elements=["TMAX", "FMTM", "WT16", "AWDR"])
+check("stations, each day: the days as they are, with the elements given for days only",
+      [c.name for c in res_e.cols] == ["TMAX", "AWDR", "FMTM", "WT16"] and len(res_e.rows) == len(DAYS)
+      and np.array_equal(res_e.values["TMAX"], RAW.values["TMAX"], equal_nan=True) and res_e.each_day)
+res_c = X.summarize(RAW, ST, summary=X.S_SEASON, elements=["TMAX: Highest temperature of the day (degrees C)"])
+check("elements chosen by the dialog's label; seasons: the first (December 2017 to February 2018) lacks a month "
+      "and is left out", [c.name for c in res_c.cols] == ["TMAX", "EMXT"] and "2018 DJF" in res_c.left_out
+      and res_c.rows[0].label == "2018 MAM", (res_c.left_out, [r.label for r in res_c.rows][:3]))
+res_a = X.summarize(RAW, ST, summary=X.S_ALL, elements=["PRCP"])
+check("the whole span: one period, and only the stations with every month have a value",
+      len(res_a.rows) == 1 and np.isfinite(res_a.values["PRCP"][0, 0]) and np.isnan(res_a.values["PRCP"][0, 3])
+      and near(res_a.values["PRCP"][0, 0], np.nansum(MON.values["PRCP"][:, 0]), 1e-6))
+w = []
+res_x = X.summarize(RAW, ST, summary=X.S_YEAR, elements=["TMAX", "EVAP", "FMTM"], warn=w.append)
+check("an element the table has no value of is named, not refused", res_x.absent == ["EVAP", "FMTM"]
+      and [c.name for c in res_x.cols] == ["TMAX", "EMXT"])
+for kw, has in ((dict(elements=["BOGUS"]), "not an element"), (dict(elements=["EVAP"]), "holds no value"),
+                (dict(summary="Each fortnight"), "not one of the ways"), (dict(n_stations=0), "from 1 to 20"),
+                (dict(n_stations=21), "from 1 to 20"), (dict(max_km=0), "more than 0"),
+                (dict(power=9), "power of the distance"), (dict(method="Kriging"), "ways to estimate"),
+                (dict(summary=X.S_EACH, day_counts=[["TMAX", "at or above", 30]]), "a month or longer"),
+                (dict(date_from=D(2030, 1, 1)), "holds no value of these stations")):
+    raises("summarize refused: %s" % has, X.StationSummaryError,
+           lambda kw=kw: X.summarize(RAW if "date_from" not in kw else X.raw_from_rows(
+               X.DAILY, SIDS, as_rows(), kw["date_from"]), ST, **{k: v for k, v in kw.items() if k != "date_from"}),
+           has)
+raises("counts of days from a table of months are refused", X.StationSummaryError,
+       lambda: X.summarize(RAW_M, ST, summary=X.S_YEAR, day_counts=[["TMAX", "at or above", 30]]), "table of days")
+
+# --- at points
+COUNTS = [["TMAX", "at or above", 25, "Hot"], ["TMIN", "at or below", 0, ""], ["PRCP", "at or above", 5, "Wet"]]
+res_p = X.summarize(RAW, ST, PO, summary=X.S_YEAR, max_km=KM, adjust=True, day_counts=COUNTS)
+names = [c.name for c in res_p.cols]
+check("points, by year: the direction of the gust, station pressure and weather types are left to the stations",
+      names == ["TMAX", "EMXT", "TMIN", "EMNT", "TAVG", "PRCP", "EMXP", "SNOW", "EMSN", "EMSD", "AWND", "AWDR",
+                "WSFG", "Hot", "Days_2", "Wet"] and [d[0] for d in res_p.dropped] == ["ASTP", "WDFG", "WT16"]
+      and res_p.estimated and res_p.accuracy is not None, (names, res_p.dropped))
+SV = {c.name: X.combine(MON.values[c.name], PLY, c.kind, False,
+                        MON.values.get(c.partner) if c.partner else None)[0] for c in res_p.cols if c.count is None}
+bad = []
+for c in res_p.cols:
+    if c.count is not None:
+        continue
+    rate = {"max": 7.0, "min": 3.0, "avg": 5.0}.get(c.adjust)
+    for p in range(5):
+        for k in range(3):
+            want = plain(SV[c.name][k], NB.idx[p], NB.km[p], 5, 2.0, rate=rate, zp=PTS[p][3],
+                         direction=c.direction)[0]
+            mine = res_p.values[c.name][k, p]
+            if not near(None if mine != mine else mine, want, 1e-7):
+                bad.append((c.name, p, k, mine, want))
+check("points, by year: every column is the plain loop's, the temperatures moved by 7 (highest), 3 (lowest) and "
+      "5 (mean) degrees for every 1,000 m", not bad and res_p.no_station == [3] and res_p.no_elevation == [2]
+      and np.isnan(res_p.values["TMAX"][:, 2]).all() and np.isfinite(res_p.values["PRCP"][:, 2]).all(), bad[:3])
+# counts of days: move, count at each station, blend
+bad = []
+for name, code, test, rate in (("Hot", "TMAX", lambda v: v >= 25, 7.0), ("Days_2", "TMIN", lambda v: v <= 0, 3.0),
+                               ("Wet", "PRCP", lambda v: v >= 5, None)):
+    el_total = code == "PRCP"
+    for p in (0, 1, 4):
+        zp = PTS[p][3]
+        per_station = np.full((3, N_ST), np.nan)
+        for j in range(N_ST):
+            if rate is not None and ELEV_GIVEN[j] is None:
+                continue
+            shift = -(rate / 1000.0) * (zp - ELEV_GIVEN[j]) if rate is not None else 0.0
+            for y in range(3):
+                total, good = 0, True
+                for m in range(1, 13):
+                    first = D(2018 + y, m, 1)
+                    n_days = (X._next_month(first) - first).days
+                    vals = [DAY_ROWS.get((SIDS[j], first + datetime.timedelta(days=i)), ({}, set(), False))
+                            for i in range(n_days)]
+                    vals = [None if (code not in v[0] or code in v[1]) else v[0][code] for v in vals]
+                    miss = [v is None for v in vals]
+                    run = best = 0
+                    for f in miss:
+                        run = run + 1 if f else 0
+                        best = max(best, run)
+                    if sum(miss) > 5 or (not el_total and best > 3) or all(miss):
+                        good = False
+                        break
+                    total += sum(1 for v in vals if v is not None and test(v + shift))
+                if good:
+                    per_station[y, j] = total
+        for k in range(3):
+            want = plain(per_station[k], NB.idx[p], NB.km[p], 5, 2.0)[0]
+            mine = res_p.values[name][k, p]
+            if not near(None if mine != mine else mine, want, 1e-7):
+                bad.append((name, p, k, mine, want))
+check("counts of days at points: each station's days moved to the point's elevation, counted there by NOAA's "
+      "rule for a month, added up over the year, and then weighted (plain loops over the days)", not bad, bad[:4])
+check("counts of days at points: a count of a temperature is not what the unmoved counts would give",
+      abs(res_p.values["Hot"][1, 1] - X.summarize(RAW, ST, PO, summary=X.S_YEAR, max_km=KM, adjust=False,
+                                                  day_counts=COUNTS, accuracy=False).values["Hot"][1, 1]) > 1.0)
+check("points: the companions (stations used, distances, elevation difference, days missing)",
+      set(res_p.extra["TMAX"]) == {"Mis", "N", "kmNr", "kmAv", "kmMx", "dz"}
+      and set(res_p.extra["PRCP"]) == {"Mis", "N", "kmNr", "kmAv", "kmMx"} and res_p.used["TMAX"].shape == (3, 5, 5)
+      and "dz" in res_p.extra["Hot"] and "dz" not in res_p.extra["Wet"] and res_p.extra["TMAX"]["N"][1, 0] == 5)
+res_n = X.summarize(RAW, ST, PO, summary=X.S_YEAR, max_km=KM, method=X.M_NEAREST, elements=["PRCP"])
+check("the nearest station alone: its value, whatever number of stations was typed",
+      res_n.settings["n"] == 1 and near(res_n.values["PRCP"][1, 0], plain(SV["PRCP"][1], NB.idx[0], NB.km[0], 1, 2.0)[0])
+      and res_n.used["PRCP"].shape == (3, 5, 1))
+res_y = X.summarize(RAW, ST, PO, summary=X.S_MONTH, across_years=True, max_km=KM, elements=["TMAX", "AWDR"])
+m_est = X.summarize(RAW, ST, PO, summary=X.S_MONTH, max_km=KM, elements=["TMAX", "AWDR"], accuracy=False)
+jan_ = m_est.values["TMAX"][[0, 12, 24], 0]
+check("across the years, at points: each year's period is estimated, then the years are averaged at the point",
+      len(res_y.rows) == 12 and res_y.rows[0].label == "January" and near(res_y.values["TMAX"][0, 0], jan_.mean(), 1e-9)
+      and near(res_y.extra["TMAX"]["ysd"][0, 0], jan_.std(ddof=1), 1e-9) and res_y.extra["TMAX"]["yn"][0, 0] == 3
+      and res_y.extra["TMAX"]["ylo"][0, 0] == jan_.min() and set(res_y.extra["AWDR"]) == {"yn"} and not res_y.used)
+res_ed = X.summarize(RAW, ST, PO, summary=X.S_EACH, max_km=KM, elements=["PRCP", "TMAX"], adjust=True,
+                     date_from=D(2019, 6, 1), date_to=D(2019, 6, 30))
+RAW_J = X.raw_from_rows(X.DAILY, SIDS, as_rows(), D(2019, 6, 1), D(2019, 6, 30))
+bad = []
+for p in (0, 1):
+    for k in range(30):
+        want = plain(RAW_J.values["PRCP"][k], NB.idx[p], NB.km[p], 5, 2.0, wet_dry=True)[0]
+        if not near(res_ed.values["PRCP"][k, p], want, 1e-9):
+            bad.append((p, k, res_ed.values["PRCP"][k, p], want))
+check("each day at points: precipitation wet or dry first; 30 days of June 2019", not bad and len(res_ed.rows) == 30
+      and (res_ed.values["PRCP"][:, 0] == 0).any() and res_ed.accuracy.rows[1]["wet_right"] is not None, bad[:3])
+
+# --- the accuracy test, against a plain loop
+acc = res_p.accuracy
+bad = []
+for row in acc.rows:
+    c = next(c for c in res_p.cols if c.name == row["name"])
+    if c.count is not None:
+        continue
+    rate = {"max": 7.0, "min": 3.0, "avg": 5.0}.get(c.adjust)
+    errs, lost = [], 0
+    per = {}
+    for j in range(N_ST):
+        for k in range(3):
+            obs = SV[c.name][k, j]
+            if obs != obs:
+                continue
+            est = plain(SV[c.name][k], BETWEEN.idx[j], BETWEEN.km[j], 5, 2.0, rate=rate, zp=ELEV_GIVEN[j],
+                        direction=c.direction)[0]
+            if est is None:
+                lost += 1
+                continue
+            e = est - obs
+            if c.direction:
+                e = abs(e) % 360.0
+                e = 360.0 - e if e > 180 else e
+            errs.append(e)
+            per.setdefault(j, []).append(e)
+    want = (len(errs), np.mean(np.abs(errs)), np.mean(errs), math.sqrt(np.mean(np.square(errs))), lost)
+    mine = (row["n"], row["mae"], row["bias"], row["rmse"], row["not_est"])
+    if not (mine[0] == want[0] and near(mine[1], want[1], 1e-7) and near(mine[3], want[3], 1e-7) and mine[4] == want[4]
+            and (c.direction or near(mine[2], want[2], 1e-7))):
+        bad.append((row["name"], mine, want))
+    each = acc.by_station[c.name]
+    for j, e in per.items():
+        if each["n"][j] != len(e) or not near(each["mae"][j], np.mean(np.abs(e)), 1e-7):
+            bad.append((row["name"], "station", j))
+check("accuracy test: every station from the others with the run's settings; values tested, mean absolute "
+      "error, bias and root mean squared error, of all and of each station (plain loops)", not bad
+      and len(acc.rows) == len(res_p.cols), bad[:3])
+arow = {r["name"]: r for r in acc.rows}
+check("accuracy test: a total also as a percent of the mean recorded; a direction by the smaller angle, with "
+      "no bias; the station with no neighbor is counted as not estimated",
+      near(arow["PRCP"]["pct_mae"], 100 * arow["PRCP"]["mae"] / arow["PRCP"]["mean"]) and arow["TMAX"]["pct_mae"] is None
+      and arow["AWDR"]["bias"] != arow["AWDR"]["bias"] and 0 <= arow["AWDR"]["mae"] <= 180
+      and acc.by_station["PRCP"]["not_est"][12] == 3 and acc.by_station["PRCP"]["n"][12] == 0
+      and arow["TMAX"]["mae"] < 1.5, (arow["PRCP"], arow["AWDR"]))
+check("accuracy test: the adjusted temperatures do better than the unadjusted ones in these mountains",
+      arow["TMAX"]["mae"] < X.summarize(RAW, ST, PO, summary=X.S_YEAR, max_km=KM, elements=["TMAX"])
+      .accuracy.rows[0]["mae"])
+check("the rate the stations imply is reported with every estimate",
+      abs(res_p.rates["TMAX"][0] - 7.2) < 0.4 and abs(res_p.rates["TMIN"][0] - 3.1) < 0.4 and res_p.rates["TMAX"][1] > 5,
+      res_p.rates)
+res_s = X.summarize(RAW, ST, summary=X.S_YEAR, elements=["TMAX"], max_km=KM, adjust=True, accuracy=True)
+check("the stations themselves, with the accuracy test asked for: the test alone is run",
+      not res_s.estimated and res_s.accuracy is not None
+      and near(res_s.accuracy.rows[0]["mae"], arow["TMAX"]["mae"], 1e-9) and "N" not in res_s.extra["TMAX"])
+lines = X.accuracy_lines(res_p)
+check("accuracy test in words", lines[0].startswith("Accuracy test (leave-one-out cross-validation)")
+      and any(l.startswith("TMAX (") and "mean absolute error" in l and "bias" in l and "root mean squared error" in l
+              for l in lines) and any(l.startswith("AWDR") and "smaller angle" in l for l in lines)
+      and any("% of the mean value recorded" in l for l in lines), lines[:3])
+hw = " ".join(X.how_words(res_p))
+check("how the numbers were made, in words", "Global Summary of the Month" in hw
+      and "each month weighted by its number of days" in hw
+      and "1 / distance to the power 2" in hw and "7 degrees C for every 1,000 m" in hw and "-999" in hw
+      and "moved to the point's elevation first and counted there" in hw and "QC_Flags" in hw, hw[:300])
+check("how the numbers were made: unadjusted temperatures are said to be unadjusted; Daymet is named for a "
+      "day's precipitation", "NOT adjusted for elevation" in " ".join(X.how_words(res_y))
+      and "Thornton et al. 1997" in " ".join(X.how_words(res_ed)))
+rw = X.rate_words(res_p)
+check("the rate in words", "falls 7." in rw and "The run used 7 and 3." in rw and "pairs" in rw, rw)
+
+# ===========================================================================================================
+#  8. ArcGIS: the station points, the tables, the points
+# ===========================================================================================================
+def make_stations(path, sr=WGS, skip=()):
+    ws, name = os.path.split(path)
+    arcpy.management.CreateFeatureclass(ws, name, "POINT", spatial_reference=sr)
+    arcpy.management.AddFields(path, [["Station_ID", "TEXT", "", 11], ["Name", "TEXT", "", 60], ["Elev_m", "DOUBLE"]])
+    with arcpy.da.InsertCursor(path, ["SHAPE@", "Station_ID", "Name", "Elev_m"]) as cur:
+        for j, sid in enumerate(SIDS):
+            if j in skip:
+                continue
+            g = arcpy.PointGeometry(arcpy.Point(float(LON[j]), float(LAT[j])), WGS)
+            if sr.factoryCode != 4326:
+                g = g.projectAs(sr)
+            cur.insertRow([g, sid, "Station %d" % (j + 1), ELEV_GIVEN[j] if ELEV_GIVEN[j] is not None else -999.9])
+    return path
+
+
+def make_table(path, daily=True):
+    """A table as the Weather Station Data tool writes it: its own columns (weather_stations._table_fields)."""
+    target = MH.TableTarget(path)
+    build, dbf = target.build, target.is_dbf
+    fields = W._table_fields(types.SimpleNamespace(step=W.STEP_DAILY if daily else W.STEP_MONTHLY, codes=CODES))
+    if dbf:
+        for f in fields:
+            f[0] = f[0][:10]
+    ws, name = os.path.split(build)
+    arcpy.management.CreateTable(ws, name)
+    arcpy.management.AddFields(build, [[f[0], f[1], f[2], f[3] or "", "", ""] for f in fields])
+    if dbf:
+        arcpy.management.DeleteField(build, ["Field1"])
+    names_, kinds = [f[0] for f in fields], [f[1] for f in fields]
+    with arcpy.da.InsertCursor(build, names_) as cur:
+        if daily:
+            for (sid, day), (v, failed, built) in sorted(DAY_ROWS.items()):
+                row = [sid, datetime.datetime(day.year, day.month, day.day),
+                       W.SOURCE_HOURS if built else W.SOURCE_DAILY, None, None, None, None,
+                       " ".join(sorted(failed)) or None, None, None] + [v.get(n) for n in names_[10:]]
+                cur.insertRow(MH.shp_safe_attrs(row, kinds) if dbf else row)
+        else:
+            for (sid, m), mr in sorted(TRUE_MONTH.items()):
+                row = [sid, m.year, m.month, datetime.datetime(m.year, m.month, 1), mr.source, mr.days]
+                for n in names_[6:]:
+                    row.append(mr.missing.get(n[:-4]) if n.endswith("_Mis") else
+                               mr.accumulated.get(n[:-4]) if n.endswith("_Acc") else mr.values.get(n))
+                cur.insertRow(MH.shp_safe_attrs(row, kinds) if dbf else row)
+    return target.finish()
+
+
+FC = make_stations(os.path.join(gdb, "stations"))
+UTM = arcpy.SpatialReference(26912)
+FC_UTM = make_stations(os.path.join(gdb, "stations_utm"), UTM)
+T_DAY = make_table(os.path.join(gdb, "days"))
+T_MON = make_table(os.path.join(gdb, "months"), False)
+T_DBF = make_table(os.path.join(work, "days.dbf"))
+T_CSV = make_table(os.path.join(work, "days.csv"))
+
+st, notes = X.read_stations(FC)
+check("stations read: IDs, places, elevations (NOAA's -999.9 is none), names",
+      st.sids == SIDS and np.allclose(st.lon, LON) and np.allclose(st.lat, LAT) and np.isnan(st.elev[11])
+      and np.allclose(st.elev[:11], ELEV[:11]) and notes["no_elev"] == 1 and st.names[2] == "Station 3"
+      and notes["duplicates"] == [])
+st_u, _n = X.read_stations(FC_UTM)
+check("stations read from another coordinate system: brought to WGS 84 (within a meter or two of the datum)",
+      max(float(X.geodesic_km(a, b, c, d)) for a, b, c, d in zip(st_u.lat, st_u.lon, LAT, LON)) < 0.003,
+      max(float(X.geodesic_km(a, b, c, d)) for a, b, c, d in zip(st_u.lat, st_u.lon, LAT, LON)))
+arcpy.management.MakeFeatureLayer(FC, "wss_some", "Station_ID NOT IN ('%s', '%s')" % (SIDS[1], SIDS[13]))
+st_q, _n = X.read_stations("wss_some")
+check("stations read: only those the layer shows (a definition query)",
+      st_q.sids == [s for j, s in enumerate(SIDS) if j not in (1, 13)])
+with arcpy.da.InsertCursor(FC_UTM, ["SHAPE@XY", "Station_ID"]) as cur:
+    cur.insertRow([(440000.0, 3890000.0), SIDS[0]])
+check("stations read: an ID on two points is said, and the first is used",
+      X.read_stations(FC_UTM)[1]["duplicates"] == [SIDS[0]] and len(X.read_stations(FC_UTM)[0]) == N_ST)
+arcpy.management.CreateFeatureclass(gdb, "polys", "POLYGON", spatial_reference=WGS)
+raises("stations must be points", X.StationSummaryError, lambda: X.read_stations(os.path.join(gdb, "polys")),
+       "must be points")
+arcpy.management.CreateFeatureclass(gdb, "bare", "POINT", spatial_reference=WGS)
+raises("stations need a Station_ID", X.StationSummaryError, lambda: X.read_stations(os.path.join(gdb, "bare")),
+       "no field Station_ID")
+
+
+def same_raw(a, b, tol=1e-9):
+    return (a.step == b.step and a.dates == b.dates and sorted(a.values) == sorted(b.values)
+            and all(np.allclose(a.values[c], b.values[c], atol=tol, equal_nan=True) for c in a.values))
+
+
+# what the table holds: the values that failed NOAA's checks are in it (the run kept them) and named in QC_Flags
+RAW_T = X.read_table(T_DAY, ST)
+check("table of days read from a geodatabase: the values made here, the flagged ones left out and counted",
+      same_raw(RAW_T, RAW) and RAW_T.failed == sum(len(f) for _v, f, _b in DAY_ROWS.values()) and RAW_T.failed > 5
+      and np.array_equal(RAW_T.built, RAW.built) and RAW_T.unknown == [], (RAW_T.failed, sorted(RAW_T.values)))
+RAW_DBF = X.read_table(T_DBF, ST)
+check("table of days read from a dBASE table, where no value is -999", same_raw(RAW_DBF, RAW)
+      and np.array_equal(RAW_DBF.built, RAW.built), (sorted(RAW_DBF.values), sorted(RAW.values)))
+RAW_CSV = X.read_table(T_CSV, ST)
+check("table of days read from comma-separated text, where no value is an empty cell", same_raw(RAW_CSV, RAW)
+      and np.array_equal(RAW_CSV.built, RAW.built), (sorted(RAW_CSV.values), RAW_CSV.dates[:1], RAW_CSV.rows))
+check("table of months read", same_raw(X.read_table(T_MON, ST), RAW_M))
+slow = X._columns_slow(arcpy, T_DAY, ["Station_ID", "Day", "Source", "QC_Flags", "TMAX"], X.DAILY,
+                       {s: j for j, s in enumerate(SIDS)}, 2)
+fast = X._columns_fast(arcpy, T_DAY, {f.name.lower(): f for f in arcpy.ListFields(T_DAY)},
+                       ["Station_ID", "Day", "Source", "QC_Flags", "TMAX"], X.DAILY, {s: j for j, s in enumerate(SIDS)})
+check("the table read a row at a time is the table read in one piece",
+      np.array_equal(slow[0], fast[0]) and np.array_equal(slow[1], fast[1])
+      and np.allclose(slow[3][0], fast[3][0], equal_nan=True)
+      and [str(x or "") for x in slow[2]["QC_Flags"]] == [str(x or "") for x in fast[2]["QC_Flags"]])
+arcpy.management.MakeTableView(T_DAY, "wss_rows", "Day >= timestamp '2019-01-01 00:00:00' AND Station_ID <> '%s'" % SIDS[2])
+RAW_V = X.read_table("wss_rows", ST)
+check("table read: only the rows the table shows (a definition query)", RAW_V.dates[0] == D(2019, 1, 1)
+      and np.isnan(RAW_V.values["TMAX"][:, 2]).all() and np.isfinite(RAW_V.values["TMAX"][:, 0]).any())
+RAW_R = X.read_table(T_DAY, st_q, D(2019, 2, 10), D(2019, 3, 20))
+check("table read: rows of stations that are not among the points, and of other dates, are counted and left out",
+      RAW_R.dates[0] == D(2019, 2, 10) and RAW_R.dates[-1] == D(2019, 3, 20) and RAW_R.other > 1500
+      and RAW_R.outside > 10000 and len(RAW_R.sids) == N_ST - 2, (RAW_R.other, RAW_R.outside))
+arcpy.management.CreateTable(gdb, "hours")
+arcpy.management.AddFields(os.path.join(gdb, "hours"), [["Station_ID", "TEXT", "", 11], ["Time_UTC", "DATE"],
+                                                        ["Hour_UTC", "SHORT"], ["TEMP", "DOUBLE"]])
+raises("a table of hours is refused, with what to do", X.StationSummaryError,
+       lambda: X.read_table(os.path.join(gdb, "hours"), ST), "time step set to")
+raises("another table is refused", X.StationSummaryError, lambda: X.read_table(FC, ST), "no column Day")
+o = X.outline(T_DAY)
+check("the dialog's look at a table: days, with its elements; and what it lists",
+      o["step"] == X.DAILY and o["why"] is None and set(CODES) == set(o["codes"])
+      and X.element_choices(o["codes"], X.DAILY, X.S_MONTH)[:3] == [
+          "TMAX: Highest temperature of the day (degrees C)", "TMIN: Lowest temperature of the day (degrees C)",
+          "TAVG: Mean temperature (degrees C)"]
+      and "FMTM" not in " ".join(X.element_choices(o["codes"], X.DAILY, X.S_MONTH))
+      and any(c.startswith("FMTM") for c in X.element_choices(o["codes"], X.DAILY, X.S_EACH))
+      and X.outline(T_MON)["step"] == X.MONTHLY and X.outline(os.path.join(gdb, "hours"))["why"] == X.HOURLY_REFUSED
+      and X.outline(os.path.join(gdb, "nothing_here"))["step"] is None,
+      (o, X.element_choices(o["codes"], X.DAILY, X.S_MONTH)[:3]))
+check("the dialog's list for a table of months is that of the table of days",
+      X.element_choices(X.outline(T_MON)["codes"], X.MONTHLY, X.S_YEAR)
+      == X.element_choices(o["codes"], X.DAILY, X.S_YEAR), X.element_choices(X.outline(T_MON)["codes"], X.MONTHLY, X.S_YEAR))
+check("the elements a count of days can be taken of", [c.split(":")[0] for c in X.countable(o["codes"])]
+      == ["TMAX", "TMIN", "PRCP", "SNOW", "SNWD", "ASTP", "AWND", "WSFG"], X.countable(o["codes"]))
+
+# --- the points and their elevations
+PT_FC = os.path.join(gdb, "pts")
+arcpy.management.CreateFeatureclass(gdb, "pts", "POINT", spatial_reference=WGS)
+arcpy.management.AddFields(PT_FC, [["Site", "TEXT", "", 20], ["Elev_ft", "DOUBLE"], ["Words", "TEXT", "", 10]])
+with arcpy.da.InsertCursor(PT_FC, ["SHAPE@XY", "Site", "Elev_ft"]) as cur:
+    for p in PTS:
+        cur.insertRow([(p[1], p[2]), p[4], None if p[3] is None else p[3] / 0.3048])
+po, pn = X.read_points(PT_FC, "Site", X.E_FIELD, "Elev_ft", None, X.U_FT)
+check("points read: places, the user's field, elevations from a field in feet",
+      np.allclose(po.lon, PO.lon) and np.allclose(po.lat, PO.lat) and po.idents == ["a", "b", "c", "d", "e"]
+      and np.allclose(po.elev[[0, 1, 3, 4]], PO.elev[[0, 1, 3, 4]]) and np.isnan(po.elev[2])
+      and pn["elevation"] == "the field Elev_ft (feet)", (po.elev, pn))
+check("points read without elevations", np.isnan(X.read_points(PT_FC)[0].elev).all())
+raises("a field of elevations needs its units", X.StationSummaryError,
+       lambda: X.read_points(PT_FC, None, X.E_FIELD, "Elev_ft"), "Choose the units")
+raises("a field of elevations must hold numbers", X.StationSummaryError,
+       lambda: X.read_points(PT_FC, None, X.E_FIELD, "Words", None, X.U_M), "does not hold numbers")
+raises("points with no Z values", X.StationSummaryError,
+       lambda: X.read_points(PT_FC, None, X.E_Z, None, None, X.U_M), "no Z values")
+raises("polygons are refused, with what to do", X.StationSummaryError,
+       lambda: X.read_points(os.path.join(gdb, "polys")), "points that stand for them")
+check("units: meters, feet, US survey feet", X.unit_factor("Meters") == 1.0 and X.unit_factor("feet") == 0.3048
+      and near(X.unit_factor(X.U_FTUS), 0.3048006096, 1e-9) and X.unit_factor("cubits") is None)
+check("vertical units of a coordinate system: said when it has one",
+      X._vertical(arcpy.SpatialReference(26912, 5703)) == (1.0, "Meter")
+      and X._vertical(arcpy.SpatialReference(26912)) == (None, None)
+      and near(X._vertical(arcpy.SpatialReference(26912, 6360))[0], 0.3048006096, 1e-9))
+ZFT = arcpy.SpatialReference(4326, 6360)
+arcpy.management.CreateFeatureclass(gdb, "pts_z", "POINT", spatial_reference=ZFT, has_z="ENABLED")
+with arcpy.da.InsertCursor(os.path.join(gdb, "pts_z"), ["SHAPE@"]) as cur:
+    for p in PTS[:2]:
+        cur.insertRow([arcpy.PointGeometry(arcpy.Point(p[1], p[2], p[3] / 0.3048006096), ZFT, True)])
+pz, pzn = X.read_points(os.path.join(gdb, "pts_z"), None, X.E_Z)
+check("elevations from Z values: the units are those of the vertical coordinate system, with none asked for",
+      np.allclose(pz.elev, [2150.0, 1800.0], atol=1e-4) and "vertical coordinate system" in pzn["elevation"],
+      (pz.elev, pzn))
+# a raster that is a plane, so that the interpolation between cell centers is exact
+from osgeo import gdal, osr  # noqa: E402
+
+gdal.UseExceptions()
+
+TIF = os.path.join(work, "dem.tif")
+X0, Y0, CELL, NX, NY = 380000.0, 3960000.0, 250.0, 420, 420
+
+
+def plane(x, y):
+    return 1500.0 + 0.004 * (x - X0) + 0.003 * (Y0 - y)
+
+
+ds = gdal.GetDriverByName("GTiff").Create(TIF, NX, NY, 1, gdal.GDT_Float32)
+ds.SetGeoTransform((X0, CELL, 0, Y0, 0, -CELL))
+srs = osr.SpatialReference()
+srs.ImportFromEPSG(26912)
+ds.SetProjection(srs.ExportToWkt())
+xs = X0 + (np.arange(NX) + 0.5) * CELL
+ys = Y0 - (np.arange(NY) + 0.5) * CELL
+grid = plane(xs[None, :], ys[:, None]).astype("float32")
+utm_pts = [arcpy.PointGeometry(arcpy.Point(p[1], p[2]), WGS).projectAs(UTM).firstPoint for p in PTS]
+hole_c, hole_r = int((utm_pts[1].X - X0) // CELL), int((Y0 - utm_pts[1].Y) // CELL)
+grid[hole_r, hole_c + 1] = -9999.0               # a cell with no value beside the second point's cell
+band = ds.GetRasterBand(1)
+band.SetNoDataValue(-9999.0)
+band.WriteArray(grid)
+band.FlushCache()
+band = None
+ds = None
+pr, prn = X.read_points(PT_FC, None, X.E_RASTER, None, TIF, X.U_M)
+check("elevations from a raster: interpolated between the four cell centers (a plane is returned exactly); a "
+      "point off the raster has none",
+      near(pr.elev[0], plane(utm_pts[0].X, utm_pts[0].Y), 0.05) and near(pr.elev[2], plane(utm_pts[2].X, utm_pts[2].Y), 0.05)
+      and np.isnan(pr.elev[3]) and prn["elevation"] == "the raster dem (meters)",
+      (pr.elev, plane(utm_pts[0].X, utm_pts[0].Y), prn))
+check("elevations from a raster: beside a cell with no value, the value of the point's own cell",
+      near(pr.elev[1], float(plane(xs[hole_c], ys[hole_r])), 0.01) or near(pr.elev[1], plane(utm_pts[1].X, utm_pts[1].Y), 0.05),
+      (pr.elev[1], float(plane(xs[hole_c], ys[hole_r]))))
+check("elevations from a raster in feet", np.allclose(X.read_points(PT_FC, None, X.E_RASTER, None, TIF, X.U_FT)[0].elev[:3],
+                                                     pr.elev[:3] * 0.3048, atol=1e-6))
+raises("a raster with no vertical units needs them", X.StationSummaryError,
+       lambda: X.read_points(PT_FC, None, X.E_RASTER, None, TIF), "Choose the units")
+arcpy.management.CopyRaster(TIF, os.path.join(gdb, "dem_gdb"))
+pg, _n = X.read_points(PT_FC, None, X.E_RASTER, None, os.path.join(gdb, "dem_gdb"), X.U_M)
+check("elevations from a raster in a geodatabase are those of the file", np.allclose(pg.elev, pr.elev, atol=1e-3,
+                                                                                   equal_nan=True), (pg.elev, pr.elev))
+
+# ===========================================================================================================
+#  9. the run: tables written
+# ===========================================================================================================
+def table_rows(path):
+    names_ = [f.name for f in arcpy.ListFields(path) if f.type not in ("OID",)]
+    return names_, [dict(zip(names_, r)) for r in arcpy.da.SearchCursor(path, names_)]
+
+
+msgs = Messages()
+out = os.path.join(gdb, "out_long")
+acc_t = os.path.join(gdb, "out_accuracy")
+R = X.run(FC, T_DAY, out, in_points=PT_FC, id_field="Site", summary=X.S_YEAR, max_km=KM, adjust=True,
+          elev_source=X.E_FIELD, elev_field="Elev_ft", elev_units=X.U_FT, day_counts=COUNTS, out_accuracy=acc_t,
+          messages=msgs, stations_name="stations", points_name="pts", values_name="days")
+names_, rows = table_rows(out)
+want_names = ["Feat_OID", "Site", "Period", "Start_Date", "End_Date", "Year", "N_Months", "TMAX", "TMAX_Mis",
+              "TMAX_N", "TMAX_IDs", "TMAX_kmNr", "TMAX_kmAv", "TMAX_kmMx", "TMAX_dz", "EMXT", "TMIN", "TMIN_Mis"]
+check("the table at points: its columns, in order; the period's highest temperature has TMAX's companions",
+      names_[:18] == want_names and "EMXT_N" not in names_ and "EMXP_N" in names_ and "Hot" in names_
+      and "D1_Mis" in names_ and "D1_dz" in names_ and "D3_N" in names_ and "D3_dz" not in names_
+      and "WDFG" not in names_, names_)
+by = {(r["Feat_OID"], r["Period"]): r for r in rows}
+check("the table at points: a row for each point and year that has a value; the point with no station has no "
+      "row; the point with no elevation has rows, without temperatures",
+      len(rows) == 12 and (4, "2019") not in by and by[(3, "2019")]["TMAX"] is None
+      and by[(3, "2019")]["PRCP"] is not None and by[(1, "2019")]["Site"] == "a", len(rows))
+r19 = by[(1, "2019")]
+check("the table at points: the values are the run's, rounded; the dates of the period",
+      near(r19["TMAX"], round(float(res_p.values["TMAX"][1, 0]), 2), 1e-9) and near(r19["Hot"], round(float(
+          res_p.values["Hot"][1, 0]), 2), 1e-9) and r19["Start_Date"] == datetime.datetime(2019, 1, 1)
+      and r19["End_Date"] == datetime.datetime(2019, 12, 31) and r19["Year"] == 2019 and r19["N_Months"] == 12,
+      (r19["TMAX"], res_p.values["TMAX"][1, 0]))
+use = plain(SV["TMAX"][1], NB.idx[0], NB.km[0], 5, 2.0, rate=7.0, zp=2150.0)[1]
+check("the table at points: the stations used, comma-separated and nearest first, with their distances",
+      r19["TMAX_IDs"] == ",".join(SIDS[u[0]] for u in use) and r19["TMAX_N"] == 5
+      and near(r19["TMAX_kmNr"], round(use[0][1], 3), 1e-9) and near(r19["TMAX_kmMx"], round(use[-1][1], 3), 1e-9)
+      and near(r19["TMAX_kmAv"], round(sum(u[1] for u in use) / 5, 3), 1e-9) and r19["TMAX_dz"] is not None,
+      (r19["TMAX_IDs"], use))
+idx = [i.fields[0].name for i in arcpy.ListIndexes(out)]
+check("the table at points: indexes on the columns that name the points", "Feat_OID" in idx and "Site" in idx, idx)
+md = arcpy.metadata.Metadata(out)
+check("the table's metadata: how the numbers were made, the accuracy test, the rate, the columns, the references",
+      "Global Summary of the Month" in (md.description or "") and "Accuracy test" in md.description
+      and "TMAX_IDs" in md.description and "Thornton" in md.description and "ESTIMATES" in md.description
+      and "estimated for the points of pts" in (md.summary or "") and (md.credits or "").startswith("NOAA"),
+      (md.summary, (md.description or "")[:200]))
+text = msgs.text()
+check("the run's messages: what was read, the warnings, the accuracy test, the rate, what was written",
+      "Station points: 14 station(s) of stations." in text and "Table of values: a table of days (days);" in text
+      and "Points: 5 point(s) of pts." in text and "Elevations of the points: the field Elev_ft (feet)." in text
+      and "Accuracy test (leave-one-out" in text and "The rate that the run's own stations imply" in text
+      and "Wrote " in text and "value(s) that failed NOAA's checks" in text
+      and "WDFG is given at the stations only" in text, text[:600])
+warn_text = msgs.text("w")
+check("the run's warnings: a point with no station within the distance, and a point with no elevation, by "
+      "object ID", "1 point(s) have no station within 60 km and have no row in the table: object ID(s) 4." in warn_text
+      and "1 point(s) have no elevation (the field Elev_ft (feet))" in warn_text and "object ID(s) 3." in warn_text,
+      warn_text)
+an, arows = table_rows(acc_t)
+ab = {(r["Station_ID"], r["Element"]): r for r in arows}
+check("the table of the accuracy test: a row for each station and column tested, with the run's numbers; "
+      "indexed by Station_ID; with metadata",
+      an == ["Station_ID", "Element", "Descript", "N_Tested", "MAE", "Bias", "RMSE", "Mean_Rec", "Not_Est"]
+      and near(ab[(SIDS[0], "TMAX")]["MAE"], round(float(R.accuracy.by_station["TMAX"]["mae"][0]), 3), 1e-9)
+      and ab[(SIDS[12], "PRCP")]["N_Tested"] == 0 and ab[(SIDS[12], "PRCP")]["Not_Est"] == 3
+      and ab[(SIDS[12], "PRCP")]["MAE"] is None and (SIDS[5], "TMAX") not in ab and ab[(SIDS[0], "AWDR")]["Bias"] is None
+      and "Station_ID" in [i.fields[0].name for i in arcpy.ListIndexes(acc_t)]
+      and "accuracy test" in (arcpy.metadata.Metadata(acc_t).summary or "").lower() and R.accuracy_table == acc_t,
+      (an, len(arows)))
+check("the run's charts: a line for each column but the direction, split by the user's field",
+      R.no_charts is None and len(R.charts) == len(R.cols) - 1 and R.charts[0]["kind"] == "line"
+      and R.charts[0]["x"] == "Start_Date" and R.charts[0]["split"] == "Site" and R.charts[0]["y"] == ["TMAX"]
+      and R.charts[0]["interval"] == ("YEARS", 1), R.charts[:1])
+
+# --- the stations themselves
+msgs = Messages()
+out_s = os.path.join(gdb, "out_stations")
+RS = X.run(FC, T_DAY, out_s, summary=X.S_MONTH, elements=["TMAX", "PRCP", "WSFG"], messages=msgs)
+ns, rows_s = table_rows(out_s)
+bs = {(r["Station_ID"], r["Period"]): r for r in rows_s}
+check("the table of the stations themselves: Station_ID, the period, each element with its days missing, the "
+      "direction beside its speed; no accuracy test",
+      ns == ["Station_ID", "Period", "Start_Date", "End_Date", "Year", "N_Months", "TMAX", "TMAX_Mis", "EMXT",
+             "PRCP", "PRCP_Mis", "EMXP", "WSFG", "WSFG_Mis", "WDFG"]
+      and "Accuracy test" not in msgs.text() and RS.accuracy is None, ns)
+tm = TRUE_MONTH[(SIDS[0], D(2019, 7, 1))]
+r_ = bs[(SIDS[0], "2019-07")]
+check("the table of the stations: a month's values are the Weather Station Data tool's",
+      near(r_["TMAX"], tm.values["TMAX"], 1e-9) and r_["TMAX_Mis"] == tm.missing["TMAX"]
+      and near(r_["PRCP"], tm.values["PRCP"], 1e-9) and near(r_["EMXT"], tm.values["EMXT"], 1e-9)
+      and near(r_["WDFG"], tm.values["WDFG"], 1e-9) and r_["N_Months"] == 1, (r_, tm.values))
+# a month in which the station with many days without a highest temperature has none for the month
+GAP = next(m for m in MONTHS if "TMAX" not in TRUE_MONTH[(SIDS[6], m)].values and "PRCP" in TRUE_MONTH[(SIDS[6], m)].values)
+check("the table of the stations: a month with no value of any element has no row; a station that does not "
+      "record an element has Null for it and for its days missing; a month with too many days missing has Null, "
+      "and its days missing say why",
+      (SIDS[3], "2018-03") not in bs and (SIDS[4], "2019-03") not in bs and (SIDS[5], "2019-03") in bs
+      and bs[(SIDS[5], "2019-03")]["TMAX"] is None and bs[(SIDS[5], "2019-03")]["TMAX_Mis"] is None
+      and bs[(SIDS[5], "2019-03")]["PRCP"] is not None and bs[(SIDS[6], GAP.strftime("%Y-%m"))]["TMAX"] is None
+      and bs[(SIDS[6], GAP.strftime("%Y-%m"))]["TMAX_Mis"] == TRUE_MONTH[(SIDS[6], GAP)].missing["TMAX"] > 5
+      and bs[(SIDS[6], GAP.strftime("%Y-%m"))]["PRCP"] is not None
+      and "has a row for a period only when" in msgs.text(),
+      (bs.get((SIDS[5], "2019-03")), bs.get((SIDS[6], GAP.strftime("%Y-%m")))))
+check("the table of the stations: indexed by Station_ID; charts are means of the stations (more than ten)",
+      "Station_ID" in [i.fields[0].name for i in arcpy.ListIndexes(out_s)] and RS.charts[0]["split"] is None
+      and "mean of 14 stations" in RS.charts[0]["title"], RS.charts[:1])
+
+# --- across the years, the other table format, the other kinds of table
+out_y = os.path.join(gdb, "out_years")
+RY = X.run(FC, T_MON, out_y, summary=X.S_SEASON, across_years=True, elements=["TMAX", "AWDR"], keep_incomplete=True)
+ny, rows_y = table_rows(out_y)
+check("across the years, from the table of months: the seasons, each element with its lowest and highest year, "
+      "the spread and the years counted; a direction has only its mean and its years",
+      ny == ["Station_ID", "Period", "Period_No", "First_Year", "Last_Year", "N_Years", "TMAX", "TMAX_ylo",
+             "TMAX_yhi", "TMAX_ysd", "TMAX_yn", "EMXT", "EMXT_ylo", "EMXT_yhi", "EMXT_ysd", "EMXT_yn", "AWDR", "AWDR_yn"]
+      and len(rows_y) == 4 * 13 and RY.charts[0]["kind"] == "bar", (ny, len(rows_y)))
+out_w = os.path.join(gdb, "out_wide")
+RW = X.run(FC, T_DAY, out_w, in_points=PT_FC, summary=X.S_YEAR, max_km=KM, layout=X.L_WIDE, elements=["TMAX", "PRCP"])
+nw, rows_w = table_rows(out_w)
+check("a row for each point, a column for each element and year: every point has a row; no charts, and why",
+      nw == ["Feat_OID", "TMAX_2018", "TMAX_2019", "TMAX_2020", "EMXT_2018", "EMXT_2019", "EMXT_2020", "PRCP_2018",
+             "PRCP_2019", "PRCP_2020", "EMXP_2018", "EMXP_2019", "EMXP_2020"] and len(rows_w) == 5
+      and rows_w[3]["TMAX_2019"] is None and RW.charts == [] and RW.no_charts == X.NO_CHART_WIDE
+      and near(rows_w[0]["PRCP_2019"], round(float(X.summarize(RAW, ST, PO, summary=X.S_YEAR, max_km=KM, elements=[
+          "PRCP"], accuracy=False).values["PRCP"][1, 0]), 2), 1e-9), nw)
+out_d = os.path.join(work, "out_stations.dbf")
+msgs = Messages()
+RD = X.run(FC, T_DBF, out_d, in_points=PT_FC, id_field="Site", summary=X.S_YEAR, max_km=KM, adjust=True,
+           elev_source=X.E_FIELD, elev_field="Elev_ft", elev_units=X.U_FT, day_counts=COUNTS, messages=msgs,
+           out_accuracy=os.path.join(work, "acc"))
+nd, rows_d = table_rows(out_d)
+bd = {(r["Feat_OID"], r["Period"]): r for r in rows_d}
+check("a dBASE table, from a dBASE table of days: names of ten letters at most, -999 where there is no value, "
+      "the same numbers", all(len(n) <= 10 for n in nd) and "TMAX_kmNr" in nd and "D1_MoMis" not in nd
+      and bd[(3, "2019")]["TMAX"] == -999 and near(bd[(1, "2019")]["TMAX"], r19["TMAX"], 1e-9)
+      and bd[(1, "2019")]["TMAX_IDs"] == r19["TMAX_IDs"] and "-999" in msgs.text()
+      and os.path.isfile(os.path.join(work, "acc.dbf")) and RD.charts == [] and "dBASE" in RD.no_charts, nd)
+out_c = os.path.join(work, "out_points.csv")
+RC = X.run(FC, T_CSV, out_c, in_points=PT_FC, summary=X.S_MONTH, max_km=KM, elements=["PRCP"],
+           method=X.M_NEAREST, date_from="2019-01-01", date_to="2019-12-31")
+head = open(out_c, encoding="utf-8-sig").readline().strip().split(",")
+n_lines = sum(1 for _l in open(out_c, encoding="utf-8-sig")) - 1
+check("comma-separated text, from comma-separated text: the nearest station alone has an ID and a distance",
+      head == ["Feat_OID", "Period", "Start_Date", "End_Date", "Year", "N_Months", "PRCP", "PRCP_Mis", "PRCP_ID",
+               "PRCP_km", "EMXP", "EMXP_ID", "EMXP_km"] and n_lines == 4 * 12 and RC.written == 48, (head, n_lines))
+out_m = "memory\\wss_out"
+RM = X.run(FC, T_DAY, out_m, summary=X.S_YEAR, elements=["PRCP"])
+check("a table in the memory workspace", arcpy.Exists(out_m) and int(arcpy.management.GetCount(out_m)[0]) == RM.written
+      and RM.written > 30)
+arcpy.management.Delete(out_m)
+out_e = os.path.join(gdb, "out_each")
+RE = X.run(FC, T_DAY, out_e, in_points=PT_FC, summary=X.S_EACH, max_km=KM, elements=["PRCP", "TMAX"],
+           date_from="2019-06-01", date_to="2019-06-30", station_columns=False)
+ne, rows_e = table_rows(out_e)
+check("each day at points, the columns of the stations left out", ne == ["Feat_OID", "Period", "Start_Date",
+                                                                        "End_Date", "Year", "TMAX", "PRCP"]
+      and len(rows_e) == 4 * 30 and rows_e[0]["Period"] == "2019-06-01", (ne, len(rows_e)))
+out_dw = os.path.join(work, "wide.dbf")
+RDW = X.run(FC, T_DAY, out_dw, summary=X.S_MONTH, elements=["PRCP"], layout=X.L_WIDE,
+            date_from="2019-01-01", date_to="2019-03-31")
+check("a dBASE table with a column for each month: names that fit in ten letters",
+      [f.name for f in arcpy.ListFields(out_dw)][1:] == ["Station_ID", "PRCP201901", "PRCP201902", "PRCP201903",
+                                                          "EMXP201901", "EMXP201902", "EMXP201903"],
+      [f.name for f in arcpy.ListFields(out_dw)])
+msgs = Messages()
+arcpy.management.MakeFeatureLayer(FC_UTM, "wss_utm")
+X.run("wss_utm", T_DAY, "memory\\wss_rain", in_points=PT_FC, max_km=KM, summary=X.S_MONTH, elements=["PRCP"],
+      adjust=True, date_from="2019-01-10", date_to="2019-03-31", messages=msgs)
+arcpy.management.Delete("memory\\wss_rain")
+check("no temperature among the elements: no elevations are asked for, and the run says nothing is adjusted; "
+      "an ID on two points and the months cut short by the dates are said",
+      "No temperature is among the elements chosen" in msgs.text() and "on more than one point" in msgs.text("w")
+      and "The days used run from 2019-01-10 to 2019-03-31." in msgs.text(), msgs.text()[:500])
+check("which elements need elevations", X.wants_temperature(["TMAX", "PRCP"]) and not X.wants_temperature(["PRCP", "AWND"])
+      and X.wants_temperature(["TMAX", "PRCP"], ["TAVG: Mean temperature (degrees C)"])
+      and not X.wants_temperature(["TMAX", "PRCP"], ["PRCP"])
+      and X.wants_temperature(["TMAX", "PRCP"], ["PRCP"], [["TMIN", "at or below", 0]])
+      and X.wants_temperature(["PRCP"], ["PRCP"], "'TMAX: Highest' 'at or above' 30 Hot")
+      and not X.wants_temperature(["PRCP"], ["PRCP"], "PRCP 'at or above' 1 TMAXish")
+      and X.wants_temperature(["EMXT", "TMAX_Mis"]))
+rs_ = X.raw_from_rows(X.DAILY, ["A", "B"], [("A", D(2020, 1, 1), {"TMAX": 1.0}, False)])
+check("the stations with no value in the table are named", rs_.silent() == ["B"] and RAW.silent() == [])
+arcpy.management.CreateFeatureclass(gdb, "pts_z0", "POINT", spatial_reference=arcpy.SpatialReference(4326, 5703),
+                                    has_z="ENABLED")
+with arcpy.da.InsertCursor(os.path.join(gdb, "pts_z0"), ["SHAPE@"]) as cur:
+    for p in PTS[:2]:
+        cur.insertRow([arcpy.PointGeometry(arcpy.Point(p[1], p[2], 0.0), arcpy.SpatialReference(4326, 5703), True)])
+msgs = Messages()
+X.run(FC, T_DAY, "memory\\wss_z0", in_points=os.path.join(gdb, "pts_z0"), max_km=KM, summary=X.S_YEAR,
+      elements=["TMAX"], adjust=True, elev_source=X.E_Z, messages=msgs)
+arcpy.management.Delete("memory\\wss_z0")
+check("Z values that are all 0 raise a warning that they may not be elevations",
+      "Every point's Z value is 0" in msgs.text("w"), msgs.text("w")[:300])
+for kw, has in ((dict(out="x", layout="Sideways"), "table formats"),
+                (dict(out=os.path.join(work, "s.dbf"), layout=X.L_WIDE, summary=X.S_SEASON), "ten letters"),
+                (dict(out=os.path.join(gdb, "o1"), in_points=PT_FC, adjust=True), "where the points' elevations come from"),
+                (dict(out=os.path.join(gdb, "o1"), out_accuracy=os.path.join(gdb, "O1")), "a name of its own"),
+                (dict(out=os.path.join(gdb, "o1"), in_points=PT_FC, id_field="Nope"), "no field named Nope"),
+                (dict(out=os.path.join(gdb, "o1"), date_from="2031-01-01"), "holds no row of these stations"),
+                (dict(out=os.path.join(gdb, "o1"), in_points=PT_FC, n_stations=50), "from 1 to 20")):
+    kw = dict(kw)
+    target = kw.pop("out")
+    raises("the run refused: %s" % has, X.StationSummaryError, lambda kw=kw, target=target: X.run(FC, T_DAY, target, **kw),
+           has)
+check("a run that was refused left no table", not arcpy.Exists(os.path.join(gdb, "o1"))
+      and not arcpy.Exists(os.path.join(work, "s.dbf")))
+cancel_at = [0]
+
+
+def cancel_soon():
+    cancel_at[0] += 1
+    return cancel_at[0] > 3
+
+
+raises("a run that is cancelled stops", X.Cancelled,
+       lambda: X.summarize(RAW, ST, PO, summary=X.S_YEAR, max_km=KM, cancelled=cancel_soon))
+
+# ===========================================================================================================
+#  10. what the Weather Station Data tool itself writes (against its stand-in for NOAA)
+# ===========================================================================================================
+web = StandIn()
+svc = W.Service(pause=0.0)
+folder = os.path.join(work, "downloads")
+with weather_stand_in.pointed_at(web, W):
+    noaa = FakeNoaa(web)
+    ext = arcpy.Extent(10.0, 40.0, 10.5, 40.5)
+    ext.spatialReference = WGS
+    made = {}
+    for step in (W.STEP_DAILY, W.STEP_MONTHLY):
+        made[step] = W._run(os.path.join(gdb, "noaa_st_" + step), os.path.join(gdb, "noaa_" + step), extent=ext,
+                            time_step=step, date_from="2025-06-01", date_to="2025-07-31", clock=W.CLOCK_UTC,
+                            download_folder=folder, messages=Messages(), service=svc)
+st_w, _n = X.read_stations(made[W.STEP_DAILY]["stations"])
+raw_wd = X.read_table(made[W.STEP_DAILY]["table"], st_w)
+raw_wm = X.read_table(made[W.STEP_MONTHLY]["table"], st_w)
+mine = X.months_of_days(raw_wd)
+codes_ = sorted(set(raw_wm.values) | set(mine.values))
+bad = [(c, mine.values.get(c), raw_wm.values.get(c)) for c in codes_
+       if c not in mine.values or c not in raw_wm.values
+       or not np.allclose(mine.values[c], raw_wm.values[c], atol=1e-9, equal_nan=True)]
+check("Weather Station Data's own tables: the months this tool makes of its table of days are its table of "
+      "months, column for column (%d columns, %d stations)" % (len(codes_), len(st_w)),
+      not bad and len(codes_) > 8 and len(st_w) >= 3 and mine.dates == raw_wm.dates == [D(2025, 6, 1), D(2025, 7, 1)],
+      [(b[0],) for b in bad][:8])
+msgs = Messages()
+RN = X.run(made[W.STEP_DAILY]["stations"], made[W.STEP_DAILY]["table"], os.path.join(gdb, "noaa_out"),
+           summary=X.S_MONTH, messages=msgs)
+check("Weather Station Data's own tables: the run reads them and carries NOAA's citations into the metadata",
+      RN.written >= 3 and "Menne" in (arcpy.metadata.Metadata(RN.table).credits or ""),
+      (RN.written, arcpy.metadata.Metadata(RN.table).credits))
+
+# ===========================================================================================================
+#  11. the tool in the toolbox: its dialog pass by pass, and runs through arcpy (from a COPY of the toolbox)
+# ===========================================================================================================
+import importlib.machinery  # noqa: E402
+import importlib.util  # noqa: E402
+
+copy_dir = os.path.join(work, "Toolboxes_copy")
+shutil.copytree(TOOLBOXES, copy_dir, ignore=shutil.ignore_patterns("__pycache__"))
+pyt_copy = os.path.join(copy_dir, "JennessEnterprisesTools.pyt")
+loader = importlib.machinery.SourceFileLoader("jenness_pyt_copy_wss", pyt_copy)
+spec = importlib.util.spec_from_loader("jenness_pyt_copy_wss", loader)
+pyt = importlib.util.module_from_spec(spec)
+loader.exec_module(pyt)
+tool = pyt.SummarizeWeatherStationData()
+real = tool.getParameterInfo()
+ORDER = ["in_stations", "in_table", "in_points", "id_field", "elements", "date_from", "date_to", "summarize_by",
+         "first_month", "last_month", "across_years", "keep_incomplete", "day_counts", "layout", "method",
+         "n_stations", "max_distance", "power", "adjust_elevation", "elevation_source", "elevation_field",
+         "elevation_raster", "elevation_units", "rate_max", "rate_min", "station_columns", "out_table",
+         "out_accuracy", "open_chart", "rows_written"]
+check("the tool's parameters, in the order a script gives them", [p_.name for p_ in real] == ORDER,
+      [p_.name for p_ in real])
+check("the tool is in the toolbox's list, in the Ecological Analysis toolset, with its help page, and marked as "
+      "a tool that writes tables",
+      pyt.SummarizeWeatherStationData in pyt.Toolbox().tools and tool.category == "Ecological Analysis Tools"
+      and tool.label == X.TOOL and getattr(pyt.SummarizeWeatherStationData, "folder_tables", False)
+      and pyt._HELP_PAGES.get("SummarizeWeatherStationData") == "ecological-analysis/summarize-weather-station-data.html")
+by_name = {p_.name: p_ for p_ in real}
+check("as the dialog opens: the adjustment for elevation is checked and worded as asked, 5 stations within 50 km, "
+      "power 2, rates 7 and 3, months, no points",
+      by_name["adjust_elevation"].displayName == 'Adjust temperature for elevation (aka the "Lapse Rate")'
+      and by_name["adjust_elevation"].value is True and by_name["n_stations"].value == 5
+      and by_name["max_distance"].valueAsText == "50 Kilometers" and by_name["power"].value == 2.0
+      and by_name["rate_max"].value == 7.0 and by_name["rate_min"].value == 3.0
+      and by_name["summarize_by"].value == X.S_MONTH and by_name["layout"].value == X.L_LONG
+      and by_name["in_points"].parameterType == "Optional" and list(by_name["in_points"].filter.list) == ["Point"]
+      and X.DISTANCE_UNITS == ("Kilometers", "Meters", "Miles", "Feet", "Yards", "NauticalMiles"),
+      (by_name["max_distance"].valueAsText, by_name["adjust_elevation"].displayName))
+
+
+class Filter(object):
+    def __init__(self):
+        self.list, self.type = [], ""
+
+
+class Box(object):
+    def __init__(self, real_):
+        self.name, self.value = real_.name, real_.value
+        self.direction, self.parameterType, self.datatype = real_.direction, real_.parameterType, real_.datatype
+        self.hasBeenValidated, self.altered, self.enabled = True, False, real_.enabled
+        self.derived = False
+        self.filter = Filter()
+        try:
+            self.filter.list = list(real_.filter.list or [])
+        except Exception:
+            self.filter.list = []
+        self.filters = [Filter() for _ in range(4)]
+        self.error = self.warning = None
+
+    @property
+    def values(self):
+        return self.value if isinstance(self.value, list) else None if self.value in (None, "") else [self.value]
+
+    @values.setter
+    def values(self, v):
+        self.value = list(v) if v else None
+
+    @property
+    def valueAsText(self):
+        if self.value in (None, "", []):
+            return None
+        return ";".join(str(v) for v in self.value) if isinstance(self.value, list) else str(self.value)
+
+    def isInputValueDerived(self):
+        return self.derived
+
+    def setErrorMessage(self, text):
+        self.error, self.warning = text, None
+
+    def setWarningMessage(self, text):
+        self.error, self.warning = None, text
+
+    def hasError(self):
+        return self.error is not None
+
+    def hasWarning(self):
+        return self.warning is not None
+
+
+class Dialog(object):
+    def __init__(self):
+        self.tool = pyt.SummarizeWeatherStationData()
+        self.boxes = [Box(p_) for p_ in self.tool.getParameterInfo()]
+        self.b = {b.name: b for b in self.boxes}
+
+    def opened(self, **given):
+        for name, value in given.items():
+            self.b[name].value, self.b[name].altered = value, True
+        for b in self.boxes:
+            b.hasBeenValidated = False
+        self.tool.updateParameters(self.boxes)
+        for b in self.boxes:
+            b.hasBeenValidated = True
+        return self
+
+    def sets(self, name, value):
+        box = self.b[name]
+        box.value, box.altered, box.hasBeenValidated = value, value not in (None, "", []), False
+        self.tool.updateParameters(self.boxes)
+        box.hasBeenValidated = True
+        return self
+
+    def messages(self):
+        for b in self.boxes:
+            b.error = b.warning = None
+        self.tool.updateMessages(self.boxes)
+        return {b.name: b.error for b in self.boxes if b.error}, {b.name: b.warning for b in self.boxes if b.warning}
+
+    def shown(self):
+        return [b.name for b in self.boxes if b.enabled and b.name in ESTIMATING]
+
+
+ESTIMATING = ["id_field", "method", "n_stations", "max_distance", "power", "adjust_elevation", "elevation_source",
+              "elevation_field", "elevation_raster", "elevation_units", "rate_max", "rate_min", "station_columns"]
+arcpy.env.workspace = gdb
+codes_t = X.outline(T_DAY)["codes"]
+L_MONTHS = X.element_choices(codes_t, X.DAILY, X.S_MONTH)
+L_DAYS = X.element_choices(codes_t, X.DAILY, X.S_EACH)
+label = {X.code_of(l): l for l in L_MONTHS + L_DAYS}
+dlg = Dialog().opened()
+check("the dialog opens with nothing about estimating shown, and the counts of days offered",
+      dlg.shown() == [] and dlg.b["day_counts"].enabled and not dlg.b["first_month"].enabled
+      and dlg.b["elements"].filter.list == [], dlg.shown())
+dlg.sets("in_stations", FC)
+check("choosing the stations suggests a table named after them",
+      os.path.basename(dlg.b["out_table"].valueAsText or "") == "stations_summary", dlg.b["out_table"].valueAsText)
+dlg.sets("in_table", T_DAY)
+check("choosing the table of days: the elements a month has of them, all checked, and the elements that can be counted",
+      dlg.b["elements"].filter.list == L_MONTHS and dlg.b["elements"].value == L_MONTHS
+      and dlg.b["day_counts"].filters[0].list == X.countable(codes_t) and label["TMAX"] in X.countable(codes_t)
+      and label["AWDR"] not in X.countable(codes_t) and label["TAVG"] in L_MONTHS
+      and label["TAVG"] not in L_DAYS and label["FMTM"] in L_DAYS and label["FMTM"] not in L_MONTHS
+      and "EMXT" not in label,
+      (dlg.b["elements"].filter.list, dlg.b["day_counts"].filters[0].list))
+errs, warns = dlg.messages()
+check("and the dialog has no complaint", errs == {} and warns == {}, (errs, warns))
+dlg.sets("summarize_by", X.S_EACH)
+check("each day on its own: the days' own elements, all checked since all were; no counts of days, nothing to keep",
+      dlg.b["elements"].filter.list == L_DAYS and dlg.b["elements"].value == L_DAYS
+      and not dlg.b["day_counts"].enabled and not dlg.b["keep_incomplete"].enabled)
+dlg.sets("summarize_by", X.S_YEAR).sets("elements", [label["TMAX"], label["PRCP"], label["TAVG"]])
+dlg.sets("summarize_by", X.S_EACH)
+check("the elements the user checked stay checked when the way to summarize changes the list, where it still has them",
+      dlg.b["elements"].value == [label["TMAX"], label["PRCP"]], dlg.b["elements"].value)
+dlg.sets("summarize_by", X.S_OWN)
+errs, warns = dlg.messages()
+check("a season of your own asks for its months", dlg.b["first_month"].enabled and dlg.b["last_month"].enabled
+      and "first_month" in errs and "last_month" in errs, errs)
+dlg.sets("summarize_by", X.S_YEAR).sets("in_points", PT_FC)
+errs, warns = dlg.messages()
+check("choosing points: the table is named after them, the settings of an estimate are shown, and the source of "
+      "the points' elevations is asked for",
+      os.path.basename(dlg.b["out_table"].valueAsText or "") == "pts_weather"
+      and dlg.shown() == ["id_field", "method", "n_stations", "max_distance", "power", "adjust_elevation",
+                          "elevation_source", "rate_max", "rate_min", "station_columns"]
+      and list(errs) == ["elevation_source"] and "uncheck the adjustment" in errs["elevation_source"],
+      (dlg.b["out_table"].valueAsText, dlg.shown(), errs))
+dlg.sets("elements", [label["PRCP"]])
+errs, warns = dlg.messages()
+check("with no temperature among the elements, no elevations are asked for", errs == {}, errs)
+dlg.sets("day_counts", [["TMIN", "At or Below", 0.0, None]])
+errs, warns = dlg.messages()
+check("a count of days of a temperature asks for them again; its element gets its label, its condition its own "
+      "letters and its column the name Days_1",
+      list(errs) == ["elevation_source"]
+      and dlg.b["day_counts"].value == [[label["TMIN"], "at or below", 0.0, "Days_1"]], (errs, dlg.b["day_counts"].value))
+dlg.sets("day_counts", [[label["TMIN"], "at or below", 0.0, "Days_1"], [label["PRCP"], "at or above", 5.0, ""]])
+check("a second count gets the name of its row", dlg.b["day_counts"].value[1][3] == "Days_2", dlg.b["day_counts"].value)
+dlg.sets("day_counts", [[label["TMIN"], "at or below", 0.0, "Days_2"], [label["PRCP"], "at or above", 5.0, ""]])
+check("or the next free one, when another count has that name", dlg.b["day_counts"].value[1][3] == "Days_3",
+      dlg.b["day_counts"].value)
+dlg.sets("day_counts", [[label["TMIN"], "at or below", 0.0, "TMAX"]])
+errs, warns = dlg.messages()
+check("a count named as another column is refused", "already the name" in errs.get("day_counts", ""), errs)
+dlg.sets("day_counts", [[label["TMIN"], "at or below", 0.0, "Frost days"]])
+errs, warns = dlg.messages()
+check("and so is a name that cannot be a column's", "cannot be a column's name" in errs.get("day_counts", ""), errs)
+dlg.sets("day_counts", None).sets("elements", [label["TMAX"], label["PRCP"]])
+dlg.sets("elevation_source", X.E_FIELD)
+errs, warns = dlg.messages()
+check("elevations from a field: the field and its units are asked for",
+      dlg.b["elevation_field"].enabled and dlg.b["elevation_units"].enabled and not dlg.b["elevation_raster"].enabled
+      and sorted(errs) == ["elevation_field", "elevation_units"] and "a field does not say" in errs["elevation_units"],
+      errs)
+dlg.sets("elevation_field", "Elev_ft").sets("elevation_units", X.U_FT)
+errs, warns = dlg.messages()
+check("with the field and its units, the dialog has no complaint", errs == {} and warns == {}, (errs, warns))
+dlg.sets("elevation_source", X.E_Z)
+errs, warns = dlg.messages()
+check("Z values of points that have none are refused", "no Z values" in errs.get("elevation_source", "")
+      and not dlg.b["elevation_field"].enabled, errs)
+dlg.sets("in_points", os.path.join(gdb, "pts_z")).sets("elevation_units", None)
+errs, warns = dlg.messages()
+check("Z values with a vertical coordinate system: the units are not asked for",
+      not dlg.b["elevation_units"].enabled and errs == {}, (dlg.b["elevation_units"].enabled, errs))
+dlg.sets("in_points", PT_FC).sets("elevation_source", X.E_RASTER)
+errs, warns = dlg.messages()
+check("an elevation raster is asked for", dlg.b["elevation_raster"].enabled and list(errs) == ["elevation_raster"], errs)
+dlg.sets("elevation_raster", TIF)
+errs, warns = dlg.messages()
+check("a raster with no vertical coordinate system: its units are asked for",
+      dlg.b["elevation_units"].enabled and list(errs) == ["elevation_units"]
+      and "no vertical coordinate system" in errs["elevation_units"], errs)
+dlg.sets("elevation_units", X.U_M)
+dlg.sets("method", X.M_NEAREST)
+check("the nearest station alone: no number of stations and no power",
+      not dlg.b["n_stations"].enabled and not dlg.b["power"].enabled and dlg.b["max_distance"].enabled)
+dlg.sets("method", X.M_WEIGHTED).sets("n_stations", 25).sets("power", 9.0).sets("rate_max", 30.0)
+dlg.sets("max_distance", "0 Kilometers")
+errs, warns = dlg.messages()
+check("settings out of their ranges are refused, each in its own box",
+      sorted(errs) == ["max_distance", "n_stations", "power", "rate_max"], errs)
+dlg.sets("n_stations", 5).sets("power", 2.0).sets("rate_max", 7.0).sets("max_distance", "2 DecimalDegrees")
+errs, warns = dlg.messages()
+check("a distance in degrees, should one reach the tool, is refused", list(errs) == ["max_distance"]
+      and "not in degrees" in errs["max_distance"], errs)
+dlg.sets("max_distance", "90 Miles")
+errs, warns = dlg.messages()
+check("a distance beyond 100 km is a warning, not an error", errs == {} and list(warns) == ["max_distance"], (errs, warns))
+dlg.sets("max_distance", "50 Kilometers").sets("layout", X.L_WIDE)
+check("a row for each feature: no columns of the stations used, and no charts",
+      not dlg.b["station_columns"].enabled and not dlg.b["open_chart"].enabled)
+dlg.sets("layout", X.L_LONG).sets("adjust_elevation", False)
+errs, warns = dlg.messages()
+check("with the adjustment unchecked, nothing about elevation is shown or asked",
+      errs == {} and dlg.shown() == ["id_field", "method", "n_stations", "max_distance", "power", "adjust_elevation",
+                                     "station_columns"], (errs, dlg.shown()))
+dlg.sets("adjust_elevation", True).sets("in_points", None)
+check("with the points taken away the settings of an estimate are hidden again, and the table follows the stations",
+      dlg.shown() == [] and os.path.basename(dlg.b["out_table"].valueAsText or "") == "stations_summary",
+      (dlg.shown(), dlg.b["out_table"].valueAsText))
+dlg.sets("out_accuracy", os.path.join(gdb, "acc_only"))
+errs, warns = dlg.messages()
+check("the table of the accuracy test alone shows the settings of an estimate, and asks for no points' elevations",
+      dlg.shown() == ["method", "n_stations", "max_distance", "power", "adjust_elevation", "rate_max", "rate_min"]
+      and errs == {}, (dlg.shown(), errs))
+dlg.sets("out_accuracy", dlg.b["out_table"].valueAsText)
+errs, warns = dlg.messages()
+check("the two tables cannot be one", "name of its own" in errs.get("out_accuracy", ""), errs)
+dlg.sets("out_accuracy", None).sets("in_table", T_MON)
+L_MON_T = X.element_choices(X.outline(T_MON)["codes"], X.MONTHLY, X.S_YEAR)
+check("choosing the table of months: its elements, with the two the user had checked kept, and no counts of days",
+      dlg.b["elements"].filter.list == L_MON_T and dlg.b["elements"].value == [label["TMAX"], label["PRCP"]]
+      and not dlg.b["day_counts"].enabled, dlg.b["elements"].value)
+dlg.sets("in_table", acc_t)
+errs, warns = dlg.messages()
+check("a table that Weather Station Data did not write is refused in its box",
+      "not one that the Weather Station Data tool writes" in errs.get("in_table", ""), errs)
+dlg.sets("in_table", T_DAY).sets("in_stations", PT_FC)
+errs, warns = dlg.messages()
+check("points that are not station points are refused in their box", "no field Station_ID" in errs.get("in_stations", ""),
+      errs)
+dlg.sets("in_stations", FC)
+dlg.b["in_table"].derived = True
+dlg.sets("in_table", os.path.join(gdb, "to_come"))
+errs, warns = dlg.messages()
+check("in a model, a table that an earlier step will write is no error, and nothing is listed to choose from",
+      errs == {} and dlg.b["elements"].filter.list == [], (errs, dlg.b["elements"].filter.list))
+dlg2 = Dialog().opened(in_stations=FC, in_table=T_DAY, elements=["TMAX", "PRCP"], summarize_by=X.S_YEAR)
+check("opened with elements named by their codes alone (a script): each gets its label",
+      dlg2.b["elements"].value == [label["TMAX"], label["PRCP"]], dlg2.b["elements"].value)
+
+# the same code with REAL ArcGIS parameters (the boxes above stand in for them)
+real_params = tool.getParameterInfo()
+RP = {p_.name: p_ for p_ in real_params}
+RP["in_stations"].value = FC
+RP["in_table"].value = T_DAY
+RP["in_points"].value = PT_FC
+RP["out_table"].value = os.path.join(gdb, "real_out")
+RP["day_counts"].value = [["TMIN", "at or below", 0, ""]]
+tool.updateParameters(real_params)
+tool.updateMessages(real_params)
+check("real parameters: the elements and the countable elements are listed, the count's element gets its label and "
+      "its column a name, the boxes of an estimate are shown, and the source of elevations is asked for",
+      list(RP["elements"].filter.list) == L_MONTHS and list(RP["day_counts"].filters[0].list) == X.countable(codes_t)
+      and [list(r_) for r_ in RP["day_counts"].value] == [[label["TMIN"], "at or below", 0.0, "Days_1"]]
+      and RP["id_field"].enabled and RP["method"].enabled and RP["elevation_source"].enabled
+      and not RP["elevation_field"].enabled and RP["elevation_source"].hasError()
+      and [p_.name for p_ in real_params if p_.hasError()] == ["elevation_source"],
+      (RP["day_counts"].value, [(p_.name, p_.message) for p_ in real_params if p_.hasError()]))
+RP["elevation_source"].value = X.E_FIELD
+RP["elevation_field"].value = "Elev_ft"
+RP["elevation_units"].value = X.U_FT
+RP["max_distance"].value = "30 Miles"
+for p_ in real_params:                       # ArcGIS clears the messages before each pass
+    p_.clearMessage()
+tool.updateParameters(real_params)
+tool.updateMessages(real_params)
+check("real parameters: with a field of elevations and its units, nothing is refused and nothing warned of",
+      [(p_.name, p_.message) for p_ in real_params if p_.hasError() or p_.hasWarning()] == []
+      and RP["elevation_field"].enabled and RP["elevation_units"].enabled and not RP["elevation_raster"].enabled,
+      [(p_.name, p_.message) for p_ in real_params if p_.hasError() or p_.hasWarning()])
+RP["in_points"].value = None
+RP["summarize_by"].value = X.S_EACH
+for p_ in real_params:
+    p_.clearMessage()
+tool.updateParameters(real_params)
+tool.updateMessages(real_params)
+check("real parameters: no points and each day: nothing of an estimate is shown, no counts of days, the days' elements",
+      not [n_ for n_ in ESTIMATING if RP[n_].enabled] and not RP["day_counts"].enabled
+      and list(RP["elements"].filter.list) == L_DAYS and not [p_.name for p_ in real_params if p_.hasError()],
+      ([n_ for n_ in ESTIMATING if RP[n_].enabled], [(p_.name, p_.message) for p_ in real_params if p_.hasError()]))
+
+arcpy.ImportToolbox(pyt_copy)
+
+
+def same_tables(a, b):
+    na, ra = table_rows(a)
+    nb, rb = table_rows(b)
+    if na != nb or len(ra) != len(rb):
+        return False
+
+    def eq(u, v):
+        if isinstance(u, float) and isinstance(v, float):
+            return abs(u - v) <= 1e-9 * max(1.0, abs(u))
+        return u == v
+    return all(eq(x_[k], y_[k]) for x_, y_ in zip(ra, rb) for k in na)
+
+
+out_a = os.path.join(gdb, "by_arcpy")
+got = arcpy.jenness.SummarizeWeatherStationData(in_stations=FC, in_table=T_DAY, elements=["TMAX", "PRCP"],
+                                                summarize_by=X.S_YEAR, out_table=out_a)
+out_b = os.path.join(gdb, "by_engine")
+RB = X.run(FC, T_DAY, out_b, summary=X.S_YEAR, elements=["TMAX", "PRCP"])
+check("a run through arcpy for the stations themselves, with elements named by their codes: the engine's own table, "
+      "and its count of rows",
+      got.getOutput(0) == out_a and int(got.getOutput(2)) == RB.written > 0 and same_tables(out_a, out_b),
+      (got.getOutput(0), got.getOutput(2), RB.written))
+check("its messages give the help page and the lines a script needs",
+      "summarize-weather-station-data.html" in got.getMessages()
+      and "arcpy.jenness.SummarizeWeatherStationData" in got.getMessages(), got.getMessages()[:300])
+out_a2, acc_a2 = os.path.join(gdb, "by_arcpy_pts"), os.path.join(gdb, "by_arcpy_acc")
+got = arcpy.jenness.SummarizeWeatherStationData(
+    in_stations=FC, in_table=T_DAY, in_points=PT_FC, id_field="Site", summarize_by=X.S_YEAR,
+    day_counts=[["TMAX", "at or above", 25, "Hot"], ["TMIN", "at or below", 0, ""], ["PRCP", "at or above", 5, "Wet"]],
+    max_distance="%.10f Miles" % (KM / 1.609344), elevation_source=X.E_FIELD, elevation_field="Elev_ft",
+    elevation_units=X.U_FT, out_table=out_a2, out_accuracy=acc_a2)
+check("a run through arcpy at points, with counts of days, a distance in miles, elevations from a field and the "
+      "table of the accuracy test: the tables of the engine's own run with the same settings",
+      same_tables(out_a2, out) and same_tables(acc_a2, acc_t) and got.getOutput(1) == acc_a2,
+      (table_rows(out_a2)[0][:12], got.getOutput(1)))
+out_a3 = os.path.join(gdb, "by_arcpy_text")
+got = arcpy.jenness.SummarizeWeatherStationData(
+    FC, T_DAY, PT_FC, "Site", summarize_by=X.S_YEAR, day_counts="TMAX 'at or above' 25 Hot;TMIN 'at or below' 0 #;"
+    "PRCP 'at or above' 5 Wet", max_distance="60 Kilometers", elevation_source=X.E_FIELD, elevation_field="Elev_ft",
+    elevation_units=X.U_FT, out_table=out_a3)
+check("the counts of days given as text, an unnamed one with #: the same table", same_tables(out_a3, out),
+      table_rows(out_a3)[0][-8:])
+try:
+    arcpy.jenness.SummarizeWeatherStationData(FC, T_DAY, PT_FC, out_table=os.path.join(gdb, "never"))
+    refused = ""
+except arcpy.ExecuteError:
+    refused = arcpy.GetMessages(2)
+check("points with the adjustment left checked and no source of elevations: refused, with what to do, and no table",
+      "points' elevations come from" in refused and not arcpy.Exists(os.path.join(gdb, "never")), refused[:300])
+for unit_ in ("DecimalDegrees", "Unknown"):
+    try:
+        arcpy.jenness.SummarizeWeatherStationData(FC, T_DAY, PT_FC, max_distance="2 " + unit_, adjust_elevation=False,
+                                                  out_table=os.path.join(gdb, "never"))
+        refused = ""
+    except arcpy.ExecuteError:
+        refused = arcpy.GetMessages(2)
+    check("the list of units of the farthest distance has no %s: ArcGIS itself refuses it, and no table is "
+          "written" % unit_, "000800" in refused and "Kilometers" in refused
+          and not arcpy.Exists(os.path.join(gdb, "never")), refused[:300])
+out_a4 = os.path.join(gdb, "by_arcpy_plain")
+got = arcpy.jenness.SummarizeWeatherStationData(FC, T_DAY, PT_FC, elements="TMAX", summarize_by=X.S_YEAR,
+                                                max_distance="60 Kilometers", adjust_elevation=False,
+                                                station_columns=False, out_table=out_a4, open_chart=True)
+names_, rows_ = table_rows(out_a4)
+check("with the adjustment unchecked the run needs no elevations; the columns of the stations used can be left out; "
+      "charts are made when asked for",
+      names_ == ["Feat_OID", "Period", "Start_Date", "End_Date", "Year", "N_Months", "TMAX", "TMAX_Mis", "EMXT"]
+      and "chart(s) of the table were made" in got.getMessages(), (names_, got.getMessages()[-400:]))
+folder_out = os.path.join(work, "stations in a folder")
+os.mkdir(folder_out)
+got = arcpy.jenness.SummarizeWeatherStationData(FC, T_MON, elements="PRCP", summarize_by=X.S_ALL,
+                                                out_table=os.path.join(folder_out, "rain"))
+check("a table asked for in a folder with no extension is a dBASE table, and no INFO folder is left beside it",
+      got.getOutput(0).lower().endswith("rain.dbf") and os.path.exists(os.path.join(folder_out, "rain.dbf"))
+      and not os.path.exists(os.path.join(folder_out, "info")), (got.getOutput(0), os.listdir(folder_out)))
+
+shutil.rmtree(weather_stand_in.FILES, ignore_errors=True)
+arcpy.management.ClearWorkspaceCache()
+shutil.rmtree(work, ignore_errors=True)
+print("%d passed, %d failed" % (passed, failed))
+sys.exit(1 if failed else 0)

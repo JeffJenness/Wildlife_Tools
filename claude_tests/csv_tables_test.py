@@ -575,7 +575,8 @@ check("and no file a table was written under on its way is left anywhere",
 # ---- 5. the dialog of every tool that writes a table ---------------------------------------------------------
 TOOLS = ["MahalanobisRaster", "MahalanobisPoints", "MahalanobisCovariance", "AspectZonalStatisticsAsTable",
          "SlopeZonalStatisticsAsTable", "WeightedSummaryStatistics", "ClassificationAccuracy",
-         "LoadBurnSeverityBundle", "SummarizePRISMData", "SummarizeERA5Data", "WeatherStationData"]
+         "LoadBurnSeverityBundle", "SummarizePRISMData", "SummarizeERA5Data", "WeatherStationData",
+         "SummarizeWeatherStationData"]
 wrong, n_tables = [], 0
 later, n_later = [], 0
 
