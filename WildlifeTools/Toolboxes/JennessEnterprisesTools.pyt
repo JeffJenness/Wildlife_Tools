@@ -20326,6 +20326,27 @@ class PRISMClimateData(object):
             error_report.report(messages, self.label, parameters)
 
 
+def _charts_wanted(P, engine, default_summary):
+    """True when "Open the charts of the table" is checked AND the dialog
+    shows that box. The three tools that summarize climate data for
+    features (PRISM, ERA5, weather stations) hide the box for the table
+    format with a row for each feature and for one summary of the whole
+    span of dates, where there is nothing to chart; a hidden box keeps
+    its check, so a check left in it used to end the run with the warning
+    "No chart was made", about a box the user could not see. Jeff, 19
+    December 2026: where the box is hidden the tool disregards it and
+    says nothing. A box that is shown and checked still warns when no
+    chart can be made (a dBASE table with missing values, directions
+    alone). ``engine`` is the tool's own module (its L_LONG and S_ALL);
+    ``default_summary`` is the tool's way to summarize when none is
+    given."""
+    if not P["open_chart"].value:
+        return False
+    layout = P["layout"].valueAsText or engine.L_LONG
+    summary = P["summarize_by"].valueAsText or default_summary
+    return layout == engine.L_LONG and summary != engine.S_ALL
+
+
 @_folder_tables
 class SummarizePRISMData(object):
     """Summarize PRISM Data for Features -- a table of PRISM climate data
@@ -20934,7 +20955,7 @@ class SummarizePRISMData(object):
                     P["out_table"].value = out["table"]
                 except Exception:
                     pass
-            if P["open_chart"].value:
+            if _charts_wanted(P, S, S.S_EACH):
                 specs = out.get("charts") or []
                 if specs:
                     try:
@@ -20974,7 +20995,8 @@ class SummarizePRISMData(object):
         its charts are there already, so nothing is said."""
         try:
             P = {p.name: p for p in parameters}
-            if P["open_chart"].value and P["out_table"].valueAsText:
+            if (_charts_wanted(P, prism_summary, prism_summary.S_EACH)
+                    and P["out_table"].valueAsText):
                 prism_summary.open_charts(P["out_table"].valueAsText)
         except Exception:
             pass
@@ -22249,7 +22271,7 @@ class SummarizeERA5Data(object):
                     P["out_table"].value = out["table"]
                 except Exception:
                     pass
-            if P["open_chart"].value:
+            if _charts_wanted(P, S, S.S_EACH):
                 specs = out.get("charts") or []
                 if specs:
                     try:
@@ -22281,7 +22303,8 @@ class SummarizeERA5Data(object):
         when charts were asked for (as Summarize PRISM Data does)."""
         try:
             P = {p.name: p for p in parameters}
-            if P["open_chart"].value and P["out_table"].valueAsText:
+            if (_charts_wanted(P, era5_summary, era5_summary.S_EACH)
+                    and P["out_table"].valueAsText):
                 era5_summary.open_charts(P["out_table"].valueAsText)
         except Exception:
             pass
@@ -22668,13 +22691,14 @@ class SummarizeWeatherStationData(object):
         self.description = (
             "Makes a table of weather from the station points and the table "
             "of days or of months that the Weather Station Data tool writes. "
-            "With no points given, the table is for the stations themselves: "
-            "each station's own record, for every day or summarized by "
-            "month, season, calendar year, water year or a season of your "
-            "own, and optionally averaged across the years. With points "
-            "given, the weather is estimated at each point from the stations "
-            "near it: the nearest station alone, or the nearest stations "
-            "that have a value, weighted by distance. A temperature can be "
+            "Given the stations alone, the table is for the stations "
+            "themselves: each station's own record, for every day or "
+            "summarized by month, season, calendar year, water year or a "
+            "season of your own, and optionally averaged across the years. "
+            "Given a layer of other points as well, the weather is estimated "
+            "at each of those points from the stations near it: the nearest "
+            "station alone, or the nearest stations that have a value, "
+            "weighted by distance. A temperature can be "
             "adjusted for the difference in elevation between a station and "
             "the point (the lapse rate). Every run that estimates also tests "
             "itself, by estimating each station from the others, and reports "
@@ -23302,7 +23326,7 @@ class SummarizeWeatherStationData(object):
                     P["out_accuracy"].value = out.accuracy_table
                 except Exception:
                     pass
-            if P["open_chart"].value:
+            if _charts_wanted(P, X, X.S_MONTH):
                 specs = out.charts or []
                 if specs:
                     try:
@@ -23314,6 +23338,11 @@ class SummarizeWeatherStationData(object):
                             "the Contents pane: {}.".format(
                                 len(specs),
                                 "; ".join(s["title"] for s in specs)))
+                        # a day's weather type, a time of day: why they
+                        # have no chart
+                        for names, why in X.not_charted(out):
+                            messages.addMessage("No chart of {}. {}".format(
+                                ", ".join(names), why))
                     except Exception as e:
                         messages.addWarningMessage(
                             "The charts could not be made: {}".format(e))
@@ -23338,7 +23367,9 @@ class SummarizeWeatherStationData(object):
         when charts were asked for (as Summarize PRISM Data does)."""
         try:
             P = {p.name: p for p in parameters}
-            if P["open_chart"].value and P["out_table"].valueAsText:
+            if (_charts_wanted(P, weather_station_summary,
+                               weather_station_summary.S_MONTH)
+                    and P["out_table"].valueAsText):
                 weather_station_summary.open_charts(
                     P["out_table"].valueAsText)
         except Exception:

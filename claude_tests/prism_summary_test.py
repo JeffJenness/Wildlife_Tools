@@ -1431,11 +1431,31 @@ md_ = arcpy.metadata.Metadata(os.path.join(gdb, "charted"))
 check("and the table's metadata is still the tool's own (how it was made, what its numbers are, PRISM's credit)",
       "PRISM climate data for" in (md_.summary or "") and len(md_.description or "") > 1000 and "PRISM" in (md_.credits or ""),
       ((md_.summary or "")[:80], len(md_.description or "")))
-got = arcpy.jenness.SummarizePRISMData(pts, "Name", nc, layout=S.L_WIDE, out_table=os.path.join(gdb, "charted_wide"),
+got = arcpy.jenness.SummarizePRISMData(pts, "Name", nc, layout=S.L_WIDE, out_table=os.path.join(gdb, "box_wide"),
+                                       open_chart=True)                 # (no "chart" in the name: the messages name it)
+# Jeff, 19 December 2026: the box is hidden in the dialog for this table format and for the whole span of dates,
+# and a hidden box keeps its check; the run used to warn "No chart was made" of a box nobody could see.
+check("with a row for each feature the chart box is hidden: a check left in it is disregarded, no chart is made "
+      "and nothing is said of charts",
+      "chart" not in got.getMessages().lower() and not arcpy.charts.ListCharts(os.path.join(gdb, "box_wide"))
+      and arcpy.Exists(os.path.join(gdb, "box_wide")), [l for l in got.getMessages().splitlines() if "chart" in l.lower()])
+got = arcpy.jenness.SummarizePRISMData(pts, "Name", nc, summarize_by=S.S_ALL, out_table=os.path.join(gdb, "box_all"),
                                        open_chart=True)
-check("with a row for each feature there is no chart, and a warning says why",
-      "No chart was made. Charts are made of the table format with a row for each feature and period." in got.getMessages(1),
-      got.getMessages(1))
+check("and so for the whole span of dates",
+      "chart" not in got.getMessages().lower() and arcpy.Exists(os.path.join(gdb, "box_all")),
+      [l for l in got.getMessages().splitlines() if "chart" in l.lower()])
+import types as _types                                                            # noqa: E402
+_box = lambda v: _types.SimpleNamespace(value=v, valueAsText=v)                    # noqa: E731
+_P = lambda chart, layout, summary: {"open_chart": _box(chart), "layout": _box(layout),    # noqa: E731
+                                      "summarize_by": _box(summary)}
+check("the rule the three summary tools share: the box counts when it is checked and shown (a row for each "
+      "feature and period, and not the whole span); with no way to summarize given, the tool's own",
+      pyt._charts_wanted(_P(True, S.L_LONG, S.S_YEAR), S, S.S_EACH)
+      and pyt._charts_wanted(_P(True, None, None), S, S.S_EACH)
+      and not pyt._charts_wanted(_P(True, S.L_WIDE, S.S_YEAR), S, S.S_EACH)
+      and not pyt._charts_wanted(_P(True, S.L_LONG, S.S_ALL), S, S.S_EACH)
+      and not pyt._charts_wanted(_P(False, S.L_LONG, S.S_YEAR), S, S.S_EACH)
+      and not pyt._charts_wanted(_P(None, S.L_LONG, S.S_YEAR), S, S.S_EACH))
 got = arcpy.jenness.SummarizePRISMData(pts, "Name", nc, out_table=os.path.join(gdb, "not_charted"))
 check("and without the option no chart is made and none is missed",
       "chart(s) of the table" not in got.getMessages() and "No chart was made" not in got.getMessages())

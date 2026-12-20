@@ -231,9 +231,14 @@ class Raw(object):
         return list(self.values)
 
     def silent(self):
-        """The IDs of the stations that have no value at all."""
+        """The IDs of the stations that have no value at all. The companions of a month's value (its days
+        missing, its days inside multiday totals) are not values of the weather: a station whose months all
+        lack too many days has rows that hold nothing but those (seen in Jeff's Wyoming run, 19 December
+        2026: two such stations were left out of the table without a word)."""
         has = np.zeros(len(self.sids), bool)
-        for a in self.values.values():
+        for name, a in self.values.items():
+            if name.endswith(("_Mis", "_Acc")):
+                continue
             has |= np.isfinite(a).any(axis=0)
         return [s for s, h in zip(self.sids, has) if not h]
 
@@ -420,6 +425,7 @@ class Col(object):
         self.acc = None              # and of days inside multiday totals
         self.wet_dry = False         # a day's precipitation: wet or dry first
         self.count = None            # a DayCount
+        self.no_chart = ""           # why no chart is made of it (a day's weather type, a time of day)
 
     @property
     def direction(self):
@@ -558,6 +564,10 @@ def day_columns(codes, chosen=None):
         col.why_not = _not_estimable(col, el.family)
         col.estimable = not col.why_not
         col.wet_dry = code == "PRCP"
+        if el.family == "count":
+            col.no_chart = NO_CHART_TYPE
+        elif code in TIMES_OF_DAY:
+            col.no_chart = NO_CHART_TIME
         out.append(col)
     return out
 
@@ -2835,6 +2845,26 @@ CHART_SERIES = P.CHART_SERIES
 NO_CHART_WIDE = P.NO_CHART_WIDE
 NO_CHART_DIRECTION = ("A direction is not charted: its degrees jump from 359 back to 0, so a line would mislead. "
                       "The Polar Plots tool draws directions.")
+# A day's weather type is 1 or nothing (NOAA's files hold no 0 for it), so its chart would be a row of 1s; a
+# month's or a longer period's is a number of days and is charted. Jeff, 19 December 2026: "Would it be a line
+# going back and forth from 0 to 1?"
+NO_CHART_TYPE = ("A weather type of a single day is not charted: it is 1 on a day it was reported and empty on "
+                 "every other day, so a chart would show nothing but 1s. Summarize by month or by a longer period "
+                 "to chart the number of days with it.")
+NO_CHART_TIME = ("A time of day is not charted: it is written as hours and minutes (HHMM), which a line cannot "
+                 "follow.")
+TIMES_OF_DAY = ("FMTM", "PGTM")
+
+
+def not_charted(result):
+    """[(names of the columns, why)] for the columns of values, other than the directions, that no chart is
+    made of."""
+    by_why = collections.OrderedDict()
+    for c in result.cols:
+        why = getattr(c, "no_chart", "")
+        if why and not c.direction:
+            by_why.setdefault(why, []).append(c.name)
+    return [(names, why) for why, names in by_why.items()]
 
 
 def chart_specs(result, layout=L_LONG, names=None, split_column=None, split_alias=None, kinds=0, dbf=False):
@@ -2849,10 +2879,12 @@ def chart_specs(result, layout=L_LONG, names=None, split_column=None, split_alia
     if layout != L_LONG:
         return [], NO_CHART_WIDE
     rows, across = result.rows, result.across_years
-    cols = [c for c in result.cols if not c.direction]
+    cols = [c for c in result.cols if not c.direction and not getattr(c, "no_chart", "")]
     n = result.n_features
     if not cols:
-        return [], NO_CHART_DIRECTION
+        whys = ([NO_CHART_DIRECTION] if any(c.direction for c in result.cols) else []) + [
+            why for _names, why in not_charted(result)]
+        return [], " ".join(whys) or NO_CHART_DIRECTION
     if not rows or not n:
         return [], "The table has no rows to chart."
     if not across and len(rows) < 2:
@@ -2878,10 +2910,25 @@ def chart_specs(result, layout=L_LONG, names=None, split_column=None, split_alia
         else:
             how = " (mean of {} {})".format(n0(n), whom)
     legend = None if split is None else (split_alias or split)
+
+    def how_of(c):
+        """A chart of the mean of the features says how many of them it is the mean of: a station that does
+        not record the element has no value of it and is not in the mean (Jeff's Wyoming run: "mean of 32
+        stations" over a mean of the 3 that report glaze or rime, hence 0.33 and 0.67 of a day)."""
+        if split is not None or n <= 1:
+            return how
+        m = int(np.isfinite(result.values[c.name]).any(axis=0).sum())
+        if m >= n:
+            return how
+        if m == 1:
+            return " (the 1 of {} {} with values)".format(n0(n), whom)
+        return " (mean of the {} of {} {} with values)".format(n0(m), n0(n), whom)
+
     specs = []
     for c in cols:
         mean = col_name(c.name)
         y_title = column_alias(c)
+        how_c = how_of(c)
         if across:
             first = min(r.first_year for r in rows)
             last = max(r.last_year for r in rows)
@@ -2889,12 +2936,12 @@ def chart_specs(result, layout=L_LONG, names=None, split_column=None, split_alia
             y = [mean] if split else [col_name(c.stem + "_ylo"), mean, col_name(c.stem + "_yhi")]
             specs.append({"kind": "bar", "code": c.name, "x": col_name("Period"), "y": y, "split": split,
                           "legend": legend, "aggregation": "MEAN", "sort": [r.label for r in rows],
-                          "title": "{}: average {}, {}{}".format(c.label, unit, years, how),
+                          "title": "{}: average {}, {}{}".format(c.label, unit, years, how_c),
                           "x_title": unit[:1].upper() + unit[1:], "y_title": y_title})
         else:
             specs.append({"kind": "line", "code": c.name, "x": col_name("Start_Date"), "y": [mean], "split": split,
                           "legend": legend, "aggregation": "MEAN", "interval": interval,
-                          "title": "{} by {}{}".format(c.label, unit, how),
+                          "title": "{} by {}{}".format(c.label, unit, how_c),
                           "x_title": unit[:1].upper() + unit[1:], "y_title": y_title})
     return specs, None
 
@@ -3129,11 +3176,25 @@ def _run(stations, values_table, out_table, in_points=None, id_field=None, eleme
     for line in accuracy_lines(result):
         say(line)
     whom = "point" if estimating else "station"
+    # the features that have a value of at least one column, in at least one period
+    has = np.zeros(result.n_features, bool)
+    for c in result.cols:
+        has |= np.isfinite(result.values[c.name]).any(axis=0)
+    with_rows = int(has.sum()) if layout == L_LONG else result.n_features
     say("Wrote {}: {} row(s) for {} {}(s) and {} period(s), worked out in {}.".format(
-        table, n0(written), n0(result.n_features), whom, n0(len(result.rows)),
+        table, n0(written), n0(result.n_features) if with_rows == result.n_features else "{} of {}".format(
+            n0(with_rows), n0(result.n_features)), whom, n0(len(result.rows)),
         "less than a second" if result.seconds < 1 else G.span(result.seconds)))
     if layout == L_LONG and written < result.n_features * len(result.rows):
         say("A {} has a row for a period only when it has a value of at least one element for it.".format(whom))
+    if not estimating and not has.all():
+        # (a point with no row is named above, with the reason: no station within the distance)
+        none = [sid for sid, h in zip(result.sids, has) if not h and sid not in silent]
+        if none:
+            say("{} station(s) have rows in the table of values but no value of the elements chosen{}, {}: {}."
+                .format(n0(len(none)), "" if result.each_day else " in any period (a month with too many days "
+                        "missing has no value)", "so they have no row" if layout == L_LONG else
+                        "so their rows are empty", _some(none)))
     if _mh.index_sentence(result.indexed):
         say(_mh.index_sentence(result.indexed))
     if result.not_indexed:

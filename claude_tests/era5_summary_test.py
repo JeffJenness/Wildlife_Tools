@@ -812,6 +812,23 @@ check("the help's second example: codes in one text, days of UTC from a file of 
       names[-5:] == ["t2m", "tp", "wd10", "wd10_csd", "steady10"] and len(rows) == 9
       and "The days' clock: UTC" in got.getMessages(), names)
 
+# Jeff, 19 December 2026: where the dialog hides the chart box (a row for each feature; the whole span of dates) a
+# check left in it is disregarded and nothing is said; where it is shown, the charts are made as before.
+for label_, extra_ in (("a row for each feature", dict(summarize_by=S.S_MONTH, layout=S.L_WIDE)),
+                       ("the whole span of dates", dict(summarize_by=S.S_ALL))):
+    out = os.path.join(gdb, "hidden_box_%d" % len(extra_))        # (no "chart" in the name: the messages name it)
+    got = arcpy.jenness.SummarizeERA5Data(in_features=pts, id_field="Name", era5_data=days_nc, variables=["t2m"],
+                                          out_table=out, open_chart=True, **extra_)
+    check("the chart box left checked where it is hidden (%s): the table is written, no chart is made and nothing "
+          "is said of charts" % label_, arcpy.Exists(out) and "chart" not in got.getMessages().lower()
+          and not arcpy.charts.ListCharts(out), [l for l in got.getMessages().splitlines() if "chart" in l.lower()])
+out = os.path.join(gdb, "shown_box")
+got = arcpy.jenness.SummarizeERA5Data(in_features=pts, id_field="Name", era5_data=days_nc, variables=["t2m"],
+                                      summarize_by=S.S_MONTH, out_table=out, open_chart=True)
+check("the chart box shown and checked: the chart is made, as before",
+      "1 chart(s) of the table were made" in got.getMessages() and len(arcpy.charts.ListCharts(out)) == 1,
+      got.getMessages()[-500:])
+
 # the tool's help (sidecar) against the tool
 side = ET.parse(os.path.join(TOOLBOXES, "JennessEnterprisesTools.SummarizeERA5Data.pyt.xml")).getroot()
 ps_ = side.findall("tool/parameters/param")

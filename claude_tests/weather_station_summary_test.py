@@ -571,6 +571,26 @@ res_e = X.summarize(RAW, ST, summary=X.S_EACH, elements=["TMAX", "FMTM", "WT16",
 check("stations, each day: the days as they are, with the elements given for days only",
       [c.name for c in res_e.cols] == ["TMAX", "AWDR", "FMTM", "WT16"] and len(res_e.rows) == len(DAYS)
       and np.array_equal(res_e.values["TMAX"], RAW.values["TMAX"], equal_nan=True) and res_e.each_day)
+# Jeff, 19 December 2026: "What would the 'Charts' produce for variables that just have '1 = reported'?  Would it
+# be a line going back and forth from 0 to 1?" A day's weather type is 1 or nothing, so its chart would be a row
+# of 1s: no chart is made of it, nor of a time of day; a month's number of days with it is charted.
+sp_e, why_e = X.chart_specs(res_e, X.L_LONG, None, "Station_ID", "Station", len(SIDS))
+check("each day: no chart of a weather type (1 = reported) or of a time of day, and the run can say why",
+      [c_["code"] for c_ in sp_e] == ["TMAX"] and why_e is None
+      and X.not_charted(res_e) == [(["FMTM"], X.NO_CHART_TIME), (["WT16"], X.NO_CHART_TYPE)]
+      and "nothing but 1s" in X.NO_CHART_TYPE and "number of days with it" in X.NO_CHART_TYPE, X.not_charted(res_e))
+res_w1 = X.summarize(RAW, ST, summary=X.S_EACH, elements=["WT16"])
+res_w2 = X.summarize(RAW, ST, summary=X.S_EACH, elements=["WT16", "AWDR"])
+check("each day, a weather type alone, or with a direction: no chart, and the reason of each",
+      X.chart_specs(res_w1, X.L_LONG, None, "Station_ID", "Station", len(SIDS)) == ([], X.NO_CHART_TYPE)
+      and X.chart_specs(res_w2, X.L_LONG, None, "Station_ID", "Station", len(SIDS))
+      == ([], X.NO_CHART_DIRECTION + " " + X.NO_CHART_TYPE))
+res_w3 = X.summarize(RAW, ST, summary=X.S_MONTH, elements=["WT16"])
+sp_w3 = X.chart_specs(res_w3, X.L_LONG, None, "Station_ID", "Station", len(SIDS))[0]
+check("by month a weather type is a number of days, and is charted (the mean of the stations that record it)",
+      [c_["code"] for c_ in sp_w3] == ["WT16"] and sp_w3[0]["title"].startswith("Days with: ")
+      and "(days)" in sp_w3[0]["y_title"] and X.not_charted(res_w3) == []
+      and sp_w3[0]["title"].endswith("(mean of the 13 of 14 stations with values)"), sp_w3[:1])
 res_c = X.summarize(RAW, ST, summary=X.S_SEASON, elements=["TMAX: Highest temperature of the day (degrees C)"])
 check("elements chosen by the dialog's label; seasons: the first (December 2017 to February 2018) lacks a month "
       "and is left out", [c.name for c in res_c.cols] == ["TMAX", "EMXT"] and "2018 DJF" in res_c.left_out
@@ -1085,9 +1105,30 @@ check("the table of the stations: a month with no value of any element has no ro
       and bs[(SIDS[6], GAP.strftime("%Y-%m"))]["PRCP"] is not None
       and "has a row for a period only when" in msgs.text(),
       (bs.get((SIDS[5], "2019-03")), bs.get((SIDS[6], GAP.strftime("%Y-%m")))))
+titles_ = {c_["code"]: c_["title"] for c_ in RS.charts}
 check("the table of the stations: indexed by Station_ID; charts are means of the stations (more than ten)",
       "Station_ID" in [i.fields[0].name for i in arcpy.ListIndexes(out_s)] and RS.charts[0]["split"] is None
-      and "mean of 14 stations" in RS.charts[0]["title"], RS.charts[:1])
+      and titles_["PRCP"].endswith("by month (mean of 14 stations)"), titles_)
+# Jeff's Wyoming run, 19 December 2026: "Days with: Glaze or rime by month (mean of 32 stations)" showed 0.33 and
+# 0.67 of a day, because 3 of the 32 stations record it and the chart is the mean of those 3.
+with_tmax = int(np.isfinite(RS.values["TMAX"]).any(axis=0).sum())
+check("a chart of the mean of the stations says how many of them have values of its element: the rain gauge has "
+      "no highest temperature and no gust, so those are means of 13 of the 14",
+      with_tmax == 13 and titles_["TMAX"].endswith("by month (mean of the 13 of 14 stations with values)")
+      and titles_["WSFG"].endswith("by month (mean of the 13 of 14 stations with values)"), titles_)
+msgs_t = Messages()
+RT = X.run(FC, T_DAY, os.path.join(gdb, "out_stations_tmax"), summary=X.S_MONTH, elements=["TMAX"], messages=msgs_t)
+check("a station that has rows but no value of the elements chosen has no row, and the run names it and counts "
+      "the stations that have rows",
+      "row(s) for 13 of 14 station(s)" in msgs_t.text()
+      and ("1 station(s) have rows in the table of values but no value of the elements chosen in any period (a month "
+           "with too many days missing has no value), so they have no row: " + SIDS[5] + ".") in msgs_t.text()
+      and "row(s) for 14 station(s)" in msgs.text() and "but no value of the elements chosen" not in msgs.text(),
+      [l for l in msgs_t.text().splitlines() if "station(s)" in l])
+one_ = X.raw_from_rows(X.MONTHLY, ["A", "B", "C"], [
+    ("A", D(2020, 1, 1), {"PRCP": 5.0, "PRCP_Mis": 0.0}, False), ("B", D(2020, 1, 1), {"PRCP_Mis": 31.0}, False)])
+check("a station whose months hold only their days missing has no value: it is named with those that have no row",
+      one_.silent() == ["B", "C"], one_.silent())
 
 # --- across the years, the other table format, the other kinds of table
 out_y = os.path.join(gdb, "out_years")
@@ -1617,6 +1658,35 @@ check("with the adjustment unchecked the run needs no elevations; the columns of
       "charts are made when asked for",
       names_ == ["Feat_OID", "Period", "Start_Date", "End_Date", "Year", "N_Months", "TMAX", "TMAX_Mis", "EMXT"]
       and "chart(s) of the table were made" in got.getMessages(), (names_, got.getMessages()[-400:]))
+# The chart box is hidden in the dialog for a table with a row for each feature, and for one summary of the
+# whole span, and a hidden box keeps its check. Jeff, 19 December 2026: would the tool then crash? It did not,
+# but it warned of a box that could not be seen; his decision the same day: there the tool says nothing.
+for label_, extra_ in (("a row for each feature", dict(summarize_by=X.S_YEAR, layout=X.L_WIDE)),
+                       ("one summary of the whole span", dict(summarize_by=X.S_ALL))):
+    out_h = os.path.join(gdb, "hidden_box_%d" % len(extra_))      # (no "chart" in the name: the messages name it)
+    got = arcpy.jenness.SummarizeWeatherStationData(FC, T_DAY, PT_FC, elements="TMAX", max_distance="60 Kilometers",
+                                                    adjust_elevation=False, out_table=out_h, open_chart=True,
+                                                    **extra_)
+    msgs_ = got.getMessages()
+    check("the chart box left checked where it is hidden (%s): the run completes, the table is written, no chart "
+          "is made and NOTHING is said of charts, no warning" % label_,
+          arcpy.Exists(out_h) and int(got.getOutput(2)) > 0 and "chart" not in msgs_.lower()
+          and "Traceback" not in msgs_ and not arcpy.charts.ListCharts(out_h),
+          [l for l in msgs_.splitlines() if "chart" in l.lower()])
+got = arcpy.jenness.SummarizeWeatherStationData(FC, T_DAY, elements=["TMAX", "WT16"], summarize_by=X.S_EACH,
+                                                date_from="2019-06-01", date_to="2019-06-30",
+                                                out_table=os.path.join(gdb, "days_types"), open_chart=True)
+check("each day, through the toolbox: the chart of the temperature is made, and a message says why the weather "
+      "type has none",
+      "1 chart(s) of the table were made" in got.getMessages()
+      and "No chart of WT16. A weather type of a single day is not charted" in got.getMessages(),
+      [l for l in got.getMessages().splitlines() if "chart" in l.lower()])
+out_h = os.path.join(gdb, "shown_box_none")
+got = arcpy.jenness.SummarizeWeatherStationData(FC, T_DAY, elements="AWDR", summarize_by=X.S_MONTH, out_table=out_h,
+                                                open_chart=True)
+check("the chart box shown and checked where no chart can be made (a direction alone): the warning says why",
+      arcpy.Exists(out_h) and "No chart was made. A direction is not charted" in got.getMessages(1)
+      and "Polar Plots" in got.getMessages(1), got.getMessages()[-500:])
 folder_out = os.path.join(work, "stations in a folder")
 os.mkdir(folder_out)
 got = arcpy.jenness.SummarizeWeatherStationData(FC, T_MON, elements="PRCP", summarize_by=X.S_ALL,
