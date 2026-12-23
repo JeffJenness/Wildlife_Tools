@@ -2612,8 +2612,9 @@ def how_words(result):
             if any(c.kind in ("highest", "lowest") for c in cols):
                 parts.append("a highest or lowest value is the highest or lowest of its months")
             if any(c.kind == "vector" for c in cols):
-                parts.append("a mean wind direction is the direction of the mean of its months' directions taken "
-                             "as unit vectors, each weighted by its month's days, never a mean of degrees")
+                parts.append("a mean wind direction is the true mean direction of its months' directions, "
+                             "calculated using circular statistical methods with each month weighted by its "
+                             "days, never an arithmetic average of the degree values")
             if any(c.kind == "dirof" for c in cols):
                 parts.append("the direction of a fastest wind is that of the month whose speed is the period's "
                              "highest")
@@ -2664,8 +2665,9 @@ def how_words(result):
             out.append("Temperatures are NOT adjusted for elevation: a point is given the temperatures of the "
                        "stations near it, whatever their elevations.")
         if any(c.kind == "vector" for c in cols):
-            out.append("A mean wind direction at a point is the direction of the weighted mean of the stations' "
-                       "directions taken as unit vectors, never a mean of degrees.")
+            out.append("A mean wind direction at a point is the weighted true mean direction of the stations' "
+                       "directions, calculated using circular statistical methods, never an arithmetic average "
+                       "of the degree values.")
         if result.each_day and any(c.wet_dry for c in cols):
             out.append(
                 "A day's precipitation is first judged wet or dry, as Daymet does (Thornton et al. 1997: 221-222): "
@@ -2950,6 +2952,8 @@ build_charts = P.build_charts
 open_charts = P.open_charts
 open_charts_of = P.open_charts_of
 find_table = P.find_table
+add_table_to = P.add_table_to
+show_table = P.show_table
 
 
 # ---------------------------------------------------------------------------

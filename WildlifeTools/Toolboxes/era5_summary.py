@@ -1731,13 +1731,14 @@ def value_words(result, code, key):
                 "ysd": "the sample standard deviation of the feature's values in the years averaged"}[key]
     if role == R_WIND_DIR:
         return ("the direction the feature's mean wind comes from, in degrees clockwise from north (90 = from the "
-                "east): the direction of the mean eastward and northward wind (the vector mean)")
+                "east): the direction of the mean eastward and northward wind")
     if role == R_STEADY:
         return ("the speed of the feature's mean wind divided by its mean wind speed: 1 where the wind came from one "
                 "direction throughout, near 0 where it came from all directions alike")
     if role == R_WAVE_DIR:
-        return ("the direction the waves come from, in degrees clockwise from north: the vector mean of the "
-                "directions, each weighted by the square of the significant height of the same waves")
+        return ("the direction the waves come from, in degrees clockwise from north: the true mean direction, "
+                "calculated using circular statistical methods with each direction weighted by the square of the "
+                "significant height of the same waves")
     if each:
         what = "the file's value"
     elif role == R_SUM:
@@ -2030,20 +2031,21 @@ def how_words(result, kind):
             out.append("The months are the file's own, months of UTC.")
     if any(r == R_WIND_DIR or r == R_STEADY for r in roles.values()):
         out.append("A wind direction is never an average of degrees: it is the direction the mean eastward and "
-                   "northward wind comes from (the vector mean), and the steadiness is the speed of the mean wind "
+                   "northward wind comes from, and the steadiness is the speed of the mean wind "
                    "divided by the mean wind speed, as ERA5 Climate Data works them out from the hours. The mean of "
                    "a file's daily or monthly eastward and northward wind is the mean of their hours, so both are "
                    "what the hours themselves would give.")
     if any(r == R_WAVE_DIR for r in roles.values()):
-        out.append("A wave direction is the vector mean of the directions of the time steps, each weighted by the "
-                   "square of the significant height of the same waves: wave energy goes with the square of the "
+        out.append("A wave direction is the true mean direction of the time steps' directions, calculated using "
+                   "circular statistical methods with each time step weighted by the square of the significant "
+                   "height of the same waves: wave energy goes with the square of the "
                    "height, and ECMWF works out the mean direction of a wave spectrum with each part weighted by its "
                    "energy (Bidlot 2020). ERA5 Climate Data makes a day's wave direction from its hours so; from a "
                    "file of days, this tool takes the days as the observations, weighted by the square of the day's "
                    "mean height, which carries ECMWF's weighting over to days and is this tool's own choice.")
     if any(r in DIRECTIONS for r in roles.values()):
         out.append("The spread of a direction is its circular standard deviation, sqrt(-2 ln R) in degrees (Fisher "
-                   "1993), where R is the length of the mean of the directions taken as unit vectors with their "
+                   "1993), where R is the mean resultant length of the directions with their "
                    "weights; the angular deviation, sqrt(2(1 - R)), and other measures follow from R as well. For "
                    "the wind's spread over the hours of a period, R is the steadiness, the hours weighted by their "
                    "speed.")

@@ -2916,8 +2916,9 @@ def _day_definition(code, el):
         "RHMX": "Built from hourly reports: the highest of any report.",
         "RHMN": "Built from hourly reports: the lowest of any report.",
         "AWND": "Built from hourly reports: the mean of the clock hours' speeds (calms as 0).",
-        "AWDR": "Built from hourly reports: the direction of the mean wind vector of the hours that have a "
-                "direction (calm and variable hours have none).",
+        "AWDR": "Built from hourly reports: the true mean direction of the hours that have a direction (calm and "
+                "variable hours have none), calculated using circular statistical methods with each hour weighted "
+                "by its wind speed.",
         "WSFG": "Built from hourly reports: the highest gust reported in the day.",
         "WDFG": "Built from hourly reports: the direction of the report with the highest gust.",
         "SNWD": "Built from hourly reports: the last report of the day.",
@@ -3179,8 +3180,9 @@ def how_words(result):
         words.append("A day built from hourly reports is a day of {}. Temperature, humidity, pressure and wind "
                      "values need at least one report in each of the day's eight 3-hour blocks. The highest and "
                      "lowest temperature are of every report; means are of the clock hours (each hour's last "
-                     "report). Wind: the mean speed of the hours (calms as 0), the direction of the mean wind "
-                     "vector, the highest gust. Precipitation only from a reported 24-hour total, 12- and 6-hour "
+                     "report). Wind: the mean speed of the hours (calms as 0), the true mean direction of the hours "
+                     "(calculated using circular statistical methods, each hour weighted by its wind speed), "
+                     "the highest gust. Precipitation only from a reported 24-hour total, 12- and 6-hour "
                      "totals that make up the 24 hours, or hourly totals in all 24 hours (never from an hourly "
                      "value of the report type FM94_1, which is not an hour's total); each record's days are "
                      "the 24 hours ending at the one UTC hour that gives it the most whole days.".format(

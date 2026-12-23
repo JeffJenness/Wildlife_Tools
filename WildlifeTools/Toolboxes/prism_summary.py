@@ -2708,6 +2708,35 @@ def open_charts(table_path):
     return open_charts_of(table, arcpy.charts._openChartView)
 
 
+def add_table_to(amap, table_path):
+    """Puts the table at ``table_path`` in the map ``amap`` unless the map already shows it, and returns True
+    when it was added. The check is what keeps a table from being listed twice: after a second run that
+    writes over it, and if ArcGIS Pro one day adds every output table of a run itself (its pane adds the
+    first only: Jeff's run of 23 December 2026 wrote the table of an accuracy test and never showed it)."""
+    if amap is None or not str(table_path or "").strip():
+        return False
+    if find_table(amap.listTables(), table_path) is not None:
+        return False
+    amap.addDataFromPath(table_path)
+    return True
+
+
+def show_table(table_path):
+    """In ArcGIS Pro, after a run has put its outputs in the map (a tool's postExecute): adds the table at
+    ``table_path`` to the active map, when the table exists and the map does not show it already. A dBASE
+    table may be named without its .dbf. Returns True when it was added. Raises outside ArcGIS Pro."""
+    import arcpy
+
+    path = str(table_path or "").strip()
+    if not path:
+        return False
+    if not arcpy.Exists(path):
+        if os.path.splitext(path)[1] or not arcpy.Exists(path + ".dbf"):
+            return False
+        path += ".dbf"
+    return add_table_to(arcpy.mp.ArcGISProject("CURRENT").activeMap, path)
+
+
 def stamp_metadata(table, result, source, kind, layer_words, settings, messages=None):
     """Title, tags, summary (how this table was made), description (what its numbers are), credits and use
     limitations. Never raises: metadata is a courtesy, not the result."""

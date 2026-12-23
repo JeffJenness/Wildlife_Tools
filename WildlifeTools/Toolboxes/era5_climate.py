@@ -677,10 +677,10 @@ class Wind(object):
                      month_note="Copernicus's own monthly mean of the wind speed."),
             Variable(self.codes["wd"], "Wind direction " + at, "degree",
                      "direction the wind comes from at " + up, "wind_from_direction",
-                     "The direction of the mean eastward and northward wind (the vector mean). " + WIND_NOTE,
+                     "The direction of the mean eastward and northward wind. " + WIND_NOTE,
                      self.height, hour_note="The direction of the wind at that hour. " + WIND_NOTE,
-                     month_note="The direction of Copernicus's own monthly mean eastward and northward wind (the "
-                                "vector mean). " + WIND_NOTE),
+                     month_note="The direction of Copernicus's own monthly mean eastward and northward wind. "
+                                + WIND_NOTE),
             Variable(self.codes["u"], "Eastward wind " + at, "m s-1", "eastward component of the wind at " + up,
                      "eastward_wind", "Positive where the air moves toward the east. The mean of the hourly values.",
                      self.height, hour_note="Positive where the air moves toward the east. The value at that hour.",

@@ -845,33 +845,34 @@ def _check_output_places(cls):
     return cls
 
 
-def _add_tables_to_map(P, names, messages=None):
-    """Add secondary table outputs to the active map. Pro's GP pane adds only
-    the FIRST output parameter of a tool to the map (Jeff's run, 2026-09-08:
-    Calculate Statistical Matrices with four table outputs -> only the mean
-    vector appeared), so any further output tables must be added explicitly
-    via arcpy.mp -- execute-time only (CURRENT is reliable there), silently
-    doing nothing headless. There is deliberately NO check of
+def _add_missing_tables_to_map(parameters, names):
+    """For a tool's postExecute: puts further table outputs in the active
+    map. Pro's GP pane adds only the FIRST output table of a run to the map
+    (Jeff's run, 2026-09-08: Calculate Statistical Matrices with four table
+    outputs -> only the mean vector appeared; again 2026-12-23, the table of
+    an accuracy test), so a tool must add any further table itself.
+    postExecute runs AFTER Pro has added its own outputs, and a table is
+    added only when it exists and the active map does not show it already
+    (prism_summary.show_table). So a table is not listed twice after a
+    second run over it, nor if Pro one day adds every output table itself
+    (Jeff's question, 2026-12-23; until then the tables were added during
+    execute, before Pro's own adding and with no check). Does nothing
+    outside Pro and never raises. There is deliberately NO check of
     arcpy.env.addOutputsToMap: inside the geoprocessing pane it reads False
     even when Pro is adding outputs (verified 2026-09-28; see the note on
     AspectTransformation._add_symbolized), so a guard on it skipped every
     table."""
-    paths = [P[n].valueAsText for n in names if n in P and P[n].valueAsText]
-    if not paths:
-        return
     try:
-        m = arcpy.mp.ArcGISProject("CURRENT").activeMap
+        P = {p.name: p for p in parameters}
     except Exception:
-        m = None
-    if m is None:
         return
-    for path in paths:
+    for name in names:
         try:
-            m.addDataFromPath(path)
-        except Exception as e:
-            if messages is not None:
-                messages.addWarningMessage("Could not add {} to the map: {}".format(
-                    os.path.basename(path), e))
+            path = P[name].valueAsText if name in P else None
+            if path:
+                prism_summary.show_table(path)
+        except Exception:
+            pass
 
 
 def _writeback_resolved_raster(P, name):
@@ -2292,12 +2293,11 @@ class MahalanobisRaster(object):
                 exclude_bands=_build_exclude(P["exclude_bands"]),
                 messages=messages)
             _writeback_resolved_raster(P, "out_raster")
-            # The GP pane adds only the first output (the raster) itself; add
-            # any generated statistics tables explicitly.
+            # The GP pane adds only the first output (the raster) itself;
+            # postExecute adds the generated statistics tables.
             _tbls = [tbl for gen, tbl, _s, _k in _MAHAL_TABLE_SPECS
                      if P[gen].value and P[tbl].valueAsText]
             _writeback_dbf_tables(P, _tbls)
-            _add_tables_to_map(P, _tbls, messages)
             if out_lyrx:
                 try:
                     P["out_raster"].symbology = out_lyrx
@@ -2328,6 +2328,19 @@ class MahalanobisRaster(object):
             # traceback appended by arcgisscripting, redundant with the
             # one above and pointing at this line instead of the real
             # failure.
+
+    def postExecute(self, parameters):
+        """After ArcGIS Pro has put the raster in the map: adds the
+        statistics tables that the run wrote, which Pro's pane leaves out,
+        unless the map already shows them."""
+        try:
+            P = {p.name: p for p in parameters}
+            _add_missing_tables_to_map(parameters, [
+                tbl for gen, tbl, _s, _k in _MAHAL_TABLE_SPECS
+                if P[gen].value and P[tbl].valueAsText])
+        except Exception:
+            pass
+        return
 
 
 @_folder_tables
@@ -2439,12 +2452,11 @@ class MahalanobisPoints(object):
                            else (_mahal_save_opts(P) or None)),
                 exclude_bands=_build_exclude(P["exclude_bands"]),
                 messages=messages)
-            # The GP pane adds only the first output (the points) itself; add
-            # any generated statistics tables explicitly.
+            # The GP pane adds only the first output (the points) itself;
+            # postExecute adds the generated statistics tables.
             _tbls = [tbl for gen, tbl, _s, _k in _MAHAL_TABLE_SPECS
                      if P[gen].value and P[tbl].valueAsText]
             _writeback_dbf_tables(P, _tbls)
-            _add_tables_to_map(P, _tbls, messages)
             if _pts_tmp:
                 try:
                     arcpy.management.Delete(_pts_tmp)
@@ -2470,6 +2482,19 @@ class MahalanobisPoints(object):
             # traceback appended by arcgisscripting, redundant with the
             # one above and pointing at this line instead of the real
             # failure.
+
+    def postExecute(self, parameters):
+        """After ArcGIS Pro has put the points in the map: adds the
+        statistics tables that the run wrote, which Pro's pane leaves out,
+        unless the map already shows them."""
+        try:
+            P = {p.name: p for p in parameters}
+            _add_missing_tables_to_map(parameters, [
+                tbl for gen, tbl, _s, _k in _MAHAL_TABLE_SPECS
+                if P[gen].value and P[tbl].valueAsText])
+        except Exception:
+            pass
+        return
 
 
 @_folder_tables
@@ -2621,11 +2646,11 @@ class MahalanobisCovariance(object):
                 cat_value=P["cat_value"].valueAsText,
                 exclude_bands=_build_exclude(P["exclude_bands"]),
                 messages=messages)
-            # The GP pane adds only the FIRST output table itself; add the rest.
+            # The GP pane adds only the FIRST output table itself;
+            # postExecute adds the rest.
             filled = [name for _key, name, _base in self._OUT_SPECS
                       if P[name].valueAsText]
             _writeback_dbf_tables(P, filled)
-            _add_tables_to_map(P, filled[1:], messages)
             if _pts_tmp:
                 try:
                     arcpy.management.Delete(_pts_tmp)
@@ -2651,6 +2676,19 @@ class MahalanobisCovariance(object):
             # traceback appended by arcgisscripting, redundant with the
             # one above and pointing at this line instead of the real
             # failure.
+
+    def postExecute(self, parameters):
+        """After ArcGIS Pro has put the first table in the map: adds the
+        other tables that the run wrote, which Pro's pane leaves out,
+        unless the map already shows them."""
+        try:
+            P = {p.name: p for p in parameters}
+            filled = [name for _key, name, _base in self._OUT_SPECS
+                      if P[name].valueAsText]
+            _add_missing_tables_to_map(parameters, filled[1:])
+        except Exception:
+            pass
+        return
 
 
 class MahalanobisChiSquare(object):
@@ -21836,8 +21874,10 @@ class SummarizeERA5Data(object):
             "calendar year, water year or a season of your own, and "
             "optionally averaged across the years. Amounts are added up, "
             "other values are averaged and a gust gives the period's "
-            "highest; a wind or wave direction is a vector mean, never an "
-            "average of degrees, with its circular standard deviation. A "
+            "highest; a wind or wave direction is a true mean direction, "
+            "calculated using circular statistical methods rather than as "
+            "an arithmetic average of the degree values, and comes with "
+            "its circular standard deviation. A "
             "point has the value of its cell or a value interpolated from "
             "the four nearest cells; a polyline is summarized by the cells it "
             "crosses, weighted by the length of polyline in each; a polygon by "
@@ -22704,7 +22744,9 @@ class SummarizeWeatherStationData(object):
             "itself, by estimating each station from the others, and reports "
             "how far off those estimates were. Days are made into months by "
             "the rules of the Weather Station Data tool, which are NOAA's; a "
-            "wind direction is a vector mean, never an average of degrees. "
+            "wind direction is a true mean direction, calculated using "
+            "circular statistical methods rather than as an arithmetic "
+            "average of the degree values. "
             "Counts of days at or above, or at or below, a value of your own "
             "can be added. Missing values (Null, an empty cell or -999) are "
             "never counted as data. Works at every license level.")
@@ -23363,10 +23405,23 @@ class SummarizeWeatherStationData(object):
             error_report.report(messages, self.label, parameters)
 
     def postExecute(self, parameters):
-        """After ArcGIS Pro has put the table in the map: opens its charts,
+        """After ArcGIS Pro has put the outputs in the map. First the table
+        of the accuracy test: Pro's pane puts only the first output table
+        of a run in the map (Jeff's run of 23 December 2026: the table was
+        written and never shown), so it is added here, and only when the
+        map does not show it already. That check is made after Pro's own
+        adding, so the table is not listed twice after a second run, nor
+        if Pro one day adds every output table itself. Then the charts,
         when charts were asked for (as Summarize PRISM Data does)."""
         try:
             P = {p.name: p for p in parameters}
+        except Exception:
+            return
+        try:
+            _add_missing_tables_to_map(parameters, ["out_accuracy"])
+        except Exception:
+            pass
+        try:
             if (_charts_wanted(P, weather_station_summary,
                                weather_station_summary.S_MONTH)
                     and P["out_table"].valueAsText):

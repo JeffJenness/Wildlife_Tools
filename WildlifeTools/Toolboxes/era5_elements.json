@@ -1105,8 +1105,8 @@
      "common_units": "degree",
      "hourly_note": "The direction of the wind at that hour. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
      "label": "Wind direction at 10 m",
-     "monthly_product_note": "The direction of Copernicus's own monthly mean eastward and northward wind (the vector mean). The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
-     "note": "The direction of the mean eastward and northward wind (the vector mean). The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "monthly_product_note": "The direction of Copernicus's own monthly mean eastward and northward wind. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "note": "The direction of the mean eastward and northward wind. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
      "time_steps": [
       "Daily",
       "Monthly",
@@ -1217,8 +1217,8 @@
      "common_units": "degree",
      "hourly_note": "The direction of the wind at that hour. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
      "label": "Wind direction at 100 m",
-     "monthly_product_note": "The direction of Copernicus's own monthly mean eastward and northward wind (the vector mean). The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
-     "note": "The direction of the mean eastward and northward wind (the vector mean). The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "monthly_product_note": "The direction of Copernicus's own monthly mean eastward and northward wind. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "note": "The direction of the mean eastward and northward wind. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
      "time_steps": [
       "Daily",
       "Monthly",

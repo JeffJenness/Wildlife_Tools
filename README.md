@@ -214,8 +214,8 @@ inside ArcGIS Pro.
   data for the points, polylines or polygons of a layer, from the netCDF file that
   ERA5 Climate Data writes: for every time step, or by day, month, season,
   calendar year, water year or a season of your own, and averaged across the
-  years. Wind and wave directions are vector means, with their circular
-  standard deviations.
+  years. Wind and wave directions are true mean directions, calculated using
+  circular statistical methods, with their circular standard deviations.
 - **Summarize Weather Station Data for Features** – a table of weather from the
   station points and the table of days or months that Weather Station Data
   writes: each station's own record by day, month, season, calendar year,

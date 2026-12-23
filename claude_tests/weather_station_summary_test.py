@@ -461,6 +461,42 @@ check("estimate: the nearest 5 stations WITH A VALUE, weighted by 1 / distance s
       and np.isfinite(got["value"][:, 0]).all(), bad[:3])
 check("estimate: a rain gauge (no temperature) is passed over for the next station",
       all(5 not in got["used"][k, p] for k in range(3) for p in range(5)) and 5 in list(NB.idx[0][:14]))
+
+
+class FakeMapTable(object):
+    def __init__(self, source):
+        self.dataSource = source
+
+
+class FakeTableMap(object):
+    """A map as far as add_table_to goes: the tables it shows, and what was added to it."""
+    def __init__(self, sources):
+        self.tables = [FakeMapTable(src) for src in sources]
+        self.added = []
+
+    def listTables(self):
+        return list(self.tables)
+
+    def addDataFromPath(self, path):
+        self.added.append(path)
+        self.tables.append(FakeMapTable(path))
+
+
+ACC = r"D:\Work\Weather.gdb\Springs_Accuracy"
+fmap = FakeTableMap([r"D:\Work\Weather.gdb\Springs_summary"])
+first, again = X.add_table_to(fmap, ACC), X.add_table_to(fmap, "d:/work/weather.gdb/springs_accuracy")
+check("the table of the accuracy test is added to the map once: a map that already shows it (a second run, or "
+      "ArcGIS Pro adding it itself) is left alone, whatever the case or the slashes of the path",
+      first is True and again is False and fmap.added == [ACC]
+      and X.add_table_to(FakeTableMap([ACC.upper()]), ACC) is False
+      and X.add_table_to(None, ACC) is False and X.add_table_to(fmap, "") is False
+      and X.add_table_to(FakeTableMap([r"D:\Work\acc.dbf"]), r"D:\Work\acc") is False, (first, again, fmap.added))
+try:
+    shown = X.show_table(os.path.join(tempfile.gettempdir(), "no_such.gdb", "no_such_table"))
+except Exception as e:                                           # noqa: BLE001
+    shown = e
+check("a table that was not written is not added to the map, and outside ArcGIS Pro nothing is asked of a map",
+      shown is False, shown)
 for n, pw in ((1, 2.0), (3, 0.0), (4, 1.0), (20, 3.5)):
     g = X.estimate(TMAXY, NB, n, pw)
     bad = [(p, k) for p in range(5) for k in range(3)
