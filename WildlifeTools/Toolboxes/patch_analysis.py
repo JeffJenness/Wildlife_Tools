@@ -1046,16 +1046,30 @@ def run_patch_analysis(corridor, termini, out_fc, name_field=None,
                         "boundary simplification tolerance.".format(n_vertices))
 
     # ---- termini --------------------------------------------------------
+    # the layer's OWN fields: a layer with a join names every field with its
+    # table in front (Termini.Block), so the three fields of an Identify
+    # Termini output were not found on it, and with no word said
     try:
-        term_field_names = {f.name for f in arcpy.ListFields(termini)}
+        term_own, term_joined = _mh.own_fields(termini)
     except Exception:                                            # noqa: BLE001
-        term_field_names = set()
-    is_termini_fc = {"Category", "CategoryID", "Block"} <= term_field_names
+        term_own, term_joined = {}, False
+    is_termini_fc = all(k in term_own
+                        for k in ("category", "categoryid", "block"))
+    # the grouping field as the layer has it, and its plain name for labels
+    if name_field and str(name_field).lower() in term_own:
+        name_field = term_own[str(name_field).lower()]
+    name_plain = str(name_field).rsplit(".", 1)[-1] if name_field else ""
 
-    fields = ["OID@" if not name_field else name_field, "SHAPE@"]
+    fields = ["OID@" if not name_field else name_field, "SHAPE@", "OID@"]
     term_feats = {}
+    seen_oids = set()
     with arcpy.da.SearchCursor(termini, fields) as cur:
-        for val, geom in cur:
+        for val, geom, oid in cur:
+            if term_joined:
+                # a join of one row to many shows a polygon once for each row
+                if oid in seen_oids:
+                    continue
+                seen_oids.add(oid)
             if geom is None:
                 continue
             if not name_field:
@@ -1065,13 +1079,14 @@ def run_patch_analysis(corridor, termini, out_fc, name_field=None,
             elif isinstance(val, (int, float)):
                 # a numeric grouping field (e.g. Identify Termini's Block)
                 # reads better with the field name in the label
-                label = "{} {:g}".format(name_field, val)
+                label = "{} {:g}".format(name_plain, val)
             else:
                 label = str(val)
             term_feats.setdefault(label, []).append(geom)
     if len(term_feats) < 2:
         hint = ""
-        if is_termini_fc and (name_field or "").lower() == "category":
+        if is_termini_fc and (str(name_field or "").lower()
+                              == term_own["category"].lower()):
             hint = (" This looks like an Identify Termini Polygons output: "
                     "its Category field names the ANALYSIS SURFACE (the "
                     "same value on every row), not the endpoints -- group "
@@ -1090,7 +1105,7 @@ def run_patch_analysis(corridor, termini, out_fc, name_field=None,
     if is_termini_fc:
         try:
             cats = {row[0] for row in
-                    arcpy.da.SearchCursor(termini, ["CategoryID"])}
+                    arcpy.da.SearchCursor(termini, [term_own["categoryid"]])}
             if len(cats) > 1:
                 _warn(messages,
                       "The termini feature class carries {} categories; "
@@ -1100,6 +1115,11 @@ def run_patch_analysis(corridor, termini, out_fc, name_field=None,
                       "on CategoryID).".format(len(cats)))
         except Exception:                                        # noqa: BLE001
             pass
+
+    note, note_is_warning = _mh.join_note(termini, "polygons",
+                                          "The termini layer")
+    if note:
+        (_warn if note_is_warning else _say)(messages, note)
 
     groups = {}          # key -> {"label", "kind", "geom"(working, clipped)}
     unplaced_termini = []

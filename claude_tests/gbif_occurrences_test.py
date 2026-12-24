@@ -261,6 +261,14 @@ point.__enter__()
 check("numbers in words", (G.n0(1234567), G.span(45), G.span(600), G.span(7200), G.size_words(900), G.size_words(2048),
                            G.size_words(5 * 1024 ** 2), G.size_words(3 * 1024 ** 3))
       == ("1,234,567", "45 seconds", "10 minutes", "2.0 hours", "900 bytes", "2 KB", "5.0 MB", "3.00 GB"))
+check("a time of one second is singular, and no other time is (24 December 2026: 'worked out in 1 seconds')",
+      (G.span(0.2), G.span(0.6), G.span(1), G.span(1.4), G.span(1.6), G.span(2), G.span(89), G.span(90), G.span(5369),
+       G.span(5370))
+      == ("0 seconds", "1 second", "1 second", "1 second", "2 seconds", "2 seconds", "89 seconds", "2 minutes",
+          "89 minutes", "1.5 hours")
+      and not any(G.span(x / 4.0).startswith(("1 seconds", "1 minutes", "1.0 hours", "1 hours"))
+                  for x in range(0, 120000)),
+      [G.span(v) for v in (0.2, 0.6, 1, 1.4, 1.6, 2, 89, 90, 5369, 5370)])
 check("coordinates are written to six decimals of a degree, without trailing zeros",
       [G._num(v) for v in (-111.6, 35, 35.1234567, 0.0000001, 180.0, -0.5)] == ["-111.6", "35", "35.123457", "0", "180", "-0.5"],
       [G._num(v) for v in (-111.6, 35, 35.1234567, 0.0000001, 180.0, -0.5)])

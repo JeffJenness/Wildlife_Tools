@@ -316,6 +316,44 @@ def suggest_field_name(in_field, to_unit, dbf):
     return name
 
 
+def new_field_name(in_table, out_field):
+    """For an output field that is NOT in the table yet: (the name the table will give it, the reason the
+    name cannot be used or None).
+
+    A shapefile or dBASE table keeps ten characters of a field's name, and any table changes a name that
+    holds a character it does not allow. When the name the table would give is ALREADY a field of the table,
+    the name is refused. AddField accepts a field that is there with the same type, so the values of that
+    other field were replaced under the words "Added the field" (measured 24 December 2026: in a shapefile
+    Elevation_In_Feet and then Elevation_In_Yards both went to Elevation_, the yards over the feet)."""
+    dbf = _is_dbf_target(in_table)
+    ws = os.path.dirname(_workspace_of(in_table))
+    legal = arcpy.ValidateFieldName(out_field, ws) if ws else out_field
+    if dbf:
+        legal = legal[:10]              # (ValidateFieldName has done this already for a folder)
+    cut = dbf and len(out_field) > 10
+    there = _field(in_table, legal) if legal.lower() != out_field.lower() else None
+    if there is None:
+        return legal, None
+    if cut:
+        return legal, ("The name '%s' would be cut to '%s' in this table (a shapefile or dBASE table keeps ten "
+                       "characters of a field's name), and %s is already a field of the table. Give a name of ten "
+                       "characters or fewer that is not in the table, or give %s itself to replace its values."
+                       % (out_field, legal, there.name, there.name))
+    return legal, ("The name '%s' would be written as '%s' in this table, and %s is already a field of the table. "
+                   "Give another name, or give %s itself to replace its values."
+                   % (out_field, legal, there.name, there.name))
+
+
+def out_field_problem(in_table, in_field, out_field):
+    """What the dialog says of the output field's name before a run: None, or why a NEW name is refused
+    (new_field_name). The input field's own name, a field of the table and an empty box are not new names."""
+    out_field = (out_field or "").strip()
+    if (not out_field or out_field.lower() == (in_field or "").strip().lower()
+            or _field(in_table, out_field) is not None):
+        return None
+    return new_field_name(in_table, out_field)[1]
+
+
 def run_convert_field(in_table, in_field, from_unit, to_unit, out_field, messages=None):
     """Converts every value of in_field from one unit to another into
     out_field (added as a Double field if it does not exist; out_field equal
@@ -349,10 +387,9 @@ def run_convert_field(in_table, in_field, from_unit, to_unit, out_field, message
     in_place = out_field.lower() == fin.name.lower()
     fout = fin if in_place else _field(in_table, out_field)
     if fout is None:
-        ws = os.path.dirname(_workspace_of(in_table))
-        legal = arcpy.ValidateFieldName(out_field, ws) if ws else out_field
-        if dbf and len(legal) > 10:
-            legal = legal[:10]
+        legal, why = new_field_name(in_table, out_field)
+        if why:
+            raise arcpy.ExecuteError(why)       # before anything is added or written
         if legal != out_field:
             warn("The new field is named '%s' (the name '%s' is not legal in this table)." % (legal, out_field))
             out_field = legal

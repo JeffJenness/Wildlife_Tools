@@ -2135,7 +2135,8 @@ namespace WildlifeTools.OnlineData.Gbif
         {
             if (seconds < 90)
             {
-                return Math.Max(1, Math.Round(seconds)).ToString("0", CultureInfo.CurrentCulture) + " seconds";
+                double s = Math.Max(1, Math.Round(seconds));
+                return s == 1 ? "1 second" : s.ToString("0", CultureInfo.CurrentCulture) + " seconds";
             }
             if (seconds < 5400)
             {

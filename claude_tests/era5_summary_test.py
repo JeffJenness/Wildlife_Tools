@@ -540,6 +540,30 @@ r1 = [r_ for r_ in rows if r_[1] == "site 0" and r_[2] == "2025-01"][0]
 check("and the engine's numbers, to seven significant digits", abs(r1[names.index("t2m")] - read(days_nc, "t2m")[jan, 1, 2].mean()) < 1e-4)
 check("the run tells of the waves' file beside the main one",
       any("summarize it in a run of its own" in t for t in m_.info), m_.info[:3])
+
+# --- features WITH A JOIN (Jeff, 23 December 2026): the field is taken as the layer has it (pts_utm.Name, which
+#     is what the dialog's list gives) or by its plain name, and the copied column takes the field's own name
+jn_ = arcpy.management.CreateTable(gdb, "pt_join_notes")[0]
+arcpy.management.AddFields(jn_, [["Name", "TEXT", "", 20], ["Note", "TEXT", "", 20]])
+with arcpy.da.InsertCursor(jn_, ["Name", "Note"]) as c_:
+    for r_ in arcpy.da.SearchCursor(pts, ["Name"]):
+        c_.insertRow((r_[0], "note of " + str(r_[0])))
+arcpy.management.MakeFeatureLayer(pts, "sum_pts_join")
+arcpy.management.AddJoin("sum_pts_join", "Name", jn_, "Name", "KEEP_ALL")
+own_ = [f.name for f in arcpy.ListFields("sum_pts_join") if f.name.lower() == "pts_utm.name"]
+check("features with a join: the copied column takes the field's own name, without the table that the join "
+      "puts in front, whether the field is given as the layer has it or by its plain name",
+      len(own_) == 1 and PS._id_plan("sum_pts_join", own_[0], os.path.join(gdb, "x"), False)[:2] == ["Name", "TEXT"]
+      and PS._id_plan("sum_pts_join", "Name", os.path.join(work, "x.dbf"), True)[0] == "Name"
+      and PS._id_plan("sum_pts_join", "pt_join_notes.Note", os.path.join(work, "x.dbf"), True)[0] == "Note",
+      (own_, PS._id_plan("sum_pts_join", own_[0], os.path.join(gdb, "x"), False) if own_ else None))
+for given_, tag_ in ((own_[0], "as the layer has it"), ("Name", "by its plain name")):
+    out_j = os.path.join(gdb, "joined_" + tag_.split()[0])
+    S.run("sum_pts_join", days_nc, out_j, id_field=given_, summary=S.S_MONTH, messages=Msgs())
+    check("a run on features with a join, the field given %s: the table of the run without the join" % tag_,
+          list(table_rows(out_j)) == [names, rows], table_rows(out_j)[0][:4])
+raises("features with a join: a field that neither table has is named in the refusal", S.Era5SummaryError,
+       lambda: S.read_features("sum_pts_join", "Nope", d.lattice), "no field named Nope")
 md = arcpy.metadata.Metadata(out)
 root = ET.fromstring(md.xml)
 attrs = {a.findtext("attrlabl"): a.findtext("attrdef") or "" for a in root.findall("eainfo/detailed/attr")}

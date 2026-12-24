@@ -134,6 +134,30 @@ P["mode"].value = "Constant value"
 validate()
 check(not P["case_field"].enabled, "other modes disable the case field")
 
+# a new name the table would turn into a field it already has (24 December 2026) --
+shp = os.path.join(scratch, "array_pts.shp")
+long_there = next((f.name for f in arcpy.ListFields(shp) if f.name == "VeryLongFi"), None)
+check(long_there is not None, "the shapefile of crop_plots_test.py has the field VeryLongFi")
+P["in_table"].value = shp
+P["mode"].value = "Random decimals between 0 and 1"
+P["field"].value = "VeryLongFigure"
+validate()
+check("would be cut to 'VeryLongFi'" in error_of(P["field"]) and "already a field" in error_of(P["field"]),
+      "shapefile: a long new name whose ten characters are a field is an error at the field's box")
+P["field"].value = "AnotherLongName"
+validate()
+check(not error_of(P["field"]) and "will be created as 'AnotherLon'" in (P["field"].message or ""),
+      "shapefile: a long new name whose ten characters are free is a warning that names the field (%s)"
+      % (P["field"].message or ""))
+P["field"].value = "VeryLongFi"
+validate()
+check(not error_of(P["field"]), "shapefile: the field's own name is no error")
+P["in_table"].value = plots
+P["field"].value = "A_Long_Name_For_A_New_Field"
+validate()
+check(not error_of(P["field"]) and (P["field"].message or "").endswith("does not exist and will be created."),
+      "geodatabase: a long new name is created as typed (%s)" % (P["field"].message or ""))
+
 print("\nFAILURES:", len(fails))
 for f in fails:
     print("  -", f)

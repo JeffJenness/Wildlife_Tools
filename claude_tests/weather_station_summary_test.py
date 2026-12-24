@@ -393,6 +393,14 @@ for spec, has in (([["XXXX", "at or above", 1]], "no element XXXX"), ([["TMAX", 
                   ([["TMAX", "at or above", 1, "Same"], ["TMAX", "at or above", 2, "same"]], "already the name")):
     raises("count of days refused: %s" % has, X.StationSummaryError,
            lambda spec=spec: X.parse_day_counts(spec, {"TMAX", "PRCP", "AWDR", "TMIN"}), has)
+# a count's name is the user's (Jeff, 24 December 2026): 64 letters at most here; what the table asked for can
+# hold is asked of the table (count_names_problem, tested with the tables below)
+check("count of days: a name may have 64 characters",
+      [d.name for d in X.parse_day_counts([["TMAX", "at or above", 32.2, "Days_TMAX_GTE_32_2"],
+                                           ["TMIN", "at or below", 0, "A" * 64]], {"TMAX", "TMIN"})]
+      == ["Days_TMAX_GTE_32_2", "A" * 64])
+raises("count of days refused: a name of 65 characters", X.StationSummaryError,
+       lambda: X.parse_day_counts([["TMAX", "at or above", 1, "A" * 65]], {"TMAX"}), "64 characters at most (10 in a dBASE")
 
 
 # ===========================================================================================================
@@ -897,6 +905,72 @@ arcpy.management.CreateFeatureclass(gdb, "bare", "POINT", spatial_reference=WGS)
 raises("stations need a Station_ID", X.StationSummaryError, lambda: X.read_stations(os.path.join(gdb, "bare")),
        "no field Station_ID")
 
+# a station layer with a JOIN: its fields are named with their tables in front (stations.Station_ID,
+# joinrows.Station_ID), a join kept to matching records hides stations, and a join of one row to many shows
+# a station once for each row
+JT = os.path.join(gdb, "joinrows")
+arcpy.management.CreateTable(gdb, "joinrows")
+arcpy.management.AddFields(JT, [["Station_ID", "TEXT", "", 11], ["Elev_m", "DOUBLE"], ["Val", "DOUBLE"]])
+with arcpy.da.InsertCursor(JT, ["Station_ID", "Elev_m", "Val"]) as cur:
+    for sid, val in ((SIDS[0], 1.0), (SIDS[0], 2.0), (SIDS[2], 3.0), (SIDS[5], 4.0)):
+        cur.insertRow([sid, -5.0, val])
+arcpy.management.MakeFeatureLayer(FC, "wss_join_some")
+arcpy.management.AddJoin("wss_join_some", "Station_ID", JT, "Station_ID", "KEEP_COMMON")
+arcpy.management.MakeFeatureLayer(FC, "wss_join_all")
+arcpy.management.AddJoin("wss_join_all", "Station_ID", JT, "Station_ID", "KEEP_ALL")
+own, was_joined = X.own_fields("wss_join_some")
+check("a joined station layer: its own fields are found under their plain names, not the join table's",
+      was_joined and own["station_id"].lower() == "stations.station_id" and own["elev_m"].lower() == "stations.elev_m"
+      and "val" not in own and X.own_fields(FC) == ({f.name.lower(): f.name for f in arcpy.ListFields(FC)}, False),
+      own)
+check("a joined station layer is no problem in the dialog, and a warning says what a join can hide",
+      X.stations_problem("wss_join_some") is None and X.stations_problem("wss_join_all") is None
+      and "has a join" in str(X.stations_note("wss_join_some")) and X.stations_note(FC) is None
+      and X.stations_note(os.path.join(gdb, "no_such_layer")) is None)
+st_j, n_j = X.read_stations("wss_join_some")
+check("a joined station layer, matching records only: the stations it shows, each once, with its own elevations",
+      st_j.sids == [SIDS[0], SIDS[2], SIDS[5]] and n_j["joined"] and n_j["shown"] == 3 and n_j["in_class"] == N_ST
+      and n_j["duplicates"] == [] and np.allclose(st_j.elev, [ELEV[0], ELEV[2], ELEV[5]])
+      and st_j.names == ["Station 1", "Station 3", "Station 6"],
+      (st_j.sids, n_j))
+st_a, n_a = X.read_stations("wss_join_all")
+check("a joined station layer, all records kept: every station, each once",
+      st_a.sids == SIDS and n_a["joined"] and n_a["shown"] == N_ST and n_a["in_class"] == N_ST
+      and n_a["duplicates"] == [] and notes.get("joined") is False and notes.get("shown") is None,
+      (len(st_a), n_a))
+msgs_j = Messages()
+RJ = X.run("wss_join_some", T_DAY, os.path.join(gdb, "out_joined"), summary=X.S_MONTH, elements=["TMAX"],
+           messages=msgs_j)
+msgs_a = Messages()
+X.run("wss_join_all", T_DAY, os.path.join(gdb, "out_joined_all"), summary=X.S_MONTH, elements=["TMAX"],
+      messages=msgs_a)
+arcpy.management.MakeFeatureLayer(FC, "wss_three", "Station_ID IN ('%s', '%s', '%s')" % (SIDS[0], SIDS[2], SIDS[5]))
+X.run("wss_three", T_DAY, os.path.join(gdb, "out_three"), summary=X.S_MONTH, elements=["TMAX"])
+
+
+def every_row(path):
+    cols = [f.name for f in arcpy.ListFields(path) if f.type != "OID"]
+    return cols, sorted((tuple(r) for r in arcpy.da.SearchCursor(path, cols)), key=repr)
+
+
+joined_rows, three_rows = every_row(os.path.join(gdb, "out_joined")), every_row(os.path.join(gdb, "out_three"))
+check("a run on a joined station layer: the same table as a run on those stations without the join, and the "
+      "report says how many stations the join shows",
+      len(joined_rows[1]) > 0 and joined_rows == three_rows
+      and "3 of the %d points of its feature class" % N_ST in msgs_j.text("w")
+      and "It shows all %d points" % N_ST in msgs_a.text() and "has a join" not in msgs_a.text("w"),
+      (len(joined_rows[1]), len(three_rows[1]), msgs_j.text("w"), msgs_a.text()[:120]))
+# the TABLE OF VALUES is not read with a join: the dialog and the run say that a join is in the way
+arcpy.management.MakeTableView(T_DAY, "wss_days_joined")
+arcpy.management.AddJoin("wss_days_joined", "Station_ID", JT, "Station_ID", "KEEP_ALL")
+o_j = X.outline("wss_days_joined")
+check("a table of values with a join: the dialog says a join is in the way, and what to do",
+      o_j["step"] is None and "The table of values has a join" in str(o_j["why"])
+      and " in place of " in str(o_j["why"]) and "Remove the join" in str(o_j["why"])
+      and X.table_join_problem(T_DAY) is None and X.outline(T_DAY)["step"] is not None, o_j)
+raises("a table of values with a join: the run says the same", X.StationSummaryError,
+       lambda: X.read_table("wss_days_joined", st), "The table of values has a join")
+
 
 def same_raw(a, b, tol=1e-9):
     return (a.step == b.step and a.dates == b.dates and sorted(a.values) == sorted(b.values)
@@ -908,6 +982,30 @@ RAW_T = X.read_table(T_DAY, ST)
 check("table of days read from a geodatabase: the values made here, the flagged ones left out and counted",
       same_raw(RAW_T, RAW) and RAW_T.failed == sum(len(f) for _v, f, _b in DAY_ROWS.values()) and RAW_T.failed > 5
       and np.array_equal(RAW_T.built, RAW.built) and RAW_T.unknown == [], (RAW_T.failed, sorted(RAW_T.values)))
+# ... and ONLY a value that is there is counted as left out. The Weather Station Data tool leaves the cell of a
+# failed value empty unless it is told to keep it; an empty cell of a whole-number column (DAPR) is read as -999
+# and was counted (24 December 2026: "7 value(s) that failed NOAA's checks were left out" of a table with none).
+T_QC = arcpy.management.CreateTable(gdb, "days_qc").getOutput(0)
+arcpy.management.AddFields(T_QC, [["Station_ID", "TEXT", "", 20], ["Day", "DATE"], ["Source", "TEXT", "", 20],
+                                  ["QC_Flags", "TEXT", "", 60], ["TMAX", "DOUBLE"], ["PRCP", "DOUBLE"],
+                                  ["MDPR", "DOUBLE"], ["DAPR", "SHORT"]])
+with arcpy.da.InsertCursor(T_QC, ["Station_ID", "Day", "Source", "QC_Flags", "TMAX", "PRCP", "MDPR", "DAPR"]) as _c:
+    _d = datetime.datetime(2025, 1, 1)
+    _c.insertRow([SIDS[0], _d, "GHCN-Daily", None, 10.0, 0.0, None, None])
+    _c.insertRow([SIDS[0], _d + datetime.timedelta(1), "GHCN-Daily", "TMAX", None, 1.0, None, None])       # empty
+    _c.insertRow([SIDS[0], _d + datetime.timedelta(2), "GHCN-Daily", "MDPR DAPR", 11.0, None, None, None])  # empty
+    _c.insertRow([SIDS[0], _d + datetime.timedelta(3), "GHCN-Daily", "DAPR", 12.0, None, 5.0, None])        # empty
+    _c.insertRow([SIDS[0], _d + datetime.timedelta(4), "GHCN-Daily", "TMAX", 99.0, 2.0, None, None])        # THERE
+    _c.insertRow([SIDS[0], _d + datetime.timedelta(5), "GHCN-Daily", "MDPR DAPR", 13.0, None, 7.0, 3])      # THERE x 2
+RAW_QC = X.read_table(T_QC, ST)
+_j = SIDS.index(SIDS[0])
+check("a failed value is counted only when it is in the table: 3 there, 4 empty cells that the flags name",
+      RAW_QC.failed == 3, RAW_QC.failed)
+check("... and the failed values that were there are left out, the others kept",
+      [None if v != v else float(v) for v in RAW_QC.values["TMAX"][:6, _j]] == [10.0, None, 11.0, 12.0, None, 13.0]
+      and ("DAPR" not in RAW_QC.values or not np.isfinite(RAW_QC.values["DAPR"][:6, _j]).any())
+      and [None if v != v else float(v) for v in RAW_QC.values["MDPR"][:6, _j]] == [None, None, None, 5.0, None, None],
+      (RAW_QC.values["TMAX"][:6, _j], sorted(RAW_QC.values), RAW_QC.values["MDPR"][:6, _j]))
 RAW_DBF = X.read_table(T_DBF, ST)
 check("table of days read from a dBASE table, where no value is -999", same_raw(RAW_DBF, RAW)
       and np.array_equal(RAW_DBF.built, RAW.built), (sorted(RAW_DBF.values), sorted(RAW.values)))
@@ -1161,6 +1259,38 @@ check("a station that has rows but no value of the elements chosen has no row, a
            "with too many days missing has no value), so they have no row: " + SIDS[5] + ".") in msgs_t.text()
       and "row(s) for 14 station(s)" in msgs.text() and "but no value of the elements chosen" not in msgs.text(),
       [l for l in msgs_t.text().splitlines() if "station(s)" in l])
+# THE PERIODS A RUN SAYS IT WROTE ARE THE PERIODS THAT HOLD A VALUE (Jeff, 24 December 2026: his table's days
+# ended on the 17th of a month, the run said "24 period(s)" and the table had 23). A month that the last day
+# cuts short is in the dates and has no value: it is not counted, and it is named.
+check("a run whose days fill every month counts them all and names no empty period",
+      "and 36 period(s)" in msgs_t.text() and "more period(s) of the dates" not in msgs_t.text(),
+      [l for l in msgs_t.text().splitlines() if "period(s)" in l])
+msgs_cut = Messages()
+out_cut = os.path.join(gdb, "out_cut_short")
+RCUT = X.run(FC, T_DAY, out_cut, summary=X.S_MONTH, elements=["TMAX"], date_to=D(2020, 12, 10), messages=msgs_cut)
+cut_periods = sorted(set(r[0] for r in arcpy.da.SearchCursor(out_cut, ["Period"])))
+check("a run whose last month is cut short: the table has 35 months, and the run says 35, not 36",
+      len(cut_periods) == 35 and cut_periods[-1] == "2020-11" and "and 35 period(s)" in msgs_cut.text()
+      and "36 period(s)" not in msgs_cut.text(), (len(cut_periods), [l for l in msgs_cut.text().splitlines() if "period(s)" in l]))
+check("... and it names the month that has no row, with the reason",
+      ("1 more period(s) of the dates have no value of any element chosen at any station (a month with too many "
+       "days missing has no value), so they have no row: 2020-12.") in msgs_cut.text(),
+      [l for l in msgs_cut.text().splitlines() if "more period(s)" in l])
+check("... and X.periods_with_values says which", list(X.periods_with_values(RCUT)) == [True] * 35 + [False]
+      and len(RCUT.rows) == 36, list(X.periods_with_values(RCUT))[-3:])
+md_cut = arcpy.metadata.Metadata(out_cut).summary or ""
+check("... and the table's metadata gives the months it holds", "35 periods (2018-01 to 2020-11)" in md_cut, md_cut)
+msgs_cw = Messages()
+out_cw = os.path.join(gdb, "out_cut_short_wide")
+X.run(FC, T_DAY, out_cw, summary=X.S_MONTH, elements=["TMAX"], date_to=D(2020, 12, 10), layout=X.L_WIDE,
+      messages=msgs_cw)
+check("... and with a row for each feature the month's columns are there and empty, and the run says so",
+      "and 35 period(s)" in msgs_cw.text() and "so their columns are empty: 2020-12." in msgs_cw.text()
+      and any(f.name.endswith("2020_12") for f in arcpy.ListFields(out_cw))
+      and all(r[0] is None for r in arcpy.da.SearchCursor(
+          out_cw, [next(f.name for f in arcpy.ListFields(out_cw) if f.name.endswith("2020_12"))])),
+      ([l for l in msgs_cw.text().splitlines() if "period(s)" in l],
+       [f.name for f in arcpy.ListFields(out_cw)][-4:]))
 one_ = X.raw_from_rows(X.MONTHLY, ["A", "B", "C"], [
     ("A", D(2020, 1, 1), {"PRCP": 5.0, "PRCP_Mis": 0.0}, False), ("B", D(2020, 1, 1), {"PRCP_Mis": 31.0}, False)])
 check("a station whose months hold only their days missing has no value: it is named with those that have no row",
@@ -1196,6 +1326,122 @@ check("a dBASE table, from a dBASE table of days: names of ten letters at most, 
       and bd[(3, "2019")]["TMAX"] == -999 and near(bd[(1, "2019")]["TMAX"], r19["TMAX"], 1e-9)
       and bd[(1, "2019")]["TMAX_IDs"] == r19["TMAX_IDs"] and "-999" in msgs.text()
       and os.path.isfile(os.path.join(work, "acc.dbf")) and RD.charts == [] and "dBASE" in RD.no_charts, nd)
+
+# --- the NAME OF A COUNT is the user's (Jeff, 24 December 2026: "allow longer user-specified field names when
+#     the workspace supports them, and only block when the workspace can't"): a geodatabase table, a memory
+#     table and a .csv take it whole; a dBASE table keeps ten letters, so there alone a longer name is refused
+LONG_COUNTS = [["TMAX", "at or above", 25, "Days_TMAX_GTE_25"], ["TMIN", "at or below", 0, ""],
+               ["PRCP", "at or above", 5, "Days_Precip_GTE_5"]]
+
+
+def name_problem(out_, layout_=X.L_LONG, spec=None):
+    return X.count_names_problem(LONG_COUNTS if spec is None else spec, out_, layout_)
+
+
+check("a long name of a count is taken by a geodatabase table, a memory table and a .csv file, in both table "
+      "formats; by a dBASE table with a row for each feature (its columns are named from D1); and nothing is "
+      "said of a workspace that is not there, a model variable, or no table",
+      all(name_problem(o_, l_) is None for o_, l_ in (
+          (os.path.join(gdb, "x"), X.L_LONG), (os.path.join(gdb, "x"), X.L_WIDE), ("memory\\x", X.L_LONG),
+          (os.path.join(work, "x.csv"), X.L_LONG), (os.path.join(work, "x.dbf"), X.L_WIDE),
+          (os.path.join(work, "nothere.gdb", "x"), X.L_LONG), ("%scratchGDB%\\x", X.L_LONG), ("", X.L_LONG))))
+why_dbf = name_problem(os.path.join(work, "x.dbf")) or ""
+check("a dBASE table with a row for each feature and period refuses it: the count's number, the name, its "
+      "length and both limits; the same for a table in a folder with no extension, and as text",
+      all(t in why_dbf for t in ("Count of days 1", "Days_TMAX_GTE_25", "16 characters", "keeps 10", "up to 64 characters"))
+      and name_problem(os.path.join(work, "x")) == why_dbf
+      and "Count of days 1" in (name_problem(os.path.join(work, "x.dbf"), X.L_LONG,
+                                             "TMAX 'at or above' 25 Days_TMAX_GTE_25") or ""), why_dbf)
+check("a short name is taken by a dBASE table as before",
+      name_problem(os.path.join(work, "x.dbf"), X.L_LONG, COUNTS) is None)
+check("a word that a geodatabase keeps for itself is refused as a name, with what ArcGIS would make of it",
+      "Order_" in (name_problem(os.path.join(gdb, "x"), X.L_LONG, [["TMAX", "at or above", 1, "Order"]]) or ""))
+raises("a run to a dBASE table refuses the long name before it reads anything", X.StationSummaryError,
+       lambda: X.run(FC, T_DAY, os.path.join(work, "long_names.dbf"), summary=X.S_YEAR, day_counts=LONG_COUNTS),
+       "keeps 10")
+check("and leaves no table behind", not os.path.exists(os.path.join(work, "long_names.dbf")))
+out_ln, acc_ln = os.path.join(gdb, "out_long_names"), os.path.join(work, "acc_long_names.dbf")
+X.run(FC, T_DAY, out_ln, in_points=PT_FC, id_field="Site", summary=X.S_YEAR, max_km=KM, adjust=True,
+      elev_source=X.E_FIELD, elev_field="Elev_ft", elev_units=X.U_FT, day_counts=LONG_COUNTS, out_accuracy=acc_ln)
+nl, rows_l = table_rows(out_ln)
+_n0, rows_0 = table_rows(os.path.join(gdb, "out_long"))
+b0 = {(r["Feat_OID"], r["Period"]): r for r in rows_0}
+check("a run to a geodatabase table writes the long names; their companions keep the short stems D1, D3; the "
+      "counts are those of the same run with short names",
+      "Days_TMAX_GTE_25" in nl and "Days_Precip_GTE_5" in nl and "Days_2" in nl and "D1_Mis" in nl
+      and "D3_N" in nl and len(rows_l) == len(rows_0) > 0
+      and all(near(r["Days_TMAX_GTE_25"], b0[(r["Feat_OID"], r["Period"])]["Hot"], 1e-12)
+              and near(r["Days_Precip_GTE_5"], b0[(r["Feat_OID"], r["Period"])]["Wet"], 1e-12) for r in rows_l), nl)
+_na, rows_a = table_rows(acc_ln)
+check("the accuracy test's table, a dBASE table here, holds the long name whole in its Element column",
+      {"Days_TMAX_GTE_25", "Days_Precip_GTE_5"} <= set(str(r["Element"]).strip() for r in rows_a),
+      sorted(set(str(r["Element"]).strip() for r in rows_a)))
+out_lw = os.path.join(gdb, "out_long_names_wide")
+X.run(FC, T_DAY, out_lw, summary=X.S_YEAR, layout=X.L_WIDE, day_counts=LONG_COUNTS)
+nw, _rw = table_rows(out_lw)
+check("with a row for each feature, a geodatabase table's columns begin with the long name",
+      any(n.startswith("Days_TMAX_GTE_25_") for n in nw) and any(n.startswith("Days_Precip_GTE_5_") for n in nw), nw)
+out_dw = os.path.join(work, "long_names_wide.dbf")
+X.run(FC, T_DAY, out_dw, summary=X.S_YEAR, layout=X.L_WIDE, day_counts=LONG_COUNTS)
+ndw, _rdw = table_rows(out_dw)
+check("and a dBASE table's are named from D1, D2, D3, ten letters at most",
+      all(len(n) <= 10 for n in ndw) and all(any(n.startswith(d_) for n in ndw) for d_ in ("D1", "D2", "D3")), ndw)
+out_lc = os.path.join(work, "long_names.csv")
+X.run(FC, T_DAY, out_lc, summary=X.S_YEAR, day_counts=LONG_COUNTS)
+with open(out_lc, encoding="utf-8-sig") as fh:
+    head_lc = fh.readline()
+check("a .csv file has the long names in its first line",
+      "Days_TMAX_GTE_25" in head_lc and "Days_Precip_GTE_5" in head_lc, head_lc)
+
+# --- points WITH A JOIN (Jeff, 23 December 2026): a field is taken as the layer has it (pts.Site, which is what
+#     the dialog's list gives) or by its plain name; a point that a join of one row to many shows once for each
+#     row is read once; the copied column takes the field's own name
+PJT = os.path.join(gdb, "pt_notes")
+arcpy.management.CreateTable(gdb, "pt_notes")
+arcpy.management.AddFields(PJT, [["Site", "TEXT", "", 20], ["Elev_ft", "DOUBLE"], ["Visit", "TEXT", "", 10]])
+with arcpy.da.InsertCursor(PJT, ["Site", "Elev_ft", "Visit"]) as cur:
+    for r in (("a", -1.0, "v1"), ("a", -2.0, "v2"), ("b", -3.0, "v1"), ("c", -4.0, "v1"), ("d", -5.0, "v1"),
+              ("e", -6.0, "v1")):
+        cur.insertRow(r)
+arcpy.management.MakeFeatureLayer(PT_FC, "wss_pts_join")
+arcpy.management.AddJoin("wss_pts_join", "Site", PJT, "Site", "KEEP_ALL")
+shown_oids = [r[0] for r in arcpy.da.SearchCursor("wss_pts_join", ["OID@"])]
+pj, pjn = X.read_points("wss_pts_join", "pts.Site", X.E_FIELD, "pts.Elev_ft", None, X.U_FT)
+pp, _n = X.read_points("wss_pts_join", "Site", X.E_FIELD, "Elev_ft", None, X.U_FT)
+check("points with a join: each point once, though the join shows one of them twice; the layer's own fields "
+      "by the names the layer has and by their plain names (never the joined table's of the same name)",
+      len(shown_oids) == 6 and len(set(shown_oids)) == 5 and pj.oids == po.oids and pj.idents == po.idents
+      and np.allclose(pj.elev, po.elev, equal_nan=True) and pp.oids == po.oids and pp.idents == po.idents
+      and np.allclose(pp.elev, po.elev, equal_nan=True) and pjn["joined"] and not pn["joined"],
+      (shown_oids, pj.oids, pj.idents, pp.idents, pj.elev, pp.elev))
+pv, _n = X.read_points("wss_pts_join", "Visit")
+check("points with a join: a field of the joined table by its plain name, when the layer's own table has none "
+      "of that name", pv.oids == po.oids and all(v in ("v1", "v2") for v in pv.idents), pv.idents)
+raises("points with a join: a field that neither table has", X.StationSummaryError,
+       lambda: X.read_points("wss_pts_join", "Nope"), "no field named Nope")
+check("the copied column takes the field's own name, without the table that a join puts in front",
+      X.P._id_plan("wss_pts_join", "pts.Site", os.path.join(gdb, "x"), False)[:2] == ["Site", "TEXT"]
+      and X.P._id_plan("wss_pts_join", "Site", os.path.join(work, "x.dbf"), True)[0] == "Site"
+      and X.P._id_plan("wss_pts_join", "pt_notes.Visit", os.path.join(work, "x.dbf"), True)[0] == "Visit"
+      and X.P._id_plan("wss_pts_join", "pts.Site", os.path.join(gdb, "x"), False)[3] == "Site"
+      and X.P._id_plan(PT_FC, "Site", os.path.join(gdb, "x"), False)[:2] == ["Site", "TEXT"],
+      (X.P._id_plan("wss_pts_join", "pts.Site", os.path.join(gdb, "x"), False),
+       X.P._id_plan("wss_pts_join", "pt_notes.Visit", os.path.join(work, "x.dbf"), True)))
+by_row = lambda r_: (r_["Feat_OID"], r_["Period"])                      # noqa: E731
+for given_id, given_elev, tag in (("pts.Site", "pts.Elev_ft", "as the layer has them"),
+                                  ("Site", "Elev_ft", "by their plain names")):
+    out_pj = os.path.join(gdb, "out_pts_join_" + tag.split()[0])
+    msgs_pj = Messages()
+    X.run(FC, T_DAY, out_pj, in_points="wss_pts_join", id_field=given_id, summary=X.S_YEAR, max_km=KM,
+          adjust=True, elev_source=X.E_FIELD, elev_field=given_elev, elev_units=X.U_FT, day_counts=COUNTS,
+          messages=msgs_pj)
+    nj, rows_j = table_rows(out_pj)
+    check("a run at points with a join, the fields given %s: the table of the run at the same points without "
+          "the join, the user's column named Site, and a line says the layer has a join" % tag,
+          nj == names_ and sorted(rows_j, key=by_row) == sorted(rows, key=by_row) and len(rows_j) == 12
+          and "The layer of points has a join. It shows all 5 points of its feature class." in msgs_pj.text("i")
+          and "has a join" not in msgs_pj.text("w") and "has a join" not in msgs.text(),
+          (nj[:3], len(rows_j), msgs_pj.text("w")[:200]))
 out_c = os.path.join(work, "out_points.csv")
 RC = X.run(FC, T_CSV, out_c, in_points=PT_FC, summary=X.S_MONTH, max_km=KM, elements=["PRCP"],
            method=X.M_NEAREST, date_from="2019-01-01", date_to="2019-12-31")
@@ -1497,6 +1743,23 @@ check("a count named as another column is refused", "already the name" in errs.g
 dlg.sets("day_counts", [[label["TMIN"], "at or below", 0.0, "Frost days"]])
 errs, warns = dlg.messages()
 check("and so is a name that cannot be a column's", "cannot be a column's name" in errs.get("day_counts", ""), errs)
+# a name longer than ten letters: the output table decides (Jeff, 24 December 2026)
+was_out, was_altered = dlg.b["out_table"].valueAsText, dlg.b["out_table"].altered
+dlg.sets("day_counts", [[label["TMIN"], "at or below", 0.0, "Days_TMIN_LTE_0"]]).sets(
+    "out_table", os.path.join(gdb, "dlg_long_name"))
+errs, warns = dlg.messages()
+check("a count's name longer than ten letters is taken when the output table is in a geodatabase",
+      "day_counts" not in errs, errs)
+dlg.sets("out_table", os.path.join(work, "dlg_long_name.dbf"))
+errs, warns = dlg.messages()
+check("and refused, at the list of counts, when the output table is a dBASE table",
+      "keeps 10" in errs.get("day_counts", "") and "Days_TMIN_LTE_0" in errs.get("day_counts", ""), errs)
+dlg.sets("layout", X.L_WIDE)
+errs, warns = dlg.messages()
+check("but not with a row for each feature, whose dBASE columns are named from D1",
+      "day_counts" not in errs, errs)
+dlg.sets("layout", X.L_LONG).sets("out_table", was_out)
+dlg.b["out_table"].altered = was_altered                         # the table's name was the tool's own suggestion
 dlg.sets("day_counts", None).sets("elements", [label["TMAX"], label["PRCP"]])
 dlg.sets("elevation_source", X.E_FIELD)
 errs, warns = dlg.messages()

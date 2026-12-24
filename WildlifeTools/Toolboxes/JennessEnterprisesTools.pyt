@@ -2092,6 +2092,17 @@ def _mahal_messages(tool, P):
             P["mean_table"].setErrorMessage("Select the mean vector table.")
         if not P["cov_table"].value:
             P["cov_table"].setErrorMessage("Select the covariance matrix table.")
+        # a table view with a join names every column with its table in
+        # front, so the columns of the statistics are not found on it
+        for nm, what in (("mean_table", "The mean vector table"),
+                         ("cov_table", "The covariance matrix table")):
+            try:
+                if P[nm].valueAsText and not P[nm].hasError():
+                    why = mahalanobis.join_problem(P[nm].valueAsText, what)
+                    if why:
+                        P[nm].setErrorMessage(why)
+            except Exception:
+                pass
         if (P["raster_vars"].values or p_poly.value) and (P["mean_table"].value or P["cov_table"].value):
             try:
                 meta = mahalanobis.decode_variable_metadata(
@@ -11101,18 +11112,23 @@ class LeastCostCorridor(object):
         return True
 
     def _termini_field_names(self, in_termini):
+        """{plain name in lower case: the name as the layer has it} for the
+        layer's OWN fields (a layer with a join names every field with its
+        table in front)."""
         try:
             path = in_termini.value or in_termini.valueAsText
-            return {f.name for f in arcpy.ListFields(path)}
+            return mahalanobis.own_fields(path)[0]
         except Exception:
-            return set()
+            return {}
 
     def _distinct_facets_and_blocks(self, in_termini):
         facets, blocks = {}, set()
         try:
+            own = self._termini_field_names(in_termini)
             with arcpy.da.SearchCursor(
                     in_termini.value or in_termini.valueAsText,
-                    ["Category", "CategoryID", "Block"]) as cur:
+                    [own["category"], own["categoryid"],
+                     own["block"]]) as cur:
                 for category, cid, block in cur:
                     facets.setdefault(cid, category)
                     if block is not None:
@@ -11135,7 +11151,7 @@ class LeastCostCorridor(object):
 
         if term.valueAsText and not term.hasBeenValidated:
             have = self._termini_field_names(term)
-            if {"Category", "CategoryID", "Block"} <= have:
+            if all(k in have for k in ("category", "categoryid", "block")):
                 facet_map, blocks = self._distinct_facets_and_blocks(term)
                 multi = len(facet_map) > 1
                 P["cost_raster"].enabled = not multi
@@ -11173,7 +11189,7 @@ class LeastCostCorridor(object):
         if term.valueAsText:
             have = self._termini_field_names(term)
             missing = [f for f in ("Category", "CategoryID", "Block")
-                      if f not in have]
+                      if f.lower() not in have]
             if missing:
                 term.setErrorMessage(
                     "This does not look like an Identify Termini Polygons "
@@ -11183,6 +11199,11 @@ class LeastCostCorridor(object):
                     "Blocks layer itself.".format(
                         "" if len(missing) == 1 else "s",
                         ", ".join(missing)))
+            elif (not term.hasWarning() and mahalanobis.has_join(
+                    term.value or term.valueAsText)):
+                # read as the joined layer shows itself
+                term.setWarningMessage(
+                    mahalanobis.join_warning("termini polygons"))
         cr, cw = P["cost_raster"], P["cost_workspace"]
         if cr.valueAsText and cw.valueAsText:
             cw.setErrorMessage(
@@ -11578,10 +11599,13 @@ class PatchAnalysis(object):
         if term.valueAsText and not term.hasBeenValidated:
             if not P["name_field"].altered:
                 try:
-                    have = {f.name for f in arcpy.ListFields(
-                        term.value or term.valueAsText)}
-                    if {"Category", "CategoryID", "Block"} <= have:
-                        P["name_field"].value = "Block"
+                    # the layer's OWN fields, as it names them (a layer
+                    # with a join names each with its table in front)
+                    have = mahalanobis.own_fields(
+                        term.value or term.valueAsText)[0]
+                    if all(k in have for k in
+                           ("category", "categoryid", "block")):
+                        P["name_field"].value = have["block"]
                 except Exception:
                     pass
         if cor.valueAsText and not cor.hasBeenValidated:
@@ -11644,6 +11668,16 @@ class PatchAnalysis(object):
         if tol.value is not None and tol.value < 0:
             tol.setErrorMessage("The simplification tolerance cannot be "
                                 "negative.")
+        term = P["termini"]
+        try:
+            if (term.valueAsText and not term.hasError()
+                    and not term.hasWarning() and mahalanobis.has_join(
+                        term.value or term.valueAsText)):
+                # read as the joined layer shows itself
+                term.setWarningMessage(
+                    mahalanobis.join_warning("termini polygons"))
+        except Exception:
+            pass
         return
 
     def execute(self, parameters, messages):
@@ -18070,6 +18104,17 @@ class ConvertFieldUnits(object):
                 and P["out_field"].valueAsText.lower() == P["in_field"].valueAsText.lower()):
             P["out_field"].setWarningMessage(
                 "The values of the input field will be replaced by the converted values.")
+        # a NEW name that this table would cut or change into the name of a
+        # field it already has: refused here as the run refuses it
+        if P["in_table"].valueAsText and P["out_field"].valueAsText:
+            try:
+                why = unit_converter.out_field_problem(
+                    P["in_table"].value or P["in_table"].valueAsText,
+                    P["in_field"].valueAsText, P["out_field"].valueAsText)
+            except Exception:
+                why = None
+            if why:
+                P["out_field"].setErrorMessage(why)
         return
 
     def execute(self, parameters, messages):
@@ -18769,9 +18814,20 @@ class AddRandomNumbers(object):
                         "field or a new name.".format(
                             f.valueAsText, P["constant"].valueAsText))
                 elif kind is None:
-                    f.setWarningMessage(
-                        "'{}' does not exist and will be created.".format(
-                            f.valueAsText))
+                    # the name this table will give the new field, and a
+                    # name it would turn into a field that is there already
+                    real, why = crop_plots.new_field_name(
+                        t.value or t.valueAsText, f.valueAsText)
+                    if why:
+                        f.setErrorMessage(why)
+                    elif real != f.valueAsText.strip():
+                        f.setWarningMessage(
+                            "'{}' does not exist and will be created as "
+                            "'{}'.".format(f.valueAsText, real))
+                    else:
+                        f.setWarningMessage(
+                            "'{}' does not exist and will be created.".format(
+                                f.valueAsText))
             except Exception:
                 pass
         return
@@ -23152,6 +23208,12 @@ class SummarizeWeatherStationData(object):
                 why = X.stations_problem(self._item(st))
                 if why:
                     st.setErrorMessage(why)
+                elif not st.hasWarning():
+                    # a layer with a join is read as it shows itself, and
+                    # a join kept to matching records hides stations
+                    note = X.stations_note(self._item(st))
+                    if note:
+                        st.setWarningMessage(note)
         except Exception:
             pass
         o = self._outline(P)
@@ -23188,6 +23250,14 @@ class SummarizeWeatherStationData(object):
         if rows and o is not None:
             try:
                 X.parse_day_counts(rows, set(o["codes"]))
+                # a name is the user's, and how long it may be is the
+                # output table's affair: ten letters in a dBASE table,
+                # the whole of it in a geodatabase or a .csv
+                why = X.count_names_problem(
+                    rows, P["out_table"].valueAsText,
+                    P["layout"].valueAsText or X.L_LONG)
+                if why:
+                    P["day_counts"].setErrorMessage(why)
             except X.StationSummaryError as e:
                 P["day_counts"].setErrorMessage(str(e))
             except Exception:

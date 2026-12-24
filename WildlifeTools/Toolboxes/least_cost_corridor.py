@@ -237,8 +237,12 @@ def _require_termini_fields(in_termini):
     ``RuntimeError: Cannot find field`` with no guidance."""
     import arcpy
 
-    have = {f.name for f in arcpy.ListFields(in_termini)}
-    missing = [f for f in ("Category", "CategoryID", "Block") if f not in have]
+    # the layer's OWN fields: a layer with a join names every field with its
+    # table in front (Termini.Block), and the joined table may have a field
+    # of the same name
+    own, joined = _mh.own_fields(in_termini)
+    missing = [f for f in ("Category", "CategoryID", "Block")
+               if f.lower() not in own]
     if missing:
         raise arcpy.ExecuteError(
             "'{}' is missing the field{} {} -- this does not look like an "
@@ -248,17 +252,27 @@ def _require_termini_fields(in_termini):
             "itself.".format(
                 in_termini, "" if len(missing) == 1 else "s",
                 ", ".join(missing)))
+    return own, joined
 
 
 def _read_termini(in_termini):
-    """``{category_id: {"label", "blocks": {block: [geom, ...]}}}``."""
+    """``{category_id: {"label", "blocks": {block: [geom, ...]}}}``, of the
+    polygons that the layer shows (a join kept to matching records hides the
+    others; a join of one row to many shows a polygon once for each row,
+    and it is read once)."""
     import arcpy
 
-    _require_termini_fields(in_termini)
+    own, joined = _require_termini_fields(in_termini)
     groups = {}
+    seen = set()
     with arcpy.da.SearchCursor(
-            in_termini, ["Category", "CategoryID", "Block", "SHAPE@"]) as cur:
-        for category, cid, block, geom in cur:
+            in_termini, [own["category"], own["categoryid"], own["block"],
+                         "SHAPE@", "OID@"]) as cur:
+        for category, cid, block, geom, oid in cur:
+            if joined:
+                if oid in seen:
+                    continue
+                seen.add(oid)
             if geom is None:
                 continue
             g = groups.setdefault(cid, {"label": category, "blocks": {}})
@@ -616,6 +630,10 @@ def run_least_cost_corridor(in_termini, cost_raster=None, cost_workspace=None,
 
     trec = _lnk.read(termini_path, _lnk.TERMINI)
     groups = _read_termini(in_termini)
+    note, is_warning = _mh.join_note(in_termini, "polygons",
+                                     "The termini layer")
+    if note:
+        (_warn if is_warning else _say)(messages, note)
     if facet_values:
         want = set()
         for v in facet_values:

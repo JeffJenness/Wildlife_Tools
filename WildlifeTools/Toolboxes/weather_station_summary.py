@@ -118,6 +118,8 @@ ELEV_UNITS = collections.OrderedDict([(U_M, 1.0), (U_FT, 0.3048), (U_FTUS, 1200.
 
 C_ABOVE, C_BELOW = "at or above", "at or below"
 CONDITIONS = [C_ABOVE, C_BELOW]
+NAME_MOST = 64                       # the characters a count's column name may have (the user gives it)
+DBF_NAME_MOST = 10                   # those a dBASE table keeps: see count_names_problem
 
 DEFAULT_N = 5                        # stations blended (the trial of 17 December 2026: no gain past five)
 MAX_N = 20                           # the most: their IDs, comma-separated, fit a dBASE text column (254)
@@ -671,10 +673,9 @@ def _short_units(units):
     return {"degrees C": "deg C", "percent": "%"}.get(units, (units or "").split(",")[0])
 
 
-def parse_day_counts(spec, available):
-    """The counts of days asked for, as DayCounts. ``spec`` is a list of rows (element, condition, value,
-    name of the column or nothing), or the same as text with the rows apart by semicolons. Raises a plain
-    sentence for a row that cannot be used."""
+def _count_rows(spec):
+    """The rows of the counts of days asked for, each of four cells (element, condition, value, name of the
+    column or nothing): from a list of rows, or from the same as text with the rows apart by semicolons."""
     if not spec:
         return []
     if isinstance(spec, str):
@@ -691,9 +692,74 @@ def parse_day_counts(spec, available):
             g = m.groups()
             rows.append([g[0] or g[1] or g[2], g[3] or g[4] or g[5], g[6], g[7]])
         spec = rows
+    return [(list(row) + [None] * 4)[:4] for row in spec]
+
+
+def _count_name(row, k):
+    """The name of the column of count number ``k``: the one given, or Days_ and the number."""
+    name = str(row[3] or "").strip().strip("'\"") or "Days_{}".format(k)
+    return "Days_{}".format(k) if name in ("#", "''", '""') else name
+
+
+def count_names_problem(spec, out_table, layout=L_LONG):
+    """Why the name given to a count of days cannot be a column of the table asked for (a sentence), or None
+    when every name can. The user gives these names, and how long one may be is the table's affair: a dBASE
+    table keeps ten characters of a column's name; a geodatabase table, a memory table and a .csv file take the
+    whole of it. For those ArcGIS itself is asked (arcpy.ValidateFieldName), which also knows the words a
+    geodatabase keeps for itself (Order, Select, Table) and the limit of an enterprise geodatabase. Nothing
+    is said where the table cannot be judged: no name of a table yet, a model variable in it, or a workspace
+    that is not there (ArcGIS judges a missing workspace as a folder, ten characters: measured 24 December
+    2026). A dBASE table with a row for each feature names its columns from D1, D2 ..., so the name given is
+    no column of it."""
+    try:
+        rows = _count_rows(spec)
+    except StationSummaryError:
+        return None                                              # parse_day_counts says what is wrong
+    path = str(out_table or "").strip().strip("'\"").rstrip("\\/")
+    if not rows or not path:
+        return None
+    import mahalanobis as _mh
+    if _mh.has_model_variable(path):
+        return None
+    final = _mh.one_file_database_table(_mh.dbf_table_path(path))
+    dbf = _mh.is_dbf_table(final)
+    if dbf and layout == L_WIDE:
+        return None
+    names = [(k, _count_name(row, k)) for k, row in enumerate(rows, 1)]
+    names = [(k, n) for k, n in names if re.match(r"^[A-Za-z][A-Za-z0-9_]*$", n) and len(n) <= NAME_MOST]
+    if dbf:
+        for k, name in names:
+            if len(name) > DBF_NAME_MOST:
+                return ("Count of days {}: the name {} has {} characters, and a dBASE table keeps {} of a "
+                        "column's name. Give a shorter name, or write the table to a geodatabase or as "
+                        "comma-separated text (.csv), which take a name of up to {} characters.".format(
+                            k, name, len(name), DBF_NAME_MOST, NAME_MOST))
+    ws = "memory" if _mh.is_csv_table(final) else os.path.dirname(final.replace("/", "\\").rstrip("\\"))
+    try:
+        import arcpy
+        if ws.lower() not in ("memory", "in_memory") and not arcpy.Exists(ws):
+            return None
+        for k, name in names:
+            legal = arcpy.ValidateFieldName(name, ws)
+            if legal == name:
+                continue
+            if len(legal) < len(name):
+                return ("Count of days {}: the name {} has {} characters, and the workspace of the output "
+                        "table keeps {} of a column's name. Give a shorter name.".format(k, name, len(name),
+                                                                                         len(legal)))
+            return ("Count of days {}: {} cannot be a column's name in the workspace of the output table "
+                    "(ArcGIS would change it to {}). Give another name.".format(k, name, legal))
+    except Exception:                                            # noqa: BLE001
+        return None
+    return None
+
+
+def parse_day_counts(spec, available):
+    """The counts of days asked for, as DayCounts. ``spec`` is a list of rows (element, condition, value,
+    name of the column or nothing), or the same as text with the rows apart by semicolons. Raises a plain
+    sentence for a row that cannot be used."""
     out, taken = [], set()
-    for k, row in enumerate(spec, 1):
-        row = list(row) + [None] * (4 - len(row))
+    for k, row in enumerate(_count_rows(spec), 1):
         code = code_of(row[0])
         el = W.element(code)
         if el is None or code not in available:
@@ -708,12 +774,11 @@ def parse_day_counts(spec, available):
         value = number(row[2])
         if value is None:
             raise StationSummaryError("Count of days {}: \"{}\" is not a number.".format(k, row[2]))
-        name = str(row[3] or "").strip().strip("'\"") or "Days_{}".format(k)
-        if name in ("#", "''", '""'):
-            name = "Days_{}".format(k)
-        if not re.match(r"^[A-Za-z][A-Za-z0-9_]{0,9}$", name):
+        name = _count_name(row, k)
+        if not re.match(r"^[A-Za-z][A-Za-z0-9_]*$", name) or len(name) > NAME_MOST:
             raise StationSummaryError("Count of days {}: \"{}\" cannot be a column's name. A name begins with a "
-                                      "letter and has at most ten letters, digits and underscores.".format(k, name))
+                                      "letter and has letters, digits and underscores only, {} characters at most "
+                                      "({} in a dBASE table).".format(k, name, NAME_MOST, DBF_NAME_MOST))
         if name.lower() in taken or W.element(name.upper()) is not None or name.upper() in PERIOD_EXTREMES:
             raise StationSummaryError("Count of days {}: the name {} is already the name of another column."
                                       .format(k, name))
@@ -898,6 +963,20 @@ def across_the_years(values, plan, kind):
             ss = (np.where(ok, block - mean[None, :], 0.0) ** 2).sum(axis=0)
             out["ysd"][g] = np.where(cnt > 1, np.sqrt(ss / np.where(cnt > 1, cnt - 1, 1)), np.nan)
     return groups, members, out
+
+
+def periods_with_values(result):
+    """For every period of a Result (its ``rows``): True when at least one column has a value there for at
+    least one feature. A period can be in the plan and hold nothing: the month that the table's last day cuts
+    short has too many days missing for a value. Such a period has no row in the table with a row for each
+    feature and period, so it is not one of the periods the run says it wrote (Jeff, 24 December 2026: "we say
+    we report X periods but actually only report X-1 periods because the last one is incomplete")."""
+    filled = np.zeros(len(result.rows), bool)
+    for c in result.cols:
+        v = result.values.get(c.name)
+        if v is not None and np.ndim(v) == 2 and v.shape[0] == filled.shape[0]:
+            filled |= np.isfinite(v).any(axis=1)
+    return filled
 
 
 def period_rows(plan, across_years):
@@ -1641,6 +1720,9 @@ def outline(table):
     if not names:
         # nothing is there yet (a table that an earlier step of a model writes)
         return {"step": None, "codes": [], "unreadable": True, "why": "The table of values could not be read."}
+    if any("." in n for n in names):
+        # a join: every column is named with its table in front, so none is found
+        return {"step": None, "codes": [], "why": table_join_problem(table) or NOT_A_TABLE.format("Station_ID")}
     step, why = kind_of_fields(names)
     codes = [c for c in (canonical(n) for n in names if n.lower() not in _NOT_VALUES) if c]
     if step is not None and not codes:
@@ -1665,6 +1747,34 @@ def countable(codes):
     return out
 
 
+JOINED_STATIONS = ("This layer has a join. The stations that the joined layer shows are used: a join that keeps "
+                   "only matching records hides the other stations, and they would take no part in the run.")
+
+
+def own_fields(layer):
+    """({name in lower case: the name as the layer has it}, joined) for the layer's OWN fields. A layer with
+    a join names every field with its table in front (Stations.Station_ID, Accuracy_PRCP.Station_ID), so a
+    plain name is not among them: see mahalanobis.own_fields, which this is."""
+    import mahalanobis as _mh
+
+    return _mh.own_fields(layer)
+
+
+def table_join_problem(table):
+    """A sentence when the table of values has a join (it is not read with one), else None. Never raises."""
+    import mahalanobis as _mh
+
+    return _mh.join_problem(table, "The table of values")
+
+
+def stations_note(layer):
+    """For the dialog: a sentence of warning when the station layer has a join, else None. Never raises."""
+    try:
+        return JOINED_STATIONS if own_fields(layer)[1] else None
+    except Exception:                                            # noqa: BLE001
+        return None
+
+
 def stations_problem(layer):
     """For the dialog: a sentence when the layer cannot be the station points of the Weather Station Data
     tool, else None. Never raises; a layer that cannot be read yet (a model's) is no problem here."""
@@ -1673,7 +1783,7 @@ def stations_problem(layer):
 
         d = arcpy.Describe(layer)
         shape = str(getattr(d, "shapeType", "") or "")
-        names = [f.name.lower() for f in arcpy.ListFields(layer)]
+        names = own_fields(layer)[0]
     except Exception:                                            # noqa: BLE001
         return None
     if not names:
@@ -1731,8 +1841,10 @@ def _spatial_reference(layer, what):
 
 def read_stations(layer):
     """(Stations, notes): the station points that the Weather Station Data tool writes, those that the layer
-    shows (its selection and definition query are honored). ``notes`` is a dict: duplicates (IDs met more
-    than once; the first is used), no_shape, no_elev."""
+    shows (its selection and definition query are honored, and so is a join: a join kept to matching records
+    hides the other points). ``notes`` is a dict: duplicates (IDs met more than once; the first is used),
+    no_shape, no_elev, joined, shown (the points a joined layer shows) and in_class (those of its feature
+    class; None when that cannot be counted)."""
     import arcpy
     import clip_tools
 
@@ -1740,7 +1852,7 @@ def read_stations(layer):
     if str(getattr(d, "shapeType", "")) != "Point":
         raise StationSummaryError("The stations must be points: give the station points that the Weather "
                                   "Station Data tool writes.")
-    names = {f.name.lower(): f.name for f in arcpy.ListFields(layer)}
+    names, joined = own_fields(layer)
     if "station_id" not in names:
         raise StationSummaryError("The station points have no field Station_ID. Give the station points that "
                                   "the Weather Station Data tool writes.")
@@ -1756,8 +1868,14 @@ def read_stations(layer):
         fields.append(names["name"])
     sids, lon, lat, elev, labels, oids = [], [], [], [], [], []
     seen, twice, no_shape = set(), [], 0
+    shown = set()
     with arcpy.da.SearchCursor(layer, fields) as cur:
         for row in cur:
+            if joined:
+                # a join of one row to many shows a point once for each of those rows: it is one station
+                if row[1] in shown:
+                    continue
+                shown.add(row[1])
             sid = str(row[0] or "").strip()
             if not sid:
                 continue
@@ -1791,8 +1909,15 @@ def read_stations(layer):
         raise StationSummaryError("The station points hold no station (if the layer has a selection or a "
                                   "definition query, only the stations it shows are used).")
     st = Stations(sids, lon, lat, elev, labels, oids)
+    in_class = None
+    if joined:
+        try:
+            in_class = int(arcpy.management.GetCount(d.catalogPath)[0])
+        except Exception:                                        # noqa: BLE001
+            in_class = None
     return st, {"duplicates": twice, "no_shape": no_shape, "no_elev": int((~np.isfinite(st.elev)).sum()),
-                "has_elev_field": k_elev is not None}
+                "has_elev_field": k_elev is not None, "joined": joined, "shown": len(shown) if joined else None,
+                "in_class": in_class}
 
 
 def unit_factor(units):
@@ -1903,9 +2028,13 @@ def read_points(layer, id_field=None, elev_source=None, elev_field=None, elev_ra
                 cancelled=None):
     """(Points, notes): the points that the layer shows (its selection and definition query are honored),
     with their elevations in meters when ``elev_source`` says where those come from. ``notes`` is a dict:
-    words (what the points are), elevation (where the elevations came from, in words), no_shape."""
+    words (what the points are), elevation (where the elevations came from, in words), no_shape, joined.
+
+    A layer with a join: a field may be given as the layer has it (Points.Name) or by its plain name
+    (Name), and a point that a join of one row to many shows once for each row is read once."""
     import arcpy
     import clip_tools
+    import mahalanobis as _mh
 
     d, sr = _spatial_reference(layer, "The points")
     shape = str(getattr(d, "shapeType", ""))
@@ -1914,11 +2043,12 @@ def read_points(layer, id_field=None, elev_source=None, elev_field=None, elev_ra
             "This tool estimates at points, and these features are {}. Give a layer of points: for other "
             "features, points that stand for them, such as their centers.".format(
                 {"Polygon": "polygons", "Polyline": "polylines", "Multipoint": "multipoints"}.get(shape, shape)))
-    names = {f.name.lower(): f for f in arcpy.ListFields(layer)}
+    every = list(arcpy.ListFields(layer))
+    joined = any("." in f.name for f in every)
     fields = ["OID@", "SHAPE@"]
     k_id = k_elev = None
     if id_field:
-        f = names.get(str(id_field).lower())
+        f = _mh.field_of(layer, id_field, every)
         if f is None:
             raise StationSummaryError("The points have no field named {}.".format(id_field))
         k_id = len(fields)
@@ -1931,7 +2061,7 @@ def read_points(layer, id_field=None, elev_source=None, elev_field=None, elev_ra
                 elev_source, "; ".join(ELEV_SOURCES)))
         factor = unit_factor(elev_units)
         if elev_source == E_FIELD:
-            f = names.get(str(elev_field or "").lower())
+            f = _mh.field_of(layer, elev_field, every)
             if f is None:
                 raise StationSummaryError("Choose the field that holds the points' elevations."
                                           if not elev_field else
@@ -1963,10 +2093,16 @@ def read_points(layer, id_field=None, elev_source=None, elev_field=None, elev_ra
     direct = int(getattr(sr, "factoryCode", 0) or 0) == 4326
     oids, lon, lat, elev, idents, geoms = [], [], [], [], [], []
     no_shape = 0
+    seen = set()
     with arcpy.da.SearchCursor(layer, fields) as cur:
         for n, row in enumerate(cur):
             if cancelled is not None and n % 500 == 0 and cancelled():
                 raise Cancelled()
+            if joined:
+                # a join of one row to many shows a point once for each row: it is one point
+                if row[0] in seen:
+                    continue
+                seen.add(row[0])
             geom = row[1]
             first = geom.firstPoint if geom is not None else None
             if first is None or first.X is None or first.Y is None:
@@ -2004,7 +2140,7 @@ def read_points(layer, id_field=None, elev_source=None, elev_field=None, elev_ra
             how = "the raster {} ({})".format(name, str(elev_units).lower())
         elev = [None if v is None else v * factor for v in values]
     pts = Points(oids, lon, lat, elev if elev_source else None, idents)
-    return pts, {"elevation": how, "no_shape": no_shape}
+    return pts, {"elevation": how, "no_shape": no_shape, "joined": joined}
 
 
 def read_table(table, stations, date_from=None, date_to=None, cancelled=None):
@@ -2017,6 +2153,8 @@ def read_table(table, stations, date_from=None, date_to=None, cancelled=None):
         fields = list(arcpy.ListFields(table))
     except Exception as e:                                       # noqa: BLE001
         raise StationSummaryError("The table of values could not be read: {}".format(e))
+    if any("." in f.name for f in fields):
+        raise StationSummaryError(table_join_problem(table) or NOT_A_TABLE.format("Station_ID"))
     step, why = kind_of_fields([f.name for f in fields])
     if step is None:
         raise StationSummaryError(why)
@@ -2061,8 +2199,14 @@ def read_table(table, stations, date_from=None, date_to=None, cancelled=None):
                 for code in str(flags[i]).split():
                     col = columns.get(code.strip().upper())
                     if col is not None and col[i] == col[i]:
+                        # only a value that was THERE is counted. The Weather Station Data tool leaves the
+                        # cell of a failed value empty unless it is told to keep it, and an empty cell of a
+                        # whole-number column is read as -999: seven empty DAPR cells were reported as "7
+                        # value(s) that failed NOAA's checks were left out" (Jeff's run of 24 December 2026,
+                        # whose table held no failed value at all). A dBASE table's -999 is no value either.
+                        if abs(col[i] + 999.0) > 1e-9:
+                            failed += 1
                         col[i] = np.nan
-                        failed += 1
     raw = raw_from_keys(step, stations.sids, station, tkeys, columns, built, date_from, date_to)
     raw.unknown, raw.failed = unknown, failed
     return raw
@@ -2516,7 +2660,7 @@ def write_table(result, heads, out_table, layout=L_LONG, layer=None, id_field=No
 def accuracy_fields():
     return [["Station_ID", "TEXT", "Station or record ID", ID_LENGTH,
              "NOAA's identifier of the station: the Station_ID of the station points, to join or relate by."],
-            ["Element", "TEXT", "Column tested", 10, "The column of the table that was tested."],
+            ["Element", "TEXT", "Column tested", NAME_MOST, "The column of the table that was tested."],
             ["Descript", "TEXT", "What the column is", 120, "What the column is, with its units."],
             ["N_Tested", "LONG", "Values tested", "",
              "How many of the station's values were estimated from the other stations and compared."],
@@ -2775,7 +2919,10 @@ def stamp_metadata(table, result, words, fields=None, credits="", messages=None,
     try:
         import arcpy
 
-        rows, cols = result.rows, result.cols
+        cols = result.cols
+        # the periods the table holds values of (periods_with_values): not one that has none at all
+        filled = periods_with_values(result)
+        rows = [r for r, f in zip(result.rows, filled) if f] or result.rows
         para = lambda head, text: "<p><b>{}</b> {}</p>".format(G.html_text(head), G.html_text(text))    # noqa: E731
         span = ""
         if rows:
@@ -3038,6 +3185,9 @@ def _run(stations, values_table, out_table, in_points=None, id_field=None, eleme
         raise StationSummaryError(why)
     out_table = str(out_table).strip().strip("'\"").rstrip("\\/")
     out_accuracy = str(out_accuracy).strip().strip("'\"").rstrip("\\/") if out_accuracy else None
+    why = count_names_problem(day_counts, out_table, layout)
+    if why:
+        raise StationSummaryError(why)
     if out_accuracy:
         why = output_problem(out_accuracy)
         if why:
@@ -3053,6 +3203,18 @@ def _run(stations, values_table, out_table, in_points=None, id_field=None, eleme
     step(0, "Reading the station points")
     st, notes = read_stations(stations)
     say("Station points: {} station(s){}.".format(n0(len(st)), " of " + stations_name if stations_name else ""))
+    if notes.get("joined"):
+        shown, in_class = notes.get("shown"), notes.get("in_class")
+        if in_class is not None and shown is not None and shown >= in_class:
+            say("The station layer has a join. It shows all {} points of its feature class.".format(n0(in_class)))
+        elif in_class is not None and shown is not None:
+            warn("The station layer has a join, and the stations that the joined layer shows are used: {} of "
+                 "the {} points of its feature class. A join that keeps only matching records hides the other "
+                 "stations, and they take no part in this run.".format(n0(shown), n0(in_class)))
+        else:
+            warn("The station layer has a join, and the stations that the joined layer shows are used. A join "
+                 "that keeps only matching records hides the other stations, and they take no part in this "
+                 "run.")
     if notes["duplicates"]:
         warn("{} station ID(s) are on more than one point; the first point of each was used: {}.".format(
             n0(len(set(notes["duplicates"]))), _some(sorted(set(notes["duplicates"])))))
@@ -3107,6 +3269,12 @@ def _run(stations, values_table, out_table, in_points=None, id_field=None, eleme
                                      elev_raster, elev_units, cancelled)
         how_elev = pnotes["elevation"]
         say("Points: {} point(s){}.".format(n0(len(points)), " of " + points_name if points_name else ""))
+        if pnotes.get("joined"):
+            import mahalanobis as _mh
+
+            note, is_warning = _mh.join_note(in_points, "points", "The layer of points")
+            if note:
+                (warn if is_warning else say)(note)
         if pnotes["no_shape"]:
             warn("{} point(s) have no place on the earth and were left out.".format(n0(pnotes["no_shape"])))
         if adjust:
@@ -3185,11 +3353,20 @@ def _run(stations, values_table, out_table, in_points=None, id_field=None, eleme
     for c in result.cols:
         has |= np.isfinite(result.values[c.name]).any(axis=0)
     with_rows = int(has.sum()) if layout == L_LONG else result.n_features
+    # the periods that hold a value: a period with none at all (the month that the table's last day cuts
+    # short) has no row, and is said apart, by name
+    filled = periods_with_values(result)
+    n_filled = int(filled.sum())
     say("Wrote {}: {} row(s) for {} {}(s) and {} period(s), worked out in {}.".format(
         table, n0(written), n0(result.n_features) if with_rows == result.n_features else "{} of {}".format(
-            n0(with_rows), n0(result.n_features)), whom, n0(len(result.rows)),
+            n0(with_rows), n0(result.n_features)), whom, n0(n_filled),
         "less than a second" if result.seconds < 1 else G.span(result.seconds)))
-    if layout == L_LONG and written < result.n_features * len(result.rows):
+    empty = [r.label for r, f in zip(result.rows, filled) if not f]
+    if empty and n_filled:
+        say("{} more period(s) of the dates have no value of any element chosen at any {}{}, so {}: {}.".format(
+            n0(len(empty)), whom, "" if result.each_day else " (a month with too many days missing has no value)",
+            "they have no row" if layout == L_LONG else "their columns are empty", _some(empty, 6)))
+    if layout == L_LONG and written < result.n_features * n_filled:
         say("A {} has a row for a period only when it has a value of at least one element for it.".format(whom))
     if not estimating and not has.all():
         # (a point with no row is named above, with the reason: no station within the distance)

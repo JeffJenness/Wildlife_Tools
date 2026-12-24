@@ -1025,6 +1025,13 @@ def read_stats_tables(mean_table, cov_table):
     named Col0..Col{k-1}; rows are in variable order. The mean table uses a single
     value column 'Mean'.
     """
+    # a table view with a join names every column with its table in front:
+    # "the last column" would then be the JOIN table's, read with no word said
+    for tbl, what in ((mean_table, "The mean vector table"),
+                      (cov_table, "The covariance matrix table")):
+        why = join_problem(tbl, what)
+        if why:
+            raise arcpy.ExecuteError(why)
     mean_rows = []
     fields = [f.name for f in arcpy.ListFields(mean_table)]
     mean_field = "Mean" if "Mean" in fields else fields[-1]
@@ -2595,6 +2602,147 @@ def _count_where(path, where):
                 pass
     except Exception:                                              # noqa: BLE001
         return None
+
+
+# ---------------------------------------------------------------------------
+# Layers and table views that have a JOIN
+# ---------------------------------------------------------------------------
+# A layer or table view with a join names EVERY field with its table in front
+# (Stations.Station_ID, Accuracy_PRCP.Station_ID; in an enterprise geodatabase
+# db.owner.Stations.Station_ID), so a plain name is not among its fields. A
+# tool that reads a field by a FIXED name (above all a field that another of
+# these tools wrote) must allow for that: find the layer's OWN field with
+# own_fields(), or say plainly that a join is in the way with join_problem().
+# A join also changes the ROWS a layer shows: kept to matching records it
+# hides the others, and a join of one row to many shows a feature once for
+# each row (found on Jeff's joined weather stations, 2026-12-23).
+def has_join(item):
+    """True when a layer or table view has a join. False when its fields
+    cannot be read."""
+    try:
+        return any("." in f.name for f in arcpy.ListFields(item))
+    except Exception:                                              # noqa: BLE001
+        return False
+
+
+def own_fields(item):
+    """``({name in lower case: the name as the layer has it}, joined)`` for
+    the layer's OWN fields. With a join only the fields of the layer's own
+    table are kept, under their plain names, and ``joined`` is True; that
+    table is the one its ObjectID field is named with. Raises what
+    ListFields raises."""
+    names = [f.name for f in arcpy.ListFields(item)]
+    if not any("." in n for n in names):
+        return {n.lower(): n for n in names}, False
+    own = ""
+    try:
+        oid = str(arcpy.Describe(item).OIDFieldName or "")
+        if "." in oid:
+            own = oid.rsplit(".", 1)[0].lower()
+    except Exception:                                              # noqa: BLE001
+        own = ""
+    if not own:
+        own = next(n for n in names if "." in n).rsplit(".", 1)[0].lower()
+    out = {}
+    for n in names:
+        table, _dot, plain = n.rpartition(".")
+        if not table or table.lower() == own:
+            out.setdefault(plain.lower(), n)
+    return out, True
+
+
+def field_of(item, name, fields=None):
+    """The field (an arcpy Field) of a layer or table view that ``name``
+    names, or None. ``name`` may be the name as the layer has it
+    (Termini.Block on a layer with a join, which is what a dialog's list of
+    fields gives) or the plain name (Block, which is what a script written
+    before the join gives). A plain name means the field of the layer's OWN
+    table when that has one of the name; otherwise the one field of a joined
+    table that has it (None when two joined tables do). ``fields`` saves a
+    second ListFields."""
+    fields = list(arcpy.ListFields(item)) if fields is None else list(fields)
+    want = str(name or "").strip().lower()
+    if not want:
+        return None
+    for f in fields:
+        if f.name.lower() == want:
+            return f
+    if not any("." in f.name for f in fields):
+        return None
+    try:
+        actual = own_fields(item)[0].get(want)
+    except Exception:                                              # noqa: BLE001
+        actual = None
+    if actual is None:
+        hits = [f.name for f in fields
+                if "." in f.name and f.name.rsplit(".", 1)[1].lower() == want]
+        actual = hits[0] if len(hits) == 1 else None
+    if actual is None:
+        return None
+    return next((f for f in fields if f.name == actual), None)
+
+
+def plain_field_name(name, joined=True):
+    """Station_ID for Stations.Station_ID: a field's own name, without the
+    table that a join puts in front. With ``joined`` False the name comes
+    back as it is."""
+    name = str(name or "")
+    return name.rsplit(".", 1)[-1] if joined else name
+
+
+def join_problem(item, what):
+    """For a table that a tool reads by fixed column names and does not take
+    with a join: a sentence that says a join is in the way (``what`` names
+    the table, as "The table of values"), or None. Never raises."""
+    try:
+        joined = [f.name for f in arcpy.ListFields(item) if "." in f.name]
+    except Exception:                                              # noqa: BLE001
+        return None
+    if not joined:
+        return None
+    shown = next((n for n in joined if n.rsplit(".", 1)[1].lower()
+                  not in ("objectid", "oid", "fid", "rowid")), joined[0])
+    return ("{} has a join, so its columns have other names ({} in place of "
+            "{}) and this tool cannot read it. Remove the join (Joins and "
+            "Relates > Remove All Joins), or give the table without the "
+            "join.".format(what, shown, shown.rsplit(".", 1)[1]))
+
+
+def join_warning(things="features"):
+    """The dialog's warning for a layer that is read WITH its join."""
+    return ("This layer has a join. The {0} that the joined layer shows are "
+            "used: a join that keeps only matching records hides the other "
+            "{0}, and they would take no part in the run.".format(things))
+
+
+def join_note(item, things="features", name="The layer"):
+    """``(sentence, is_warning)`` for a run's messages about a layer that
+    was read with its join; ``(None, False)`` for a layer without one. It is
+    a warning when the joined layer shows fewer features than its feature
+    class holds. Never raises."""
+    if not has_join(item):
+        return None, False
+    shown = in_class = None
+    try:
+        shown = len(set(r[0] for r in arcpy.da.SearchCursor(item, ["OID@"])))
+    except Exception:                                              # noqa: BLE001
+        shown = None
+    try:
+        in_class = int(arcpy.management.GetCount(
+            arcpy.Describe(item).catalogPath)[0])
+    except Exception:                                              # noqa: BLE001
+        in_class = None
+    if shown is not None and in_class is not None and shown >= in_class:
+        return ("{} has a join. It shows all {:,} {} of its feature "
+                "class.".format(name, in_class, things), False)
+    hides = ("A join that keeps only matching records hides the others, and "
+             "they take no part in this run.")
+    if shown is not None and in_class is not None:
+        return ("{} has a join, and the {} that the joined layer shows are "
+                "used: {:,} of the {:,} {} of its feature class. {}".format(
+                    name, things, shown, in_class, things, hides), True)
+    return ("{} has a join, and the {} that the joined layer shows are "
+            "used. {}".format(name, things, hides), True)
 
 
 def selection_info(item, path):

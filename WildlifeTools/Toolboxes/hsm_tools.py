@@ -252,6 +252,11 @@ def parse_remap_table(path):
                     continue
                 rows.append((float(v), float(v), float(out)))
     else:
+        # a table view with a join names every column with its table in front
+        why = _mh.join_problem(
+            path, "The remap table {}".format(os.path.basename(path)))
+        if why:
+            raise arcpy.ExecuteError(why)
         raise arcpy.ExecuteError(
             "The remap table {} does not have the expected fields: either "
             "FromValue / ToValue / NewValue (reclassify by range) or "

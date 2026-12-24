@@ -672,6 +672,120 @@ raises("refused: a workspace with no cost rasters", lambda: C.run_least_cost_cor
     "No cost rasters carrying a Land Facet linkage record were found")
 check("refused: none of those left an output", not arcpy.Exists(os.path.join(out_gdb, "refused")))
 
+# ---- termini with a JOIN: a joined layer names every field with its table in front (termini_12.Block), a join
+#      of one row to many shows a polygon once for each row, and a join kept to matching records hides polygons
+import patch_analysis as PA  # noqa: E402
+JT = arcpy.management.CreateTable(gdb, "term_notes")[0]
+arcpy.management.AddFields(JT, [["Block", "LONG"], ["Category", "TEXT", "", 20], ["Note", "TEXT", "", 20]])
+with arcpy.da.InsertCursor(JT, ["Block", "Category", "Note"]) as c:
+    for r in ((1, "not this one", "a"), (1, "not this one", "b"), (2, "not this one", "c")):
+        c.insertRow(r)
+JT1 = arcpy.management.CreateTable(gdb, "term_notes_1")[0]
+arcpy.management.AddFields(JT1, [["Block", "LONG"], ["Note", "TEXT", "", 20]])
+with arcpy.da.InsertCursor(JT1, ["Block", "Note"]) as c:
+    c.insertRow((1, "a"))
+arcpy.management.MakeFeatureLayer(T12, "t12_join_all")
+arcpy.management.AddJoin("t12_join_all", "Block", JT, "Block", "KEEP_ALL")
+arcpy.management.MakeFeatureLayer(T12, "t12_join_some")
+arcpy.management.AddJoin("t12_join_some", "Block", JT1, "Block", "KEEP_COMMON")
+
+
+def shapes_of(groups):
+    return {cid: (g["label"], {b: sorted(x.WKT for x in geoms) for b, geoms in g["blocks"].items()})
+            for cid, g in groups.items()}
+
+
+own, was_joined = MH.own_fields("t12_join_all")
+check("joined termini: the layer's own three fields are found, not the join table's of the same name",
+      was_joined and MH.has_join("t12_join_all") and not MH.has_join(T12)
+      and own["block"].lower() == "termini_12.block" and own["category"].lower() == "termini_12.category"
+      and "note" not in own and MH.own_fields(T12)[1] is False, own)
+check("joined termini: read as the same polygons, each once, with their own category",
+      shapes_of(C._read_termini("t12_join_all")) == shapes_of(C._read_termini(T12))
+      and sum(len(v) for v in shapes_of(C._read_termini(T12))[7][1].values()) == 3,
+      shapes_of(C._read_termini("t12_join_all")))
+some = shapes_of(C._read_termini("t12_join_some"))
+note_all, warn_all = MH.join_note("t12_join_all", "polygons", "The termini layer")
+note_some, warn_some = MH.join_note("t12_join_some", "polygons", "The termini layer")
+check("joined termini, matching records only: the polygons the layer shows, and the note counts them",
+      list(some[7][1]) == [1] and len(some[7][1][1]) == 2 and warn_some
+      and "2 of the 3 polygons of its feature class" in note_some and not warn_all
+      and "shows all 3 polygons" in note_all and MH.join_note(T12, "polygons") == (None, False),
+      (some, note_some, note_all))
+out_j = os.path.join(out_gdb, "corridors_joined")
+m_j = Msgs()
+n_j = C.run_least_cost_corridor("t12_join_all", cost_raster=cost_tif, out_workspace=out_gdb, out_fc=out_j,
+                                percentiles=PCTS, messages=m_j)
+
+
+def slim(fc):
+    return [(r["Category"], r["CategoryID"], r["Block_A"], r["Block_B"], r["Percentile"], r["Cells"],
+             round(r["Area_SqM"], 6)) for r in polygon_rows(fc)]
+
+
+check("a corridor from joined termini: the same polygons as from the termini without the join, and a line says "
+      "the layer has a join",
+      n_j == 1 and slim(out_j) == slim(out_fc) and len(slim(out_j)) > 0 and m_j.has("The termini layer has a join. It "
+                                                                                  "shows all 3 polygons")
+      and not m_j.warned("has a join"), (n_j, len(slim(out_j)), len(slim(out_fc)), m_j.warnings))
+m_s = Msgs()
+raises("a corridor from termini whose join hides a block: refused for want of a second block, as without the join",
+       lambda: C.run_least_cost_corridor("t12_join_some", cost_raster=cost_tif, out_workspace=out_gdb,
+                                         out_fc=os.path.join(out_gdb, "corridors_some"), percentiles=PCTS,
+                                         messages=m_s), "")
+check("... and the warning had said how many polygons the join shows",
+      m_s.warned("2 of the 3 polygons of its feature class"), m_s.warnings)
+
+# Patch Analysis on the widest slice of that corridor, with the termini grouped by Block
+arcpy.management.MakeFeatureLayer(out_fc, "widest_slice", "Percentile = 50")
+pa_plain, pa_join = os.path.join(out_gdb, "patch_plain"), os.path.join(out_gdb, "patch_joined")
+mp, mj = Msgs(), Msgs()
+PA.run_patch_analysis("widest_slice", T12, pa_plain, name_field="Block", messages=mp)
+PA.run_patch_analysis("widest_slice", "t12_join_all", pa_join, name_field=own["block"], messages=mj)
+
+
+def patch_rows(fc):
+    cols = [f.name for f in arcpy.ListFields(fc) if f.type not in ("OID", "Geometry")
+            and f.name.lower() not in ("shape_length", "shape_area")]
+    return cols, sorted((tuple(round(v, 6) if isinstance(v, float) else v for v in r)
+                         for r in arcpy.da.SearchCursor(fc, cols)), key=repr)
+
+
+check("Patch Analysis from joined termini: the same table as from the termini without the join (the labels "
+      "name the field without its table), and a line says the layer has a join",
+      patch_rows(pa_join) == patch_rows(pa_plain) and len(patch_rows(pa_join)[1]) > 0
+      and any("has a join. It shows all 3 polygons" in s for s in mj.lines)
+      and not any("has a join" in s for s in mp.lines + mp.warnings),
+      (len(patch_rows(pa_join)[1]), len(patch_rows(pa_plain)[1]), mj.warnings[:2]))
+
+# tables read by fixed column names are NOT read with a join: a plain word says a join is in the way
+MT = arcpy.management.CreateTable(gdb, "stat_mean")[0]
+arcpy.management.AddFields(MT, [["Variable", "TEXT", "", 20], ["Mean", "DOUBLE"]])
+with arcpy.da.InsertCursor(MT, ["Variable", "Mean"]) as c:
+    c.insertRow(("elev", 1.5))
+arcpy.management.MakeTableView(MT, "stat_mean_joined")
+arcpy.management.AddJoin("stat_mean_joined", "Variable", JT, "Note", "KEEP_ALL")
+why = MH.join_problem("stat_mean_joined", "The mean vector table")
+check("a statistics table with a join: a sentence says a join is in the way and what to do; none for a plain table",
+      why is not None and why.startswith("The mean vector table has a join") and "stat_mean.Variable in place of Variable" in why
+      and "Remove the join" in why and MH.join_problem(MT, "The mean vector table") is None
+      and MH.join_problem(os.path.join(gdb, "no_such_table"), "x") is None, why)
+raises("the Mahalanobis tools refuse a joined statistics table in those words",
+       lambda: MH.read_stats_tables("stat_mean_joined", MT), "The mean vector table has a join")
+import hsm_tools as HS  # noqa: E402
+RT = arcpy.management.CreateTable(gdb, "remap_t")[0]
+arcpy.management.AddFields(RT, [["FromValue", "DOUBLE"], ["ToValue", "DOUBLE"], ["NewValue", "DOUBLE"]])
+with arcpy.da.InsertCursor(RT, ["FromValue", "ToValue", "NewValue"]) as c:
+    c.insertRow((0.0, 10.0, 50.0))
+arcpy.management.MakeTableView(RT, "remap_joined")
+arcpy.management.AddJoin("remap_joined", "NewValue", MT, "Mean", "KEEP_ALL")
+raises("an HSM remap table view with a join, given by name: a join is in the way",
+       lambda: HS.parse_remap_table("remap_joined"), "has a join")
+check("... and the tool's own way in, the table behind the view, reads it whatever join the view has",
+      HS.parse_remap_table(arcpy.Describe("remap_joined").catalogPath) == [(0.0, 10.0, 50.0)]
+      and os.path.normcase(arcpy.Describe("remap_joined").catalogPath) == os.path.normcase(RT),
+      arcpy.Describe("remap_joined").catalogPath)
+
 print("\n%d passed, %d failed%s" % (passed, failed, " (and %d known faults not yet fixed)" % known if known else ""))
 arcpy.management.ClearWorkspaceCache()
 if os.environ.get("KEEP_TEST_DATA"):

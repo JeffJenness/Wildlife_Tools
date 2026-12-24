@@ -216,7 +216,7 @@ def span(seconds):
     """A duration in plain words."""
     s = int(round(seconds))
     if s < 90:
-        return "{} seconds".format(s)
+        return "1 second" if s == 1 else "{} seconds".format(s)      # (the one time that is singular)
     m = int(round(s / 60.0))
     if m < 90:
         return "{} minutes".format(m)

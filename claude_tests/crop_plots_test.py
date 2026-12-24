@@ -231,6 +231,42 @@ check({v for (v,) in arcpy.da.SearchCursor(plots, ["Const"])} == {7}, "constant 
 # shapefile + dbf field name rule
 w, fname = cp.run_add_random_numbers(shp, "VeryLongFieldName", "Random decimals within a range", low=2, high=4, seed=5)
 check(len(fname) <= 10, "shapefile field name truncated (%s)" % fname)
+# A NEW NAME THE TABLE WOULD TURN INTO A FIELD IT ALREADY HAS IS REFUSED (24 December 2026: in a shapefile a
+# second long name with the same first ten characters filled the first name's field, under "Added the field").
+before = [v for (v,) in arcpy.da.SearchCursor(shp, [fname])]
+names_shp = [f.name for f in arcpy.ListFields(shp)]
+try:
+    cp.run_add_random_numbers(shp, "VeryLongFigure", "Random decimals between 0 and 1", seed=6)
+    check(False, "a second long name with the same first ten characters must be refused")
+except arcpy.ExecuteError as e:
+    check("'VeryLongFigure' would be cut to '%s'" % fname in str(e) and "already a field" in str(e)
+          and "ten characters" in str(e), "a second long name with the same first ten characters refused (%s)" % e)
+check([v for (v,) in arcpy.da.SearchCursor(shp, [fname])] == before, "the refused run left the field's values alone")
+check([f.name for f in arcpy.ListFields(shp)] == names_shp, "the refused run added no field")
+real, why = cp.new_field_name(shp, "VeryLongFigure")
+check(real == fname and "already a field" in (why or ""), "new_field_name: the name and the reason (%s)" % why)
+check(cp.new_field_name(shp, "VeryLongFieldName")[1] is not None,
+      "the same long name a second time is refused too (the tool cannot tell it from another field)")
+check(cp.new_field_name(shp, "OtherLongFieldName") == ("OtherLongF", None), "a long name whose ten characters are free: cut, no fault")
+check(cp.new_field_name(shp, "Short") == ("Short", None), "a short new name: as typed, no fault")
+w, f2 = cp.run_add_random_numbers(shp, fname, "Random decimals between 0 and 1", seed=6)
+after = [v for (v,) in arcpy.da.SearchCursor(shp, [fname])]
+check(f2 == fname and after != before and all(0 <= v < 1 for v in after), "the field's own name still fills it")
+# a geodatabase keeps a long name whole: two long names are two fields
+w, a = cp.run_add_random_numbers(plots, "Random_Treatment_Assignment", "Random decimals between 0 and 1", seed=7)
+w, b = cp.run_add_random_numbers(plots, "Random_Treatment_Assignments", "Random decimals between 0 and 1", seed=8)
+pn = [f.name for f in arcpy.ListFields(plots)]
+check(a == "Random_Treatment_Assignment" and b == "Random_Treatment_Assignments" and a in pn and b in pn,
+      "geodatabase: two long names are two fields (%s, %s)" % (a, b))
+# ... and a name the geodatabase would change (a space) into a field that is there is refused
+w, c = cp.run_add_random_numbers(plots, "Rand Dec", "Random decimals between 0 and 1", seed=9)
+check(c == "Rand_Dec", "geodatabase: a name with a space is written with an underscore (%s)" % c)
+try:
+    cp.run_add_random_numbers(plots, "Rand Dec", "Random decimals between 0 and 1", seed=10)
+    check(False, "the name that would be changed into a field already there must be refused")
+except arcpy.ExecuteError as e:
+    check("'Rand Dec' would be written as 'Rand_Dec'" in str(e) and "already a field" in str(e)
+          and "ten characters" not in str(e), "geodatabase: the changed name refused (%s)" % e)
 
 print("\nFAILURES:", len(fails))
 for f in fails:

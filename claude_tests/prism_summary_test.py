@@ -959,6 +959,33 @@ check("the table has an attribute index on the object IDs' column and on the fie
       ix == ["Feat_OID", "Name"] and res["indexed"] == ["Feat_OID", "Name"]
       and any("Feat_OID and Name have attribute indexes" in t for t in m.info), (ix, res.get("indexed")))
 
+# --- features WITH A JOIN (Jeff, 23 December 2026): the field is taken as the layer has it (pts_utm.Name, which
+#     is what the dialog's list gives) or by its plain name, and the copied column takes the field's own name
+jn_ = arcpy.management.CreateTable(gdb, "pt_join_notes")[0]
+arcpy.management.AddFields(jn_, [["Name", "TEXT", "", 20], ["Note", "TEXT", "", 20]])
+with arcpy.da.InsertCursor(jn_, ["Name", "Note"]) as c_:
+    for r_ in arcpy.da.SearchCursor(pts, ["Name"]):
+        c_.insertRow((r_[0], "note of " + str(r_[0])))
+arcpy.management.MakeFeatureLayer(pts, "sum_pts_join")
+arcpy.management.AddJoin("sum_pts_join", "Name", jn_, "Name", "KEEP_ALL")
+own_ = [f.name for f in arcpy.ListFields("sum_pts_join") if f.name.lower() == "pts_utm.name"]
+check("features with a join: the copied column takes the field's own name, without the table that the join "
+      "puts in front, whether the field is given as the layer has it or by its plain name",
+      len(own_) == 1 and S._id_plan("sum_pts_join", own_[0], os.path.join(gdb, "x"), False)[:2] == ["Name", "TEXT"]
+      and S._id_plan("sum_pts_join", "Name", os.path.join(work, "x.dbf"), True)[0] == "Name"
+      and S._id_plan("sum_pts_join", own_[0], os.path.join(gdb, "x"), False)[3] == "Name"
+      and S._id_plan("sum_pts_join", "pt_join_notes.Note", os.path.join(work, "x.dbf"), True)[0] == "Note"
+      and S._id_plan("sum_pts_join", "Note", os.path.join(gdb, "x"), False)[0] == "Note"
+      and S._id_plan(pts, "Name", os.path.join(gdb, "x"), False)[:2] == ["Name", "TEXT"],
+      (own_, S._id_plan("sum_pts_join", own_[0], os.path.join(gdb, "x"), False) if own_ else None))
+for given_, tag_ in ((own_[0], "as the layer has it"), ("Name", "by its plain name")):
+    out_j = os.path.join(gdb, "joined_" + tag_.split()[0])
+    S.run("sum_pts_join", [nc], out_j, id_field=given_, summary=S.S_YEAR, messages=Msgs())
+    check("a run on features with a join, the field given %s: the table of the run without the join" % tag_,
+          list(table_rows(out_j)) == [names, rows], table_rows(out_j)[0])
+raises("features with a join: a field that neither table has is named in the refusal", S.PrismError,
+       lambda: S.read_features("sum_pts_join", "Nope", LT), "no field named Nope")
+
 folder_out = os.path.join(work, "tables")
 os.makedirs(folder_out)
 m = Msgs()

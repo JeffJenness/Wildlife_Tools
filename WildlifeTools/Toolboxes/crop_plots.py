@@ -1154,6 +1154,50 @@ def _case_permutations(in_table, case_field, rng, messages=None):
     return values, len(groups), sizes, real
 
 
+def new_field_name(in_table, field_name):
+    """For a field that is NOT in the table yet: (the name the table will give
+    it, the reason the name cannot be used or None).
+
+    A shapefile or dBASE table keeps ten characters of a field's name, and
+    any table changes a name that holds a character it does not allow. When
+    the name the table would give is ALREADY a field of the table, the name
+    is refused. AddField accepts a field that is there with the same type,
+    so that other field was filled under the words "Added the field"
+    (measured 24 December 2026: in a shapefile Random_Treatment and then
+    Random_Trend_Index both went to Random_Tre)."""
+    field_name = str(field_name or "").strip()
+    try:
+        path = arcpy.Describe(in_table).catalogPath
+    except Exception:                                        # noqa: BLE001
+        path = in_table
+    ws = os.path.dirname(str(path))
+    try:
+        real = arcpy.ValidateFieldName(field_name, ws)
+    except Exception:                                        # noqa: BLE001
+        real = field_name
+    dbf = (_mh.is_shapefile_target(str(path))
+           or str(path).lower().endswith(".dbf"))
+    if dbf:
+        real = real[:10]    # (ValidateFieldName has done this already for a folder)
+    cut = dbf and len(field_name) > 10
+    if real.lower() == field_name.lower():
+        return real, None
+    kind, there = _field_kind(in_table, real)
+    if kind is None:
+        return real, None
+    if cut:
+        return real, (
+            "The name '{0}' would be cut to '{1}' in this table (a shapefile "
+            "or dBASE table keeps ten characters of a field's name), and {2} "
+            "is already a field of the table. Give a name of ten characters "
+            "or fewer that is not in the table, or pick {2} itself to fill "
+            "it.".format(field_name, real, there))
+    return real, (
+        "The name '{0}' would be written as '{1}' in this table, and {2} is "
+        "already a field of the table. Give another name, or pick {2} itself "
+        "to fill it.".format(field_name, real, there))
+
+
 def run_add_random_numbers(in_table, field_name, mode, constant=None, low=None,
                            high=None, mean=None, sd=None, seed=None,
                            case_field=None, messages=None):
@@ -1181,13 +1225,9 @@ def run_add_random_numbers(in_table, field_name, mode, constant=None, low=None,
             path = arcpy.Describe(in_table).catalogPath
         except Exception:                                        # noqa: BLE001
             path = in_table
-        ws = os.path.dirname(str(path))
-        try:
-            real_name = arcpy.ValidateFieldName(field_name, ws)
-        except Exception:                                        # noqa: BLE001
-            real_name = field_name
-        if _mh.is_shapefile_target(str(path)) or str(path).lower().endswith(".dbf"):
-            real_name = real_name[:10]
+        real_name, why = new_field_name(in_table, field_name)
+        if why:
+            raise arcpy.ExecuteError(why)   # before anything is added or written
         arcpy.management.AddField(path, real_name, "LONG" if want_int else "DOUBLE")
         _say(messages, "Added the {} field '{}'.".format(
             "integer" if want_int else "double-precision", real_name))

@@ -221,6 +221,114 @@ uc.run_convert_field(view, "LenIn", "kilometers", "meters", "LenM", Msgs())
 vals = column(t5, "LenM")
 check("table view: only the 2 selected records converted", vals[0] is None and vals[2] is None and rel(vals[1], 2000, 1e-14) and rel(vals[3], 4000, 1e-14), vals)
 
+# A NEW NAME THE TABLE WOULD TURN INTO A FIELD IT ALREADY HAS IS REFUSED (24 December 2026). A dBASE table keeps
+# ten characters of a field's name: Elevation_In_Feet and then Elevation_In_Mm both went to Elevation_, the
+# second over the first, under the words "Added the field".
+t6 = make_table(dbf_dir, "elev.dbf", "DOUBLE", (1000.0, 2000.0))
+check("dialog: a long new name is no fault while its ten characters are free",
+      uc.out_field_problem(t6, "LenIn", "Elevation_In_Feet") is None)
+m = Msgs()
+uc.run_convert_field(t6, "LenIn", "meters", "feet", "Elevation_In_Feet", m)
+names6 = [f.name for f in arcpy.ListFields(t6)]
+check("dbf: a long new name is cut to ten characters, and the run says so",
+      "Elevation_" in names6 and any(x.startswith("W ") and "'Elevation_'" in x for x in m.lines), (names6, m.lines))
+feet = column(t6, "Elevation_")
+check("dbf: the feet are in it", rel(feet[0], 3280.839895013123, 1e-12), feet)
+try:
+    uc.run_convert_field(t6, "LenIn", "meters", "millimeters", "Elevation_In_Mm", Msgs())
+    check("dbf: a second long name with the same first ten characters is refused", False)
+except arcpy.ExecuteError as e:
+    check("dbf: a second long name with the same first ten characters is refused",
+          "'Elevation_In_Mm' would be cut to 'Elevation_'" in str(e) and "already a field" in str(e)
+          and "ten characters" in str(e), str(e))
+check("dbf: the refused run left the field's values alone", column(t6, "Elevation_") == feet, column(t6, "Elevation_"))
+check("dbf: and added no field", [f.name for f in arcpy.ListFields(t6)] == names6, [f.name for f in arcpy.ListFields(t6)])
+why = uc.out_field_problem(t6, "LenIn", "Elevation_In_Mm") or ""
+check("dialog: the same refusal before a run", "would be cut to 'Elevation_'" in why and "already a field" in why, why)
+check("dialog: the same long name a second time is refused too (the tool cannot tell it from another field)",
+      "already a field" in (uc.out_field_problem(t6, "LenIn", "Elevation_In_Feet") or ""))
+check("dialog: nothing to say of the field itself, the input field, a free name or an empty box",
+      all(uc.out_field_problem(t6, "LenIn", x) is None
+          for x in ("Elevation_", "elevation_", "LenIn", "lenin", "Height_ft", "Height_In_Feet", "", "  ", None)))
+m = Msgs()
+uc.run_convert_field(t6, "LenIn", "meters", "millimeters", "Elevation_", m)
+check("dbf: the field's own name still takes new values, with the warning that they are replaced",
+      rel(column(t6, "Elevation_")[0], 1.0e6, 1e-12) and any("already exists" in x for x in m.lines),
+      (column(t6, "Elevation_"), m.lines))
+
+# a geodatabase keeps a long name whole, so two long names are two fields
+t7 = make_table(gdb, "elev", "DOUBLE", (1000.0, 2000.0))
+uc.run_convert_field(t7, "LenIn", "meters", "feet", "Elevation_In_Feet", Msgs())
+uc.run_convert_field(t7, "LenIn", "meters", "millimeters", "Elevation_In_Mm", Msgs())
+names7 = [f.name for f in arcpy.ListFields(t7)]
+check("gdb: two long names with the same first ten characters are two fields",
+      "Elevation_In_Feet" in names7 and "Elevation_In_Mm" in names7, names7)
+check("gdb: each holds its own values",
+      rel(column(t7, "Elevation_In_Feet")[0], 3280.839895013123, 1e-12) and rel(column(t7, "Elevation_In_Mm")[0], 1.0e6, 1e-12))
+# ... and a name the geodatabase would CHANGE (a space) into a field that is there is refused in the same way
+m = Msgs()
+uc.run_convert_field(t7, "LenIn", "meters", "kilometers", "Len km", m)
+names7 = [f.name for f in arcpy.ListFields(t7)]
+check("gdb: a name with a space is written with an underscore, and the run says so",
+      "Len_km" in names7 and any(x.startswith("W ") and "'Len_km'" in x for x in m.lines), (names7, m.lines))
+km = column(t7, "Len_km")
+try:
+    uc.run_convert_field(t7, "LenIn", "meters", "inches", "Len km", Msgs())
+    check("gdb: the name that would be changed into a field already there is refused", False)
+except arcpy.ExecuteError as e:
+    check("gdb: the name that would be changed into a field already there is refused",
+          "'Len km' would be written as 'Len_km'" in str(e) and "already a field" in str(e)
+          and "ten characters" not in str(e), str(e))
+check("gdb: the refused run left that field alone", column(t7, "Len_km") == km, column(t7, "Len_km"))
+
+# THE DIALOG shows the refusal at the output field's box. The .pyt is loaded as a module (no ImportToolbox, so
+# no sidecar is rewritten).
+import importlib.machinery  # noqa: E402
+import importlib.util  # noqa: E402
+pyt = os.path.join(os.path.dirname(HERE), "WildlifeTools", "Toolboxes", "JennessEnterprisesTools.pyt")
+loader = importlib.machinery.SourceFileLoader("jenness_pyt_cfu", pyt)
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("jenness_pyt_cfu", loader))
+loader.exec_module(mod)
+tool = mod.ConvertFieldUnits()
+params = tool.getParameterInfo()
+P = {p.name: p for p in params}
+
+
+def said(table, out_field, in_field="LenIn"):
+    """(is it an error, the text) at the output field's box after one pass of the dialog's messages."""
+    for p in params:
+        try:
+            p.clearMessage()
+        except Exception:
+            pass
+    P["in_table"].value = table
+    P["in_field"].value = in_field
+    P["from_unit"].value = "meters"
+    P["to_unit"].value = "feet"
+    P["out_field"].value = out_field
+    tool.updateMessages(params)
+    try:
+        return bool(P["out_field"].hasError()), P["out_field"].message or ""
+    except Exception as e:                                   # noqa: BLE001
+        return None, str(e)
+
+
+err, text = said(t6, "Elevation_In_Yards")
+check("dialog box: the long name whose ten characters are a field is an error there",
+      err is True and "would be cut to 'Elevation_'" in text, (err, text))
+err, text = said(t6, "Height_In_Feet")
+check("dialog box: a long name whose ten characters are free is no error", err is False, (err, text))
+err, text = said(t6, "Elevation_")
+check("dialog box: the field's own name is no error", err is False, (err, text))
+err, text = said(t7, "Elevation_In_Yards")
+check("dialog box: in a geodatabase a third long name is no error", err is False, (err, text))
+err, text = said(t7, "Len km")
+check("dialog box: in a geodatabase the name that would become Len_km is an error",
+      err is True and "would be written as 'Len_km'" in text, (err, text))
+err, text = said(t6, "LenIn")
+check("dialog box: the input field's own name keeps its warning and is no error",
+      err is False and "replaced" in text, (err, text))
+
 # refusals
 for args, words in (((t1, "LenIn", "feet", "liters", "X"), "same measurement class"),
                     ((t1, "LenIn", "nope", "feet", "X"), "Unknown unit"),

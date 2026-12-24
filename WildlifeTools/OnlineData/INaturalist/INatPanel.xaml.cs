@@ -1096,7 +1096,7 @@ namespace WildlifeTools.OnlineData.INaturalist
             int s = (int)Math.Round(seconds);
             if (s < 90)
             {
-                return s.ToString(CultureInfo.CurrentCulture) + " seconds";
+                return s == 1 ? "1 second" : s.ToString(CultureInfo.CurrentCulture) + " seconds";
             }
             int m = (int)Math.Round(s / 60.0);
             return m < 90 ? m.ToString(CultureInfo.CurrentCulture) + " minutes"

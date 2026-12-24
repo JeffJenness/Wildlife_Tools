@@ -2234,6 +2234,15 @@ def read_features(layer, id_field=None, lattice=None):
     # ``fine`` is a twentieth of a cell: wildlife_geom.densify_curves then follows a true curve to within a
     # four-hundredth of a cell. At half a cell a circle of 0.118 degrees came back with 37 vertices and lost
     # a cell whose center lay 0.006 of a cell inside the true circle (measured 30 November 2026).
+    if id_field:
+        # the name as the layer has it: a layer with a join names the field Table.Field, and a script may
+        # give either that or the plain name
+        import mahalanobis as _mh
+
+        f = _mh.field_of(layer, id_field)
+        if f is None:
+            raise PrismError("The features have no field named {}.".format(id_field))
+        id_field = f.name
     fields = ["OID@", "SHAPE@"] + ([id_field] if id_field else [])
     features, empty = [], 0
     with arcpy.da.SearchCursor(layer, fields) as cur:
@@ -2284,37 +2293,47 @@ def read_features(layer, id_field=None, lattice=None):
 
 
 def _id_plan(layer, id_field, out_table, dbf):
-    """(name, type, length, alias) of the column that copies the user's field."""
+    """(name, type, length, alias) of the column that copies the user's field. The field may be given as
+    the layer has it or, for a layer with a join, by its plain name (mahalanobis.field_of); the column takes
+    the field's own name, without the table that a join puts in front (gbifID, never Points_gbifID or, cut
+    to the ten characters of a dBASE table, Points_gbi)."""
     import arcpy
+    import mahalanobis as _mh
 
-    for f in arcpy.ListFields(layer):
-        if f.name.lower() == str(id_field).lower():
-            if f.type in ("Geometry", "Blob", "Raster"):
-                raise PrismError("The field {} holds shapes or pictures, which cannot name a feature. Choose "
-                                 "another field.".format(f.name))
-            if f.type in ("String", "GlobalID", "Guid"):
-                ftype, flen = "TEXT", max(int(f.length or 50), 1)
-            elif f.type in ("DateOnly", "TimeOnly", "TimestampOffset"):
-                ftype, flen = "TEXT", 40          # written as text: a number would hide what it is
-            elif f.type in ("Integer", "SmallInteger", "OID"):
-                ftype, flen = "LONG", None
-            elif f.type == "Date":
-                ftype, flen = "DATE", None
-            elif f.type == "BigInteger":
-                ftype, flen = ("DOUBLE" if dbf else "BIGINTEGER"), None
-            else:
-                ftype, flen = "DOUBLE", None
-            if dbf and ftype == "TEXT":
-                flen = min(flen, 254)        # the most a dBASE table holds; longer values are cut to it
-            name = f.name if f.type != "OID" else "Feat_ID"
-            try:
-                name = arcpy.ValidateFieldName(name, os.path.dirname(str(out_table)))
-            except Exception:                                    # noqa: BLE001
-                pass
-            if dbf:
-                name = name[:10]
-            return [name, ftype, flen, f.aliasName or f.name, f.type]
-    raise PrismError("The features have no field named {}.".format(id_field))
+    every = list(arcpy.ListFields(layer))
+    joined = any("." in x.name for x in every)
+    f = _mh.field_of(layer, id_field, every)
+    if f is None:
+        raise PrismError("The features have no field named {}.".format(id_field))
+    if f.type in ("Geometry", "Blob", "Raster"):
+        raise PrismError("The field {} holds shapes or pictures, which cannot name a feature. Choose "
+                         "another field.".format(f.name))
+    if f.type in ("String", "GlobalID", "Guid"):
+        ftype, flen = "TEXT", max(int(f.length or 50), 1)
+    elif f.type in ("DateOnly", "TimeOnly", "TimestampOffset"):
+        ftype, flen = "TEXT", 40          # written as text: a number would hide what it is
+    elif f.type in ("Integer", "SmallInteger", "OID"):
+        ftype, flen = "LONG", None
+    elif f.type == "Date":
+        ftype, flen = "DATE", None
+    elif f.type == "BigInteger":
+        ftype, flen = ("DOUBLE" if dbf else "BIGINTEGER"), None
+    else:
+        ftype, flen = "DOUBLE", None
+    if dbf and ftype == "TEXT":
+        flen = min(flen, 254)        # the most a dBASE table holds; longer values are cut to it
+    plain = _mh.plain_field_name(f.name, joined)
+    name = plain if f.type != "OID" else "Feat_ID"
+    try:
+        name = arcpy.ValidateFieldName(name, os.path.dirname(str(out_table)))
+    except Exception:                                    # noqa: BLE001
+        pass
+    if dbf:
+        name = name[:10]
+    alias = f.aliasName or plain
+    if alias.lower() == f.name.lower():
+        alias = plain
+    return [name, ftype, flen, alias, f.type]
 
 
 def output_problem(out_table):

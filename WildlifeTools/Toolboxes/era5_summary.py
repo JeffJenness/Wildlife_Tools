@@ -1811,6 +1811,15 @@ def read_features(layer, id_field=None, lattice=None):
     else:
         fine = cell / 20.0
         far = None
+    if id_field:
+        # the name as the layer has it: a layer with a join names the field Table.Field, and a script may
+        # give either that or the plain name
+        import mahalanobis as _mh
+
+        f = _mh.field_of(layer, id_field)
+        if f is None:
+            raise Era5SummaryError("The features have no field named {}.".format(id_field))
+        id_field = f.name
     fields = ["OID@", "SHAPE@"] + ([id_field] if id_field else [])
     features, empty = [], 0
     with arcpy.da.SearchCursor(layer, fields) as cur:
