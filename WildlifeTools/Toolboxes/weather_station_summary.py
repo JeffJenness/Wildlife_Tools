@@ -37,7 +37,18 @@ of differently-sized months"; the PRISM and ERA5 summary tools do the same; NOAA
 mean of its months, NCEI 2020, section 2.2, so a year here can differ a little from NOAA's); a total is
 their sum, an extreme the highest or lowest of them, a count of days their sum, a mean direction the mean of
 the months' unit vectors weighted by their days. As NOAA's year, a period is missing when any of its months
-is, unless the caller keeps incomplete periods; then every value says how many months it lacks.
+is, unless the caller keeps incomplete periods; then every value says how many months it lacks (``_MoMis``)
+and how many of the period's days have no value (``_Mis``), and an average across the years says how many of
+its years lack months (``_yinc``).
+
+MONTHS FIRST, WHERE INCOMPLETE PERIODS ARE KEPT AND SOMETHING IS ESTIMATED (Jeff, 24 December 2026: "If it is
+an objectively better choice, make that change"). A station's kept year may be made of 12 months or of 2, and
+stations' years combined at a point would weigh the two as if both were whole. For a period longer than a
+month each month is therefore estimated at the point from the stations that have that month, and the point's
+months are made into the period (``Result.months_first``); the accuracy test does the same and compares an
+estimate with a record made of the same months. Trial 10 (seven regions, 2023 and 2024, leave-one-out): part
+years combined stations first gave a year's precipitation 110 mm low on average (MAE 175 mm), months first 18
+mm low (MAE 114 mm), and whole years only, which stays the rule with nothing kept, 2 mm low (MAE 119 mm).
 
 THEN IN SPACE. At a point that is not a station a value is estimated from the stations that have that value
 for that period: the nearest one alone, or the mean of the nearest N within a maximum distance, each
@@ -123,6 +134,7 @@ DBF_NAME_MOST = 10                   # those a dBASE table keeps: see count_name
 
 DEFAULT_N = 5                        # stations blended (the trial of 17 December 2026: no gain past five)
 MAX_N = 20                           # the most: their IDs, comma-separated, fit a dBASE text column (254)
+IDS_MOST = 21                        # the IDs listed of a period estimated month by month (as many as fit 254)
 DEFAULT_KM = 50.0                    # the maximum distance
 DEFAULT_POWER = 2.0                  # weight = 1 / distance ** power
 POWER_RANGE = (0.0, 6.0)
@@ -619,6 +631,15 @@ class DayCount(object):
         for a in raw_days.values.values():
             seen |= np.isfinite(a)
         never = ~np.isfinite(days).any(axis=0)
+        # a whole day of wind built from hourly reports with no gust has no gust to report: it is not a missing
+        # day, as it is none in the month's own highest gust (months_of_days). It has no value either, so it is
+        # a day neither at or above nor at or below the value asked for. (The review of 24 December 2026: a
+        # month had its highest gust and no count of its days of gusts.)
+        quiet = np.zeros(days.shape, bool)
+        built = getattr(raw_days, "built", None)
+        wind = raw_days.values.get("AWND")
+        if self.element == "WSFG" and built is not None and wind is not None:
+            quiet = np.asarray(built, bool) & np.isfinite(wind) & ~np.isfinite(days)
         first = raw_days.dates[0] if raw_days.dates else None
         self.bounds = []
         self.valid = np.zeros((len(months), S), bool)
@@ -633,6 +654,9 @@ class DayCount(object):
             self.bounds.append((a0, max(b0, a0)))
             block = days[a0:b0] if b0 > a0 else np.zeros((0, S))
             miss = ~np.isfinite(block)
+            valued = block.shape[0] - miss.sum(axis=0)       # the days that have a value
+            if b0 > a0:
+                miss = miss & ~quiet[a0:b0]
             n = length - (block.shape[0] - miss.sum(axis=0))
             run = np.zeros(S, int)
             longest = np.zeros(S, int)
@@ -647,7 +671,7 @@ class DayCount(object):
             if tail > 0:
                 longest = np.maximum(longest, run + tail)
             ok = (n <= 5) if total_rule else ((n <= 5) & (longest <= 3))
-            ok &= (block.shape[0] - miss.sum(axis=0)) > 0
+            ok &= valued > 0
             self.valid[i] = ok
             rowed = seen[a0:b0].any(axis=0) if b0 > a0 else np.zeros(S, bool)
             self.missing[i] = np.where(rowed & ~never, n, np.nan)
@@ -701,7 +725,32 @@ def _count_name(row, k):
     return "Days_{}".format(k) if name in ("#", "''", '""') else name
 
 
-def count_names_problem(spec, out_table, layout=L_LONG):
+# The names a table of this tool has for its own columns, and the endings of the columns that go with a column
+# of values (TMAX_Mis, D1_N ...): a count of days cannot be named as one of them (the review of 24 December
+# 2026: a count named Year became Year_1 without a word, and one named as the points' ID field took that
+# column's place).
+TABLE_COLUMNS = ("Station_ID", "Feat_OID", "Period", "Start_Date", "End_Date", "Year", "N_Months", "Period_No",
+                 "First_Year", "Last_Year", "N_Years", "OBJECTID", "OID", "FID", "Shape", "Field1")
+COMPANIONS = ("Mis", "MoMis", "Acc", "N", "ID", "IDs", "km", "kmNr", "kmAv", "kmMx", "dz", "ylo", "yhi", "ysd",
+              "yn", "yinc")
+
+
+def reserved_name(name):
+    """Why a count of days cannot have this name (the end of a sentence), or None when it can: the name of
+    one of the table's own columns, or of a column that goes with an element or with a count (TMAX_N,
+    D1_Mis)."""
+    low = str(name).lower()
+    if low in set(c.lower() for c in TABLE_COLUMNS):
+        return "is the name of one of the table's own columns"
+    stem, _sep, tail = str(name).rpartition("_")
+    if stem and tail.lower() in set(c.lower() for c in COMPANIONS) and (
+            W.element(stem.upper()) is not None or stem.upper() in PERIOD_EXTREMES or stem.upper() == "TAVG"
+            or re.match(r"^[Dd]\d+$", stem)):
+        return "is a name the table keeps for a column that goes with {}".format(stem)
+    return None
+
+
+def count_names_problem(spec, out_table, layout=L_LONG, id_field=None):
     """Why the name given to a count of days cannot be a column of the table asked for (a sentence), or None
     when every name can. The user gives these names, and how long one may be is the table's affair: a dBASE
     table keeps ten characters of a column's name; a geodatabase table, a memory table and a .csv file take the
@@ -710,23 +759,32 @@ def count_names_problem(spec, out_table, layout=L_LONG):
     is said where the table cannot be judged: no name of a table yet, a model variable in it, or a workspace
     that is not there (ArcGIS judges a missing workspace as a folder, ten characters: measured 24 December
     2026). A dBASE table with a row for each feature names its columns from D1, D2 ..., so the name given is
-    no column of it."""
+    no column of it. ``id_field``: the field of the points that the table copies, whose name a count cannot
+    have."""
     try:
         rows = _count_rows(spec)
     except StationSummaryError:
         return None                                              # parse_day_counts says what is wrong
-    path = str(out_table or "").strip().strip("'\"").rstrip("\\/")
-    if not rows or not path:
+    if not rows:
         return None
     import mahalanobis as _mh
-    if _mh.has_model_variable(path):
-        return None
-    final = _mh.one_file_database_table(_mh.dbf_table_path(path))
-    dbf = _mh.is_dbf_table(final)
+    path = str(out_table or "").strip().strip("'\"").rstrip("\\/")
+    judged = bool(path) and not _mh.has_model_variable(path)
+    final = _mh.one_file_database_table(_mh.dbf_table_path(path)) if judged else ""
+    dbf = judged and _mh.is_dbf_table(final)
     if dbf and layout == L_WIDE:
         return None
     names = [(k, _count_name(row, k)) for k, row in enumerate(rows, 1)]
     names = [(k, n) for k, n in names if re.match(r"^[A-Za-z][A-Za-z0-9_]*$", n) and len(n) <= NAME_MOST]
+    if id_field:
+        # the field as the table names it: of a joined layer, the part after the last dot
+        own = set(x.lower() for x in (str(id_field), str(id_field).split(".")[-1]) if x)
+        for k, name in names:
+            if name.lower() in own or (dbf and name.lower()[:DBF_NAME_MOST] in set(o[:DBF_NAME_MOST] for o in own)):
+                return ("Count of days {}: {} is the name of the points' ID field, which the table copies. Give "
+                        "the count another name.".format(k, name))
+    if not judged:
+        return None
     if dbf:
         for k, name in names:
             if len(name) > DBF_NAME_MOST:
@@ -771,6 +829,9 @@ def parse_day_counts(spec, available):
         cond = str(row[1] or "").strip().strip("'\"").lower()
         if cond not in CONDITIONS:
             raise StationSummaryError("Count of days {}: choose \"{}\" or \"{}\".".format(k, C_ABOVE, C_BELOW))
+        if row[2] is None or str(row[2]).strip().strip("'\"") in ("", "#"):
+            raise StationSummaryError("Count of days {}: give the value that a day's {} is compared with."
+                                      .format(k, code))
         value = number(row[2])
         if value is None:
             raise StationSummaryError("Count of days {}: \"{}\" is not a number.".format(k, row[2]))
@@ -782,6 +843,9 @@ def parse_day_counts(spec, available):
         if name.lower() in taken or W.element(name.upper()) is not None or name.upper() in PERIOD_EXTREMES:
             raise StationSummaryError("Count of days {}: the name {} is already the name of another column."
                                       .format(k, name))
+        why = reserved_name(name)
+        if why:
+            raise StationSummaryError("Count of days {}: {} {}. Give the count another name.".format(k, name, why))
         taken.add(name.lower())
         out.append(DayCount(name, code, cond, value, "D{}".format(k)))
     return out
@@ -929,11 +993,34 @@ def sum_present(values, plan):
     return out
 
 
-def across_the_years(values, plan, kind):
+def days_missing(values, plan):
+    """The days of each period that have no value, from the days missing of its months (``values``: months by
+    features, NaN for a month with no number: no row of the station, or a month that could not be estimated).
+    A month with no number has none of its days, and neither has a month of the period that the dates do not
+    hold: the days of the period, less the days that have a value. NaN where none of the period's months has
+    a number (a station that does not record the element, or has no row in the period). Before 24 December
+    2026 a month with no number counted as nothing (sum_present), so a year kept with 4 of its months said 2
+    days missing where 247 were (the review of that day)."""
+    if plan.identity:
+        return values[plan.flat].astype(float)
+    out = np.full((len(plan), values.shape[1]), np.nan)
+    ok = np.isfinite(values)
+    have = np.where(ok, plan.weights[:, None] - np.where(ok, values, 0.0), 0.0)
+    for k, idx in enumerate(plan.steps):
+        if len(idx):
+            p = plan.periods[k]
+            total = float((p.end - p.start).days)
+            out[k] = np.where(ok[idx].any(axis=0), total - have[idx].sum(axis=0), np.nan)
+    return out
+
+
+def across_the_years(values, plan, kind, lack=None):
     """Each feature's mean of the same period of every year, with its lowest year, highest year, the standard
     deviation of its years (n - 1) and the number of years: ``values`` is an array of (periods, features);
     returns (rows, {key: array of (groups, features)}). A direction has the mean of its years' unit vectors
-    and no lowest, highest or standard deviation."""
+    and no lowest, highest or standard deviation. ``lack`` (periods by features: the months each period
+    lacks, when periods that lack months are kept) adds ``yinc``: how many of the years averaged lack
+    months."""
     periods = plan.periods
     groups = sorted(set((p.order, p.group) for p in periods))
     at = {g: i for i, g in enumerate(groups)}
@@ -941,6 +1028,8 @@ def across_the_years(values, plan, kind):
     G_ = len(groups)
     out = {k: np.full((G_, n), np.nan) for k in ("mean", "ylo", "yhi", "ysd")}
     out["yn"] = np.zeros((G_, n))
+    if lack is not None:
+        out["yinc"] = np.zeros((G_, n))
     members = collections.defaultdict(list)
     for k, p in enumerate(periods):
         members[at[(p.order, p.group)]].append(k)
@@ -949,6 +1038,9 @@ def across_the_years(values, plan, kind):
         ok = np.isfinite(block)
         cnt = ok.sum(axis=0)
         out["yn"][g] = cnt
+        if lack is not None:
+            with np.errstate(invalid="ignore"):
+                out["yinc"][g] = (ok & (lack[ks] > 0)).sum(axis=0)
         with np.errstate(invalid="ignore", divide="ignore"):
             if kind in ("vector", "dirof"):
                 r = np.radians(np.where(ok, block, 0.0))
@@ -1350,6 +1442,8 @@ class Result(object):
 
     def __init__(self):
         self.estimated = False
+        self.months_first = False    # periods that lack months kept: each month estimated first (summarize)
+        self.layout = L_LONG         # the table format written (set by the run, for what it says)
         self.cols = []
         self.rows = []
         self.values = collections.OrderedDict()
@@ -1409,22 +1503,27 @@ def rate_of(col, rate_max, rate_min):
             ADJ_AVG: (float(rate_max) + float(rate_min)) / 2.0}.get(col.adjust)
 
 
-def check_settings(method, n_stations, max_km, power, adjust, rate_max, rate_min):
-    """The settings of an estimate as numbers; a plain sentence for one that cannot be used."""
+def check_settings(method, n_stations, max_km, power, adjust, rate_max, rate_min, used=True):
+    """The settings of an estimate as numbers; a plain sentence for one that cannot be used. A setting is
+    looked at only where the run uses it, as the dialog shows it only there (the review of 24 December 2026):
+    none of them when nothing is estimated (``used`` False: the stations themselves, with no accuracy test);
+    the number of stations and the power only where several stations are weighted; the rates only where
+    temperatures are adjusted."""
+    if not used:
+        return DEFAULT_N, DEFAULT_KM, DEFAULT_POWER, RATE_MAX, RATE_MIN
     if method not in METHODS:
         raise StationSummaryError("\"{}\" is not one of the ways to estimate. They are: {}.".format(
             method, "; ".join(METHODS)))
+    weighted = method == M_WEIGHTED
     try:
-        n = int(n_stations if n_stations not in (None, "") else DEFAULT_N)
+        n = int(n_stations if n_stations not in (None, "") else DEFAULT_N) if weighted else 1
         km = float(max_km if max_km not in (None, "") else DEFAULT_KM)
-        pw = float(power if power not in (None, "") else DEFAULT_POWER)
-        r1 = float(rate_max if rate_max not in (None, "") else RATE_MAX)
-        r2 = float(rate_min if rate_min not in (None, "") else RATE_MIN)
+        pw = float(power if power not in (None, "") else DEFAULT_POWER) if weighted else DEFAULT_POWER
+        r1 = float(rate_max if rate_max not in (None, "") else RATE_MAX) if adjust else RATE_MAX
+        r2 = float(rate_min if rate_min not in (None, "") else RATE_MIN) if adjust else RATE_MIN
     except (TypeError, ValueError):
         raise StationSummaryError("The number of stations, the maximum distance, the power and the rates must be "
                                   "numbers.")
-    if method == M_NEAREST:
-        n = 1
     if not 1 <= n <= MAX_N:
         raise StationSummaryError("The number of stations must be from 1 to {}.".format(MAX_N))
     if not (km > 0 and km == km and km < 20000):
@@ -1463,7 +1562,7 @@ def summarize(raw, stations, points=None, elements=None, summary=S_MONTH, first_
     if accuracy is None:
         accuracy = estimating
     n_use, max_km, power, rate_max, rate_min = check_settings(method, n_stations, max_km, power, adjust,
-                                                              rate_max, rate_min)
+                                                              rate_max, rate_min, bool(estimating or accuracy))
     adjust = bool(adjust) and (estimating or accuracy)
     keep = bool(keep_incomplete)
     if not raw.dates or not raw.values:
@@ -1518,32 +1617,43 @@ def summarize(raw, stations, points=None, elements=None, summary=S_MONTH, first_
                 "Check \"Keep periods that lack some of their months\" to summarize what is there, or choose a "
                 "way to summarize that the dates fill." if whole.periods else
                 "The table of values holds nothing in the span of dates asked for."))
-    if precheck is not None:
-        precheck(len(cols) + len(counts), plan)
     count = len(stations)
-    sv, lack, mis = {}, {}, {}
+    sv, lack, mis, mv = {}, {}, {}, {}
     for k, col in enumerate(cols):
         if cancelled is not None and cancelled():
             raise Cancelled()
         arr = series.values.get(col.name)
         if arr is None:
             arr = np.full((len(series.dates), count), np.nan)
+        mv[col.name] = arr
         speed = series.values.get(col.partner) if col.kind == "dirof" else None
         sv[col.name], lack[col.name] = combine(arr, plan, col.kind, keep, speed)
         if col.mis and col.mis in series.values:
             # given also where the period has no value: the days missing are often why
-            mis[col.name] = sum_present(series.values[col.mis], plan)
+            mis[col.name] = days_missing(series.values[col.mis], plan)
     for dc in counts:
         dc.prepare(raw, series.dates)
         col = Col(dc.name, dc.element, "sum", dc.words(), "days", stem=dc.stem)
         col.count = dc
         col.adjust = ADJUSTED.get(dc.element)
         sv[col.name], lack[col.name] = plan.sums(dc.counts(), keep)
-        mis[col.name] = sum_present(dc.missing, plan)
+        mis[col.name] = days_missing(dc.missing, plan)
         cols.append(col)
+    if precheck is not None:
+        # before the long work, with the columns the table will have: one given at the stations only has no
+        # column at points
+        precheck([c for c in cols if c.estimable or not estimating], plan)
+    # Periods that lack months are kept: at points (and in the accuracy test) every MONTH is then estimated
+    # first, from the stations that have that month, and the months are made into the period at the point.
+    # Stations first, a station's year of 2 months was weighted with another's of 12 as if both were years
+    # (the review of 24 December 2026; the trial of that day: a year's precipitation 110 mm low on average
+    # across seven regions, and months first better in nearly every element and region). With every period
+    # complete the order stays stations first: there months first is no better (same trial).
+    months_first = bool(keep and (estimating or accuracy) and not plan.identity)
 
     res = Result()
     res.estimated = estimating
+    res.months_first = months_first
     res.sids = list(stations.sids)
     res.summary, res.table_step, res.time_step, res.each_day = summary, raw.step, time_step, each_day
     res.keep_incomplete, res.left_out, res.absent = keep, left_out, absent
@@ -1569,6 +1679,91 @@ def summarize(raw, stations, points=None, elements=None, summary=S_MONTH, first_
         return estimate(sv[col.name], nb, n_use, power, rate=rate, needs_z=rate is not None, z_points=z_points,
                         z_stations=stations.elev, direction=col.direction, wet_dry=col.wet_dry and each_day,
                         with_used=with_used, extras=extras, cancelled=cancelled, tick=tick)
+
+    def own_months(col):
+        """A column's months at every station: (months, stations)."""
+        return col.count.counts() if col.count is not None else mv[col.name]
+
+    def spatial_months(col, nb, z_points, companions, tick=None, like=None):
+        """Months first (see ``months_first``): every month is estimated at the feature from the stations
+        that have that month, and the feature's months are made into its periods, a period from the months
+        that could be estimated. ``like`` (months, features): where it has no number the month is left out
+        (the accuracy test: a station's estimate is made of the months the station itself has). Returns the
+        periods' value, MoMis (the months that could not be estimated), Mis, months (the months' estimates)
+        and, with ``companions``, what describes the stations used in any month of the period: n, km_near,
+        km_mean, km_max, dz, used."""
+        rate = rate_of(col, rate_max, rate_min) if adjust else None
+        extras = {}
+        if col.count is not None:
+            extras["Mis"] = col.count.missing
+        elif col.mis and col.mis in series.values:
+            extras["Mis"] = series.values[col.mis]
+        if col.count is not None and rate is not None:
+            dc = col.count
+
+            def block(p, idx, dz):
+                # each station's days moved to the point's elevation and counted there, month by month
+                return dc.counts(idx, -(rate / 1000.0) * dz)
+            got = estimate(block, nb, n_use, power, needs_z=True, z_points=z_points, z_stations=stations.elev,
+                           with_used=companions, extras=extras, n_rows=len(series.dates), cancelled=cancelled,
+                           tick=tick)
+        else:
+            got = estimate(own_months(col), nb, n_use, power, rate=rate, needs_z=rate is not None,
+                           z_points=z_points, z_stations=stations.elev, direction=col.direction,
+                           with_used=companions, extras=extras, cancelled=cancelled, tick=tick)
+        value = got["value"]
+        if like is not None:
+            value = np.where(np.isfinite(like), value, np.nan)
+        ok = np.isfinite(value)
+        out = {"months": value}
+        out["value"], gone = combine(value, plan, col.kind, True)
+        out["MoMis"] = np.where(np.isfinite(out["value"]), gone, np.nan)
+        if "Mis" in got:
+            # in a month estimated, the most at any station used; of a month not estimated, every day
+            m = np.where(ok, np.where(np.isfinite(got["Mis"]), got["Mis"], 0.0), np.nan)
+            out["Mis"] = days_missing(m, plan)
+        if not companions:
+            return out
+        Pn, F = len(plan), value.shape[1]
+        used_m = got["used"]                                   # (months, features, n_use)
+        out["n"] = np.zeros((Pn, F), np.int32)
+        for key in ("km_near", "km_mean", "km_max"):
+            out[key] = np.full((Pn, F), np.nan)
+        used = np.full((Pn, F, IDS_MOST), -1, np.int32)
+        month_of = np.repeat(np.arange(used_m.shape[0]), used_m.shape[2])
+        for p in range(F):
+            if cancelled is not None and p % 200 == 0 and cancelled():
+                raise Cancelled()
+            idx, km = nb.idx[p], nb.km[p]
+            if not idx.size or not ok[:, p].any():
+                continue
+            flat = used_m[:, p, :].ravel()
+            good = (flat >= 0) & ok[month_of, p]
+            if not good.any():
+                continue
+            order = np.argsort(idx, kind="stable")
+            pos = order[np.searchsorted(idx[order], flat[good])]
+            in_month = np.zeros((used_m.shape[0], idx.size))
+            in_month[month_of[good], pos] = 1.0
+            per = (plan.matrix @ in_month) > 0                 # (periods, its neighbors nearest first)
+            cnt = per.sum(axis=1)
+            has = cnt > 0
+            kk = np.broadcast_to(km[None, :], per.shape)
+            out["n"][:, p] = cnt
+            out["km_near"][:, p] = np.where(has, np.where(per, kk, np.inf).min(axis=1), np.nan)
+            out["km_max"][:, p] = np.where(has, np.where(per, kk, -np.inf).max(axis=1), np.nan)
+            out["km_mean"][:, p] = np.where(has, (per * kk).sum(axis=1) / np.where(has, cnt, 1), np.nan)
+            for k in np.nonzero(has)[0]:
+                js = np.nonzero(per[k])[0][:IDS_MOST]
+                used[k, p, :js.size] = idx[js]
+        out["used"] = used[:, :, :max(1, min(IDS_MOST, int(out["n"].max()) if out["n"].size else 1))]
+        if "dz" in got:
+            d = np.where(ok, got["dz"], np.nan)
+            okd = np.isfinite(d)
+            den = plan.matrix @ okd.astype(float)
+            out["dz"] = np.where(den > 0, (plan.matrix @ np.where(okd, d, 0.0)) / np.where(den > 0, den, 1.0),
+                                 np.nan)
+        return out
 
     between = None                       # station to station, for the accuracy test and the rate they imply
     if estimating or accuracy:
@@ -1603,15 +1798,16 @@ def summarize(raw, stations, points=None, elements=None, summary=S_MONTH, first_
             lo, hi = 38 + 37.0 * k / len(cols), 38 + 37.0 * (k + 1) / len(cols)
             text = "Estimating {} at the points ({} of {})".format(col.name, k + 1, len(cols))
             step(lo, text)
-            got = spatial(col, nb, points.elev, ids,
-                          lambda p, n, lo=lo, hi=hi, text=text: step(lo + (hi - lo) * p / max(n, 1), text))
+            tick = (lambda p, n, lo=lo, hi=hi, text=text: step(lo + (hi - lo) * p / max(n, 1), text))
+            got = (spatial_months if months_first else spatial)(col, nb, points.elev, ids, tick)
             res.values[col.name] = got["value"]
             ex = res.extra[col.name] = {}
             for key in ("Mis", "MoMis"):
                 if key in got:
                     ex[key] = got[key]
-            ex["N"] = np.where(np.isfinite(got["value"]), got["n"], np.nan)
-            ex["kmNr"], ex["kmAv"], ex["kmMx"] = got["km_near"], got["km_mean"], got["km_max"]
+            if "n" in got:
+                ex["N"] = np.where(np.isfinite(got["value"]), got["n"], np.nan)
+                ex["kmNr"], ex["kmAv"], ex["kmMx"] = got["km_near"], got["km_mean"], got["km_max"]
             if "dz" in got:
                 ex["dz"] = got["dz"]
             if ids:
@@ -1628,12 +1824,28 @@ def summarize(raw, stations, points=None, elements=None, summary=S_MONTH, first_
             text = "Accuracy test: {} at every station from the others ({} of {})".format(
                 col.name, k + 1, len(testable))
             step(lo, text)
-            got = spatial(col, between, stations.elev, False,
-                          lambda p, n, lo=lo, hi=hi, text=text: step(lo + (hi - lo) * p / max(n, 1), text))
-            every_one, each = error_stats(got["value"], sv[col.name], col.direction)
+            tick = (lambda p, n, lo=lo, hi=hi, text=text: step(lo + (hi - lo) * p / max(n, 1), text))
+            if months_first:
+                # like with like: the estimate and the record of a period are made of the same months, those
+                # that the station has and that could be estimated from the others
+                own = own_months(col)
+                got = spatial_months(col, between, stations.elev, False, tick, like=own)
+                record = combine(np.where(np.isfinite(got["months"]), own, np.nan), plan, col.kind, True)[0]
+                every_one, each = error_stats(got["value"], record, col.direction)
+                lost = np.isfinite(sv[col.name]) & ~np.isfinite(got["value"])
+                every_one["not_est"], each["not_est"] = int(lost.sum()), lost.sum(axis=0)
+            else:
+                got = spatial(col, between, stations.elev, False, tick)
+                every_one, each = error_stats(got["value"], sv[col.name], col.direction)
             row = dict(every_one)
+            moved = bool(adjust and col.adjust)
+            recorded = np.isfinite(sv[col.name])
             row.update({"name": col.name, "label": col.label, "units": col.units, "direction": col.direction,
-                        "kind": col.kind, "wet_right": None, "pct_mae": None, "pct_bias": None})
+                        "kind": col.kind, "wet_right": None, "pct_mae": None, "pct_bias": None,
+                        # for what the run says of the test: was the column moved with elevation; how many
+                        # values the stations recorded; how many of them at stations that have no elevation
+                        "adjusted": moved, "recorded": int(recorded.sum()),
+                        "no_elev": int(recorded[:, ~np.isfinite(stations.elev)].sum()) if moved else 0})
             if col.kind == "sum" and row["n"] and row["mean"] and row["mean"] > 0:
                 row["pct_mae"] = 100.0 * row["mae"] / row["mean"]
                 row["pct_bias"] = 100.0 * row["bias"] / row["mean"]
@@ -1654,9 +1866,14 @@ def summarize(raw, stations, points=None, elements=None, summary=S_MONTH, first_
     if res.across_years:
         step(97, "Averaging across the years")
         for col in cols:
-            _groups, _members, got = across_the_years(res.values[col.name], plan, col.kind)
+            # with periods that lack months kept, a year that lacks months is averaged with the whole years:
+            # how many such years there are is said beside the average (yinc)
+            gone = res.extra.get(col.name, {}).get("MoMis") if (keep and not plan.identity) else None
+            _groups, _members, got = across_the_years(res.values[col.name], plan, col.kind, gone)
             res.values[col.name] = got["mean"]
             res.extra[col.name] = {"yn": got["yn"]}
+            if "yinc" in got:
+                res.extra[col.name]["yinc"] = got["yinc"]
             if not col.direction:
                 for key in YEAR_KEYS:
                     res.extra[col.name][key] = got[key]
@@ -2370,7 +2587,9 @@ def long_columns(result, dbf=False):
     across = result.across_years
     st = result.settings
     stations = result.estimated and st["station_columns"] and not across
-    nearest = st["n"] == 1
+    monthly = bool(getattr(result, "months_first", False))      # each month estimated first (summarize)
+    # month by month the nearest station that has a value can change, so there may be several
+    nearest = st["n"] == 1 and not monthly
     sids = result.sids
     where = "at the point" if result.estimated else "at the station"
     for col in result.cols:
@@ -2382,6 +2601,9 @@ def long_columns(result, dbf=False):
             else "", units_words(col))
         if across:
             what = "The mean, across the years, of: " + what
+        elif result.estimated and monthly:
+            what += (" Estimated at the point month by month, each month from the stations near the point that "
+                     "have it; the period is made of the months that could be estimated.")
         elif result.estimated:
             what += " Estimated from the stations near the point."
         out.append([col.name, "DOUBLE", column_alias(col), "", what,
@@ -2396,6 +2618,15 @@ def long_columns(result, dbf=False):
             out.append(["{}_yn".format(col.stem), "LONG", "{}: years averaged".format(col.name), "",
                         "{}: how many years have a value and were averaged.".format(col.name),
                         (lambda k, i, v=ex["yn"]: _whole(v[k, i]))])
+            if "yinc" in ex:
+                out.append(["{}_yinc".format(col.stem), "LONG",
+                            "{}: years averaged that lack months".format(col.name), "",
+                            "{}: how many of the years averaged lack one or more of their months{}. Such a year "
+                            "is summarized from the months it has, so its total is low and its mean leaves "
+                            "months out; with 0 here, every year averaged is whole.".format(
+                                col.name, " (months that could not be estimated at the point)"
+                                if result.estimated else ""),
+                            (lambda k, i, v=ex["yinc"]: _whole(v[k, i]))])
             continue
         if col.name in SHARED and any(c.name == SHARED[col.name] for c in result.cols):
             continue
@@ -2406,12 +2637,20 @@ def long_columns(result, dbf=False):
                         "The days of the period that have no value of {}{} {}{}".format(
                             col.count.element if col.count is not None else base,
                             ", or one that failed NOAA's checks," if result.table_step == DAILY else "",
-                            where, ": the most at any station used." if result.estimated else "."),
+                            where,
+                            ": in a month that was estimated, the most at any station used; of a month that could "
+                            "not be estimated, every day." if (result.estimated and monthly) else
+                            ": the most at any station used." if result.estimated else
+                            ". Every day of a month that has no row in the table of values is one of them."
+                            if not result.each_day and result.summary not in (S_EACH, S_MONTH) else "."),
                         (lambda k, i, v=ex["Mis"]: _whole(v[k, i]))])
         if "MoMis" in ex and not result.each_day:
             out.append([col.stem + "_MoMis", "LONG", "Months missing: {}".format(col.name), "",
-                        "How many months of the period have no value of {} (0: the period is complete){}".format(
-                            col.name, ": the most at any station used." if result.estimated else "."),
+                        "How many months of the period {} (0: the period is complete){}".format(
+                            "could not be estimated at the point, because no station within the distance has a "
+                            "value of {} for them".format(col.name) if (result.estimated and monthly) else
+                            "have no value of {}".format(col.name),
+                            "." if (monthly or not result.estimated) else ": the most at any station used."),
                         (lambda k, i, v=ex["MoMis"]: _whole(v[k, i]))])
         if not stations:
             continue
@@ -2427,13 +2666,19 @@ def long_columns(result, dbf=False):
                         (lambda k, i, v=ex["kmNr"]: _tidy(v[k, i], 3))])
         else:
             out.append([col.stem + "_N", "LONG", "Stations used: {}".format(col.name), "",
+                        "How many different stations the estimate of {} was made of, in all the months of the "
+                        "period: from month to month the stations that have a value can change.".format(col.name)
+                        if monthly else
                         "How many stations the estimate of {} was made of.".format(col.name),
                         (lambda k, i, v=ex["N"]: _whole(v[k, i]))])
             if used is not None:
                 out.append([col.stem + "_IDs", "TEXT", "IDs of the stations used: {}".format(col.name),
-                            st["n"] * (ID_LENGTH + 1) - 1,
-                            "The IDs of the stations the estimate of {} was made of, the nearest first, with commas "
-                            "between them.".format(col.name),
+                            used.shape[2] * (ID_LENGTH + 1) - 1,
+                            "The IDs of the stations the estimate of {} was made of{}, the nearest first, with "
+                            "commas between them{}.".format(
+                                col.name, " in any month of the period" if monthly else "",
+                                " (the nearest {} at most; the column ending in _N counts them all)".format(IDS_MOST)
+                                if monthly else ""),
                             (lambda k, i, u=used: ",".join(sids[j] for j in u[k, i] if j >= 0) or None)])
             for key, label, words in (("kmNr", "Nearest", "the nearest"), ("kmAv", "Mean", "the mean of the"),
                                       ("kmMx", "Farthest", "the farthest")):
@@ -2448,7 +2693,8 @@ def long_columns(result, dbf=False):
                 "{}: the elevation of the point minus that of the {}, in meters{}. Times the rate, it is how far "
                 "the temperature was moved.".format(
                     col.name, "station used" if nearest else "stations used",
-                    "" if nearest else " (their mean, weighted as the estimate is)"),
+                    "" if nearest else " (their mean, weighted as the estimate is; then the mean of the months)"
+                    if monthly else " (their mean, weighted as the estimate is)"),
                 (lambda k, i, v=ex["dz"]: _tidy(v[k, i], 1))])
     return out
 
@@ -2733,12 +2979,19 @@ def how_words(result):
     """How the numbers were made, as sentences."""
     st = result.settings
     cols = result.cols
+    # a column is named only in a table that has it: the table with a row for each feature has the values
+    # alone (the review of 24 December 2026)
+    long = getattr(result, "layout", L_LONG) == L_LONG
+    monthly = bool(getattr(result, "months_first", False))
+    other = " The table with a row for each feature and period has {}; this table format has not."
     out = []
     out.append("A value that is Null, an empty cell or -999 in the table of values is no value{}.".format(
         ", and so is a value that the row's QC_Flags says failed one of NOAA's checks"
         if result.table_step == DAILY else ""))
     if result.each_day:
-        out.append("Each row is a day of the table of values, as the station recorded it.")
+        out.append("Each row is a day: the day's values estimated at the point from what the stations near it "
+                   "recorded that day." if result.estimated else
+                   "Each row is a day of the table of values, as the station recorded it.")
     else:
         if result.table_step == DAILY:
             out.append(
@@ -2762,36 +3015,58 @@ def how_words(result):
             if any(c.kind == "dirof" for c in cols):
                 parts.append("the direction of a fastest wind is that of the month whose speed is the period's "
                              "highest")
-            out.append("A period longer than a month is made of its months, at each station: " + "; ".join(parts)
-                       + ".")
+            out.append("A period longer than a month is made of its months, {}: ".format(
+                "at each point" if (monthly and result.estimated) else "at each station") + "; ".join(parts) + ".")
         if result.summary not in (S_EACH, S_MONTH):
-            out.append("A period that lacks months is summarized from the months it has, and the columns whose "
-                       "names end in _MoMis say how many it lacks." if result.keep_incomplete else
-                       "A period has a value only when every one of its months has one, as a year of NOAA's is "
-                       "missing when any of its months is.")
+            if not result.keep_incomplete:
+                out.append("A period has a value only when every one of its months has one, as a year of NOAA's "
+                           "is missing when any of its months is.")
+            elif result.across_years:
+                out.append("A period that lacks months is summarized from the months it has, so a year that lacks "
+                           "months is averaged with the whole years: its total is low, and its mean leaves months "
+                           "out.{}".format(" The column whose name ends in _yinc says how many of the years "
+                                           "averaged are such years." if long else
+                                           other.format("a column, ending in _yinc, that says how many of the "
+                                                        "years averaged are such years")))
+            else:
+                out.append("A period that lacks months is summarized from the months it has.{}".format(
+                    " The columns whose names end in _MoMis say how many it lacks." if long else
+                    other.format("columns, ending in _MoMis, that say how many it lacks")))
     counts = [c for c in cols if c.count is not None]
     if counts:
         out.append(
             "A count of days ({}) is taken at each station, month by month. A month's count needs all but 5 of its "
-            "days{}, so a count can be low by the days that have no value: the column whose name ends in _Mis "
-            "gives them.".format(
+            "days{}, so a count can be low by the days that have no value{}".format(
                 "; ".join("{}: {}".format(c.name, c.count.words()) for c in counts),
                 " (for a temperature or a wind speed, also no more than 3 missing in a row)"
-                if any(W.element(c.count.element).family not in TOTAL_FAMILIES for c in counts) else ""))
+                if any(W.element(c.count.element).family not in TOTAL_FAMILIES for c in counts) else "",
+                "." if result.across_years else ": the column whose name ends in _Mis gives them." if long else
+                "." + other.format("a column, ending in _Mis, that gives them")))
+        if any(c.count.element == "WSFG" for c in counts) and result.table_step == DAILY:
+            out.append("A day of wind built from hourly reports that reported no gust is not a missing day, as it "
+                       "is none for the month's highest gust; it has no gust, so it is a day neither at or above "
+                       "nor at or below a value.")
     if result.estimated or result.accuracy is not None:
         lead = "The value at a point" if result.estimated else "In the accuracy test, the value at a station"
+        when = "month" if monthly else "day" if result.each_day else "period"
+        if monthly:
+            lead = ("Because periods that lack months are kept, each MONTH is estimated at the {0} first, and the "
+                    "{0}'s months are then made into the period: a period is made of the months that could be "
+                    "estimated, so a station that has 2 months of a year is never weighed against one that has "
+                    "12. A month's value at a {0}".format("point" if result.estimated else "station"))
         if st["n"] == 1:
-            out.append("{} is that of the nearest station that has a value for the period, no farther than {} km "
+            out.append("{} is that of the nearest station that has a value for the {}, no farther than {} km "
                        "away. Distances are on the WGS 84 ellipsoid. Where no station within that distance has a "
-                       "value there is none.".format(lead, _f(st["max_km"], 1).rstrip("0").rstrip(".")))
+                       "value there is none.".format(lead, when, _f(st["max_km"], 1).rstrip("0").rstrip(".")))
         else:
             out.append(
-                "{} is estimated from the nearest {} stations that have a value for the period, no farther than {} "
+                "{} is estimated from the nearest {} stations that have a value for the {}, no farther than {} "
                 "km away, each weighted by 1 / distance to the power {} (inverse distance weighting; with fewer "
                 "such stations, from those there are). Distances are on the WGS 84 ellipsoid. Where no station "
-                "within that distance has a value there is none. The values are combined in time at each station "
-                "first, and estimated in space afterward.".format(
-                    lead, st["n"], _f(st["max_km"], 1).rstrip("0").rstrip("."), "{:g}".format(st["power"])))
+                "within that distance has a value there is none.{}".format(
+                    lead, st["n"], when, _f(st["max_km"], 1).rstrip("0").rstrip("."), "{:g}".format(st["power"]),
+                    "" if (monthly or result.each_day) else
+                    " The values are combined in time at each station first, and estimated in space afterward."))
         temps = [c for c in cols if c.adjust]
         if temps and st["adjust"]:
             out.append(
@@ -2821,16 +3096,17 @@ def how_words(result):
     if result.across_years:
         out.append("Each average is that of the same period across the years, at each feature. The columns whose "
                    "names end in ylo, yhi and ysd are the feature's lowest value among those years, its highest, "
-                   "and the sample standard deviation of its yearly values (none for a single year); the column "
-                   "ending in yn says how many years have a value.")
+                   "and the sample standard deviation of its yearly values (none for a single year){}".format(
+                       "; the column ending in yn says how many years have a value." if long else
+                       "." + other.format("a column, ending in yn, that says how many years have a value")))
     return out
 
 
 def rate_words(result):
     """What rate of temperature with elevation the run's own stations imply, as a sentence; None when the
     run has no use for it."""
-    if not result.rates:
-        return None
+    if not result.rates or not any(c.adjust for c in result.cols):
+        return None                      # no temperature among the columns: the rate is nothing to this run
     st = result.settings
     hi, lo = result.rates.get("TMAX", (None, 0)), result.rates.get("TMIN", (None, 0))
     km = _f(st["max_km"], 1).rstrip("0").rstrip(".")
@@ -2862,14 +3138,25 @@ def accuracy_lines(result):
     km = _f(result.settings["max_km"], 1).rstrip("0").rstrip(".")
     out = ["Accuracy test (leave-one-out cross-validation): each station was estimated from the OTHER stations "
            "with the settings of this run, period by period, and the estimate compared with what the station "
-           "recorded. An error is the estimate minus the record. The mean absolute error is the mean size of the "
+           "recorded.{} An error is the estimate minus the record. The mean absolute error is the mean size of the "
            "errors; the bias is their mean with their signs (above 0: the estimates run high); the root mean "
-           "squared error counts a large miss for more."]
+           "squared error counts a large miss for more.".format(
+               " With periods that lack months kept, each month is estimated first, and a period's estimate and "
+               "its record are both made of the months that the station has and that could be estimated."
+               if getattr(result, "months_first", False) else "")]
     for r in acc.rows:
         head = "{} ({}{})".format(r["name"], r["label"], ", " + r["units"] if r["units"] else "")
+        moved = bool(r.get("adjusted"))                  # only a temperature moved with elevation needs them
+        no_elev = int(r.get("no_elev") or 0)
         if not r["n"]:
-            out.append("{}: no station could be tested: none has another station with a value within {} km{}."
-                       .format(head, km, ", with elevations" if result.settings["adjust"] else ""))
+            if not r.get("recorded", 1):
+                out.append("{}: nothing to test: no station has a value of it for a period of this run.".format(head))
+            elif moved and no_elev >= r["not_est"]:
+                out.append("{}: no station could be tested: the stations that have a value have no elevation, so "
+                           "nothing can be moved to them.".format(head))
+            else:
+                out.append("{}: no station could be tested: none has another station with a value{} within {} km."
+                           .format(head, " and an elevation" if moved else "", km))
             continue
         if r["direction"]:
             text = ("{}: {} value(s) at {} station(s); mean absolute difference {} degrees (the smaller angle "
@@ -2884,8 +3171,15 @@ def accuracy_lines(result):
         if r["wet_right"] is not None:
             text += "; wet or dry was right on {}% of the days".format(_f(r["wet_right"], 1))
         if r["not_est"]:
-            text += "; {} recorded value(s) could not be estimated (no other station with a value within {} km)".format(
-                n0(r["not_est"]), km)
+            lost, far = int(r["not_est"]), "no other station with a value{} within {} km".format(
+                " and an elevation" if moved else "", km)
+            if moved and no_elev >= lost:
+                why = "at station(s) that have no elevation, so nothing can be moved to them"
+            elif moved and no_elev:
+                why = "{} at station(s) that have no elevation; {} with {}".format(n0(no_elev), n0(lost - no_elev), far)
+            else:
+                why = far
+            text += "; {} recorded value(s) could not be estimated ({})".format(n0(lost), why)
         out.append(text + ".")
     return out
 
@@ -3185,7 +3479,7 @@ def _run(stations, values_table, out_table, in_points=None, id_field=None, eleme
         raise StationSummaryError(why)
     out_table = str(out_table).strip().strip("'\"").rstrip("\\/")
     out_accuracy = str(out_accuracy).strip().strip("'\"").rstrip("\\/") if out_accuracy else None
-    why = count_names_problem(day_counts, out_table, layout)
+    why = count_names_problem(day_counts, out_table, layout, id_field if in_points else None)
     if why:
         raise StationSummaryError(why)
     if out_accuracy:
@@ -3196,8 +3490,8 @@ def _run(stations, values_table, out_table, in_points=None, id_field=None, eleme
             raise StationSummaryError("The table of the accuracy test needs a name of its own: it is the same as "
                                       "the table of values to write.")
     estimating = bool(in_points)
-    check_settings(method, n_stations, max_km, power, adjust, rate_max, rate_min)
     asked = bool(adjust) and (estimating or bool(out_accuracy))
+    check_settings(method, n_stations, max_km, power, asked, rate_max, rate_min, estimating or bool(out_accuracy))
     dbf = _mh.is_dbf_table(str(out_table))
 
     step(0, "Reading the station points")
@@ -3291,12 +3585,15 @@ def _run(stations, values_table, out_table, in_points=None, id_field=None, eleme
             except P.PrismError as e:
                 raise StationSummaryError(str(e))
 
-    def precheck(n_columns, plan):
-        # before the long work: a table with a row for each feature that would have too many columns
+    def precheck(columns, plan):
+        # before the long work: a table with a row for each feature that would have too many columns. The
+        # columns are counted as table_plan makes them: one for each column of values and period, and across
+        # the years three more (lowest year, highest year, standard deviation) for all but a direction.
         if layout != L_WIDE:
             return
         periods = len(set((p.order, p.group) for p in plan.periods)) if across_years else len(plan)
-        need = 2 + n_columns * periods * (4 if across_years else 1)
+        each = sum((1 if (c.direction or not across_years) else 1 + len(YEAR_KEYS)) for c in columns)
+        need = (1 + (1 if (estimating and id_field) else 0)) + each * periods
         if need > (DBF_FIELDS if dbf else GDB_FIELDS) - 1:
             raise StationSummaryError(too_wide(need, dbf, layout))
 
@@ -3305,6 +3602,7 @@ def _run(stations, values_table, out_table, in_points=None, id_field=None, eleme
                        rate_max, rate_min, station_columns, True if out_accuracy else None, say, warn, step,
                        cancelled, precheck)
     result.how_elevation = how_elev
+    result.layout = layout
     if result.left_out:
         warn("{} period(s) lack some of their {} in the table's dates and were left out: {}. Check \"Keep periods "
              "that lack some of their months\" to have them.".format(
@@ -3337,9 +3635,51 @@ def _run(stations, values_table, out_table, in_points=None, id_field=None, eleme
              else [(sid,) for sid in st.sids])
     table, written, dbf, fields = write_table(result, heads, out_table, layout, in_points, id_field, messages,
                                               cancelled)
+    try:
+        return _after_table(result, table, written, dbf, fields, layout, estimating, points, st, silent, words,
+                            values_table, out_accuracy, messages, cancelled, say, warn)
+    except BaseException:
+        # a run that is cancelled or fails after its table is written leaves no table behind (Jeff's rule; the
+        # review of 24 December 2026: cancelled while the table of the accuracy test was written, the run said
+        # "No table was written" and left this one)
+        _remove_table(table)
+        if getattr(result, "accuracy_table", None):
+            _remove_table(result.accuracy_table)
+        raise
+
+
+def _remove_table(path):
+    """Removes a table this run wrote, and its metadata file beside it. Never raises."""
+    try:
+        import arcpy
+
+        if arcpy.Exists(path):
+            arcpy.management.Delete(path)
+    except Exception:                                            # noqa: BLE001
+        pass
+    for extra in ("", ".xml"):
+        try:
+            if os.path.isfile(str(path) + extra):
+                os.remove(str(path) + extra)
+        except Exception:                                        # noqa: BLE001
+            pass
+
+
+def _after_table(result, table, written, dbf, fields, layout, estimating, points, st, silent, words, values_table,
+                 out_accuracy, messages, cancelled, say, warn):
+    """What a run says and does once its table is written: its messages, the table's metadata, the table of
+    the accuracy test, the charts. Returns the Result."""
+    import mahalanobis as _mh
+
     if getattr(result, "id_renamed", None):
         say("The field {} is named {} in the table, because the table has a column of its own named {}.".format(
             result.id_renamed[0], result.id_renamed[1], result.id_renamed[0]))
+    counted = [c for c in result.cols if c.count is not None]
+    if dbf and layout == L_WIDE and counted:
+        # the names the user gave are no columns of this table: say which column is which
+        say("A dBASE table keeps ten letters of a column's name, so in this table format the counts of days are "
+            "named for their order, with the period after: {}.".format(
+                "; ".join("{} is {} ({})".format(c.stem, c.name, c.count.words()) for c in counted)))
     for line in how_words(result):
         say(line)
     line = rate_words(result)
@@ -3366,6 +3706,20 @@ def _run(stations, values_table, out_table, in_points=None, id_field=None, eleme
         say("{} more period(s) of the dates have no value of any element chosen at any {}{}, so {}: {}.".format(
             n0(len(empty)), whom, "" if result.each_day else " (a month with too many days missing has no value)",
             "they have no row" if layout == L_LONG else "their columns are empty", _some(empty, 6)))
+    elif empty:
+        # nothing at all: a table with no rows is no success to pass over in silence (the review of 24 December
+        # 2026: the whole span of dates, cut short by the table's last day, wrote 0 rows without a word)
+        longer = not result.each_day and result.summary not in (S_EACH, S_MONTH)
+        warn("The table has no {}: {} of any element chosen at any {}.{}".format(
+            "rows" if layout == L_LONG else "values",
+            "the period of the dates ({}) has no value".format(empty[0]) if len(empty) == 1 else
+            "none of the {} periods of the dates ({}) has a value".format(n0(len(empty)), _some(empty, 6)), whom,
+            " A period longer than a month has a value only where every one of its months has one, and a month "
+            "only when few enough of its days are missing: the month that the table's last day cuts short is "
+            "often the one that fails. Check \"Keep periods that lack some of their months\" to summarize the "
+            "months there are, or give a last day that ends a whole month."
+            if (longer and not result.keep_incomplete) else
+            "" if result.each_day else " A month has a value only when few enough of its days are missing."))
     if layout == L_LONG and written < result.n_features * n_filled:
         say("A {} has a row for a period only when it has a value of at least one element for it.".format(whom))
     if not estimating and not has.all():
@@ -3376,6 +3730,20 @@ def _run(stations, values_table, out_table, in_points=None, id_field=None, eleme
                 .format(n0(len(none)), "" if result.each_day else " in any period (a month with too many days "
                         "missing has no value)", "so they have no row" if layout == L_LONG else
                         "so their rows are empty", _some(none)))
+    if estimating and n_filled and not has.all():
+        # a point that has stations near it and still no value is named too (the review of 24 December 2026:
+        # 76 of 85 points had no row for an element that few stations record, and nothing said which)
+        far = set(result.no_station)
+        none = [points.oids[p] for p in range(result.n_features) if not has[p] and p not in far]
+        if none:
+            warn("{} point(s) have a station within {} km and still no value of any element chosen, in any "
+                 "period, so {}: object ID(s) {}. No station within that distance has a value of these elements"
+                 "{}{}.".format(
+                     n0(len(none)), "{:g}".format(result.settings["max_km"]),
+                     "they have no row" if layout == L_LONG else "their rows are empty", _some(none),
+                     "" if result.each_day else " for a period",
+                     ", or the point has no elevation, which an adjusted temperature needs"
+                     if result.no_elevation else ""))
     if _mh.index_sentence(result.indexed):
         say(_mh.index_sentence(result.indexed))
     if result.not_indexed:

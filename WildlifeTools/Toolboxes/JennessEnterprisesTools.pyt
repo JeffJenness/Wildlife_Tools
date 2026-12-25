@@ -23035,12 +23035,25 @@ class SummarizeWeatherStationData(object):
 
     @staticmethod
     def _count_rows(P):
-        """The rows of the counts of days, each of four cells."""
+        """The rows of the counts of days, each of four cells. A row
+        whose value was left empty keeps None there: ArcGIS hands an
+        empty number of the list over as 0, so the list's text is read
+        as well, where an empty cell is still '#' (the review of 24
+        December 2026: a count given no value was taken at 0)."""
         try:
             rows = P["day_counts"].value or []
         except Exception:
             rows = []
         rows = [(list(r) + [None] * 4)[:4] for r in rows]
+        try:
+            as_text = weather_station_summary._count_rows(
+                P["day_counts"].valueAsText or "")
+        except Exception:
+            as_text = []
+        if len(as_text) == len(rows):
+            for r, t in zip(rows, as_text):
+                if str(t[2] or "").strip().strip("'\"") in ("", "#"):
+                    r[2] = None
         return [r for r in rows
                 if any(c not in (None, "", "#") for c in r)]
 
@@ -23158,7 +23171,12 @@ class SummarizeWeatherStationData(object):
                 _resolve_raster_path(P["elevation_raster"]))
         # the units are asked for only of a source that does not say them
         P["elevation_units"].enabled = bool(src) and stated is not True
-        P["station_columns"].enabled = pts and layout == X.L_LONG
+        # the columns that describe the stations used go with a period of
+        # one year; an average across the years has none (the stations can
+        # differ from year to year)
+        across = bool(P["across_years"].value) and summary != X.S_ALL
+        P["station_columns"].enabled = (pts and layout == X.L_LONG
+                                        and not across)
         P["open_chart"].enabled = (layout == X.L_LONG
                                    and summary != X.S_ALL)
         outp = P["out_table"]
@@ -23255,7 +23273,9 @@ class SummarizeWeatherStationData(object):
                 # the whole of it in a geodatabase or a .csv
                 why = X.count_names_problem(
                     rows, P["out_table"].valueAsText,
-                    P["layout"].valueAsText or X.L_LONG)
+                    P["layout"].valueAsText or X.L_LONG,
+                    (P["id_field"].valueAsText or None)
+                    if P["in_points"].valueAsText else None)
                 if why:
                     P["day_counts"].setErrorMessage(why)
             except X.StationSummaryError as e:

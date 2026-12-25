@@ -401,6 +401,40 @@ check("count of days: a name may have 64 characters",
       == ["Days_TMAX_GTE_32_2", "A" * 64])
 raises("count of days refused: a name of 65 characters", X.StationSummaryError,
        lambda: X.parse_day_counts([["TMAX", "at or above", 1, "A" * 65]], {"TMAX"}), "64 characters at most (10 in a dBASE")
+# THE REVIEW OF 24 DECEMBER 2026. A count cannot have the name of one of the table's own columns (a count named
+# Year became Year_1 without a word), nor of a column that goes with an element or a count; and a count with no
+# value is refused, not taken at 0.
+for spec, has in (([["TMAX", "at or above", 1, "Year"]], "one of the table's own columns"),
+                  ([["TMAX", "at or above", 1, "station_id"]], "one of the table's own columns"),
+                  ([["TMAX", "at or above", 1, "N_Years"]], "one of the table's own columns"),
+                  ([["TMAX", "at or above", 1, "TMAX_N"]], "a column that goes with TMAX"),
+                  ([["TMAX", "at or above", 1, "prcp_momis"]], "a column that goes with prcp"),
+                  ([["TMAX", "at or above", 1, "D1_Mis"]], "a column that goes with D1"),
+                  ([["TMAX", "at or above", None, "x"]], "give the value"),
+                  ([["TMAX", "at or above", "#", "x"]], "give the value"),
+                  ("TMIN 'at or below' # x", "give the value that a day's TMIN is compared with")):
+    raises("count of days refused: %s" % has, X.StationSummaryError,
+           lambda spec=spec: X.parse_day_counts(spec, {"TMAX", "PRCP", "AWDR", "TMIN"}), has)
+check("count of days: names that only look like the table's are taken",
+      [d.name for d in X.parse_day_counts([["TMAX", "at or above", 1, "Frost_N"], ["TMAX", "at or above", 2, "Yearly"],
+                                           ["TMAX", "at or above", 3, "Days_Mis"], ["TMAX", "at or above", 0, "Zero"]],
+                                          {"TMAX"})] == ["Frost_N", "Yearly", "Days_Mis", "Zero"]
+      and X.reserved_name("Days_1") is None and X.reserved_name("EMXT_yinc") is not None)
+# a day of wind built from hourly reports with no gust is no missing day for a count of days of gusts, as it is
+# none for the month's highest gust (a month had its highest gust, and no count of its days of gusts)
+rq, rl = X.raw_from_rows(X.DAILY, ["Q"], quiet_rows), X.raw_from_rows(X.DAILY, ["Q"], loud_rows)
+dq = X.parse_day_counts([["WSFG", "at or above", 5, "Gusty"]], set(rq.codes))[0]
+dl = X.parse_day_counts([["WSFG", "at or above", 5, "Gusty"]], set(rl.codes))[0]
+dq.prepare(rq, mq.dates)
+dl.prepare(rl, ml.dates)
+dqb = X.parse_day_counts([["WSFG", "at or below", 50, "Calm"]], set(rq.codes))[0]
+dqb.prepare(rq, mq.dates)
+check("count of days of gusts: the 15 days built from hours that have wind and no gust are not missing, so the "
+      "month has its count as it has its highest gust (15 days at or above 5, none missing); such a day has no "
+      "gust, so it is not a day at or below a value either; a GHCN-Daily day with no gust is missing, and that "
+      "month has no count",
+      dq.counts()[0, 0] == 15 and dq.missing[0, 0] == 0 and dqb.counts()[0, 0] == 15
+      and np.isnan(dl.counts()[0, 0]) and dl.missing[0, 0] == 15, (dq.counts(), dq.missing, dl.counts(), dl.missing))
 
 
 # ===========================================================================================================
@@ -647,10 +681,13 @@ w = []
 res_x = X.summarize(RAW, ST, summary=X.S_YEAR, elements=["TMAX", "EVAP", "FMTM"], warn=w.append)
 check("an element the table has no value of is named, not refused", res_x.absent == ["EVAP", "FMTM"]
       and [c.name for c in res_x.cols] == ["TMAX", "EMXT"])
+# the settings of an estimate are looked at where something is estimated (here: the accuracy test)
+EST = dict(accuracy=True, max_km=KM, elements=["PRCP"])
 for kw, has in ((dict(elements=["BOGUS"]), "not an element"), (dict(elements=["EVAP"]), "holds no value"),
-                (dict(summary="Each fortnight"), "not one of the ways"), (dict(n_stations=0), "from 1 to 20"),
-                (dict(n_stations=21), "from 1 to 20"), (dict(max_km=0), "more than 0"),
-                (dict(power=9), "power of the distance"), (dict(method="Kriging"), "ways to estimate"),
+                (dict(summary="Each fortnight"), "not one of the ways"), (dict(EST, n_stations=0), "from 1 to 20"),
+                (dict(EST, n_stations=21), "from 1 to 20"), (dict(EST, max_km=0), "more than 0"),
+                (dict(EST, power=9), "power of the distance"), (dict(EST, method="Kriging"), "ways to estimate"),
+                (dict(EST, adjust=True, rate_max=30, elements=["TMAX"]), "between -20 and 20"),
                 (dict(summary=X.S_EACH, day_counts=[["TMAX", "at or above", 30]]), "a month or longer"),
                 (dict(date_from=D(2030, 1, 1)), "holds no value of these stations")):
     raises("summarize refused: %s" % has, X.StationSummaryError,
@@ -659,6 +696,45 @@ for kw, has in ((dict(elements=["BOGUS"]), "not an element"), (dict(elements=["E
            has)
 raises("counts of days from a table of months are refused", X.StationSummaryError,
        lambda: X.summarize(RAW_M, ST, summary=X.S_YEAR, day_counts=[["TMAX", "at or above", 30]]), "table of days")
+# THE REVIEW OF 24 DECEMBER 2026 (two independent reviews of the tool; every fault they found has a test here or
+# below). A setting is looked at only where the run uses it, as the dialog shows it only there.
+free = X.summarize(RAW, ST, summary=X.S_YEAR, elements=["PRCP"], n_stations=0, power=9, max_km=0, method="Kriging",
+                   rate_max=99)
+check("the stations themselves, nothing estimated: the settings of an estimate are not looked at",
+      not free.estimated and free.accuracy is None and np.array_equal(free.values["PRCP"], res_d.values["PRCP"],
+                                                                      equal_nan=True))
+near_ = X.summarize(RAW, ST, PO, summary=X.S_YEAR, max_km=KM, method=X.M_NEAREST, elements=["PRCP"], n_stations=99,
+                    power=9, rate_max=99)
+check("the nearest station alone: neither the number of stations nor the power is looked at; nor the rates with "
+      "nothing adjusted", near_.settings["n"] == 1 and near_.settings["power"] == X.DEFAULT_POWER
+      and np.isfinite(near_.values["PRCP"][1, 0]))
+check("check_settings: what it gives back", X.check_settings(X.M_WEIGHTED, 3, 40, 1.5, True, 6, 2) == (3, 40.0, 1.5, 6.0, 2.0)
+      and X.check_settings("x", "y", "z", "w", True, "a", "b", used=False)
+      == (X.DEFAULT_N, X.DEFAULT_KM, X.DEFAULT_POWER, X.RATE_MAX, X.RATE_MIN))
+
+# the days of a period with no value: every day of a month that has no number counts (a year kept with 4 of its
+# months said 2 days missing where 247 were)
+gap = X.raw_from_rows(X.MONTHLY, ["A", "B", "C"], [
+    ("A", D(2021, 1, 1), {"PRCP": 5.0, "PRCP_Mis": 1.0}, False), ("A", D(2021, 2, 1), {"PRCP": 5.0, "PRCP_Mis": 0.0}, False),
+    ("A", D(2021, 3, 1), {"PRCP_Mis": 9.0}, False), ("A", D(2021, 12, 1), {"PRCP": 1.0, "PRCP_Mis": 2.0}, False),
+    ("B", D(2021, 6, 1), {"PRCP": 1.0, "PRCP_Mis": 0.0}, False)] + [
+    ("C", D(2021, m, 1), {"PRCP": 1.0, "PRCP_Mis": 0.0}, False) for m in range(1, 13)])
+plg = X.plan_periods(gap.dates, X.MONTHLY, X.S_YEAR)
+dm = X.days_missing(gap.values["PRCP_Mis"], plg)
+check("days missing of a period: the period's days less the days that have a value (A: 365 - 30 - 28 - 22 - 29 = "
+      "256, of which 12 are in months that have a row); a whole year has none; the old sum gave 12",
+      dm.shape == (1, 3) and dm[0, 0] == 365 - (31 - 1) - 28 - (31 - 9) - (31 - 2) == 256 and dm[0, 1] == 365 - 30
+      and dm[0, 2] == 0 and X.sum_present(gap.values["PRCP_Mis"], plg)[0, 0] == 12, dm)
+plg2 = X.plan_periods(gap.dates[:6], X.MONTHLY, X.S_YEAR)                # the dates hold January to June only
+check("days missing of a period that the dates cut short: the months outside the dates have no value either",
+      X.days_missing(gap.values["PRCP_Mis"][:6], plg2)[0, 2] == 365 - 181
+      and np.isnan(X.days_missing(np.full((6, 1), np.nan), plg2)[0, 0])
+      and np.array_equal(X.days_missing(MON.values["TMAX_Mis"], ident), MON.values["TMAX_Mis"], equal_nan=True))
+kept_g = X.summarize(gap, X.Stations(["A", "B", "C"], [0.0, 0.1, 0.2], [0.0, 0.0, 0.0]), summary=X.S_YEAR,
+                     keep_incomplete=True)
+check("a year kept though it lacks months: its days missing and its months missing tell the same story",
+      kept_g.extra["PRCP"]["Mis"][0, 0] == 256 and kept_g.extra["PRCP"]["MoMis"][0, 0] == 9
+      and kept_g.values["PRCP"][0, 0] == 11.0 and kept_g.extra["PRCP"]["Mis"][0, 2] == 0)
 
 # --- at points
 COUNTS = [["TMAX", "at or above", 25, "Hot"], ["TMIN", "at or below", 0, ""], ["PRCP", "at or above", 5, "Wet"]]
@@ -752,6 +828,254 @@ for p in (0, 1):
             bad.append((p, k, res_ed.values["PRCP"][k, p], want))
 check("each day at points: precipitation wet or dry first; 30 days of June 2019", not bad and len(res_ed.rows) == 30
       and (res_ed.values["PRCP"][:, 0] == 0).any() and res_ed.accuracy.rows[1]["wet_right"] is not None, bad[:3])
+
+# --- PERIODS THAT LACK MONTHS KEPT, AT POINTS: MONTHS FIRST (Jeff, 24 December 2026: "If estimating each month at
+#     the point first is better, what would that mean?  If it is an objectively better choice, make that change").
+#     Each month is estimated at the point from the stations that have it, and the point's months are made into
+#     the period. Stations first, a station's year of 2 months was weighed against another's of 12.
+res_kp = X.summarize(RAW, ST, PO, summary=X.S_YEAR, max_km=KM, adjust=True, keep_incomplete=True, day_counts=COUNTS)
+check("months first: only where periods that lack months are kept and something is estimated, for periods longer "
+      "than a month", res_kp.months_first and not res_p.months_first and not res_k.months_first
+      and not X.summarize(RAW, ST, PO, summary=X.S_MONTH, max_km=KM, keep_incomplete=True, elements=["PRCP"],
+                          accuracy=False).months_first)
+DIMS = np.array([(X._next_month(m) - m).days for m in MON.dates], float)
+
+
+def of_months(kind, vals, wts):
+    """A period of the months there are, by hand."""
+    if kind == "sum":
+        return sum(vals)
+    if kind == "highest":
+        return max(vals)
+    if kind == "lowest":
+        return min(vals)
+    if kind == "vector":
+        e = sum(w_ * math.sin(math.radians(v_)) for v_, w_ in zip(vals, wts))
+        n_ = sum(w_ * math.cos(math.radians(v_)) for v_, w_ in zip(vals, wts))
+        return math.degrees(math.atan2(e, n_)) % 360.0
+    return sum(v_ * w_ for v_, w_ in zip(vals, wts)) / sum(wts)
+
+
+bad = []
+n_kept = 0
+for c in res_kp.cols:
+    if c.count is not None:
+        continue
+    rate = {"max": 7.0, "min": 3.0, "avg": 5.0}.get(c.adjust)
+    arr = MON.values[c.name]
+    mis_m = MON.values.get(c.mis) if c.mis else None
+    ex = res_kp.extra[c.name]
+    for p in range(5):
+        for k in range(3):
+            vals, wts, used_all, days_with = [], [], {}, 0.0
+            for m in range(12 * k, 12 * k + 12):
+                v, use = plain(arr[m], NB.idx[p], NB.km[p], 5, 2.0, rate=rate, zp=PTS[p][3], direction=c.direction)
+                if v is None:
+                    continue
+                vals.append(v)
+                wts.append(DIMS[m])
+                used_all.update({j: km for j, km, _v in use})
+                if mis_m is not None:
+                    days_with += DIMS[m] - max(mis_m[m, j] for j, _km, _v in use)
+            mine = res_kp.values[c.name][k, p]
+            if not vals:
+                if mine == mine:
+                    bad.append((c.name, p, k, mine, None))
+                continue
+            n_kept += 1
+            want = of_months(c.kind, vals, wts)
+            if not near(mine, want, 1e-7):
+                bad.append((c.name, p, k, mine, want))
+            order = sorted(used_all, key=used_all.get)
+            if (ex["MoMis"][k, p] != 12 - len(vals) or ex["N"][k, p] != len(order)
+                    or [j for j in res_kp.used[c.name][k, p] if j >= 0] != order
+                    or not near(ex["kmNr"][k, p], min(used_all.values()), 1e-9)
+                    or not near(ex["kmMx"][k, p], max(used_all.values()), 1e-9)
+                    or not near(ex["kmAv"][k, p], sum(used_all.values()) / len(order), 1e-9)):
+                bad.append((c.name, p, k, "stations", ex["MoMis"][k, p], ex["N"][k, p], order))
+            if mis_m is not None and "Mis" in ex and not near(ex["Mis"][k, p], (366 if k == 2 else 365) - days_with,
+                                                              1e-9):
+                bad.append((c.name, p, k, "days missing", ex["Mis"][k, p], (366 if k == 2 else 365) - days_with))
+check("months first, at points: every column is a plain loop's over the months (each month from the nearest 5 "
+      "stations that have it, moved by the rate; the year from the months estimated); the months that could not "
+      "be estimated, the different stations used in any month (counted, named nearest first, their distances) "
+      "and the days missing (%d point-years)" % n_kept, not bad and n_kept > 100, bad[:4])
+check("months first: more than five different stations can serve a year, and a year at a point is whole though "
+      "a station near it lacks a month", (res_kp.extra["PRCP"]["N"] > 5).any()
+      and res_kp.extra["TMAX"]["MoMis"][1, 0] == 0 and res_kp.used["PRCP"].shape[2] > 5
+      and res_kp.used["PRCP"].shape[2] <= X.IDS_MOST, res_kp.used["PRCP"].shape)
+bad = []
+for name, code, test, rate in (("Hot", "TMAX", lambda v: v >= 25, 7.0), ("Wet", "PRCP", lambda v: v >= 5, None)):
+    for p in (0, 1, 4):
+        zp = PTS[p][3]
+        per_month = np.full((36, N_ST), np.nan)
+        for j in range(N_ST):
+            if rate is not None and ELEV_GIVEN[j] is None:
+                continue
+            shift = -(rate / 1000.0) * (zp - ELEV_GIVEN[j]) if rate is not None else 0.0
+            for mi, first in enumerate(MONTHS):
+                n_days = (X._next_month(first) - first).days
+                vals = [DAY_ROWS.get((SIDS[j], first + datetime.timedelta(days=i)), ({}, set(), False))
+                        for i in range(n_days)]
+                vals = [None if (code not in v[0] or code in v[1]) else v[0][code] for v in vals]
+                miss = [v is None for v in vals]
+                run = best = 0
+                for f in miss:
+                    run = run + 1 if f else 0
+                    best = max(best, run)
+                if sum(miss) > 5 or (code != "PRCP" and best > 3) or all(miss):
+                    continue
+                per_month[mi, j] = sum(1 for v in vals if v is not None and test(v + shift))
+        for k in range(3):
+            ests = [plain(per_month[m], NB.idx[p], NB.km[p], 5, 2.0)[0] for m in range(12 * k, 12 * k + 12)]
+            ests = [e for e in ests if e is not None]
+            mine = res_kp.values[name][k, p]
+            if not near(None if mine != mine else mine, sum(ests) if ests else None, 1e-7) or (
+                    ests and res_kp.extra[name]["MoMis"][k, p] != 12 - len(ests)):
+                bad.append((name, p, k, mine, sum(ests) if ests else None))
+check("months first, counts of days at points: each station's days moved to the point's elevation and counted "
+      "there month by month, each month's counts weighted, and the months added up (plain loops over the days)",
+      not bad, bad[:4])
+two_st = X.Stations(["A", "B"], [0.0, 0.2], [0.0, 0.0])
+pt_mid = X.Points([1], [0.1], [0.0])
+raw2 = X.raw_from_rows(X.MONTHLY, ["A", "B"], [("A", D(2021, m, 1), {"PRCP": 10.0, "PRCP_Mis": 0.0}, False)
+                                              for m in range(1, 13)] + [
+    ("B", D(2021, m, 1), {"PRCP": 10.0, "PRCP_Mis": 0.0}, False) for m in (1, 2)])
+kept2 = X.summarize(raw2, two_st, pt_mid, summary=X.S_YEAR, keep_incomplete=True, accuracy=False)
+whole2 = X.summarize(raw2, two_st, pt_mid, summary=X.S_YEAR, accuracy=False)
+check("months first, the case that prompted it: a station with 12 months of 10 mm and one with 2, as far from "
+      "the point, make a year of 120 mm (stations first they made 70: half of 120 and half of 20); it is whole, "
+      "of 2 stations; and it is what the whole-year station alone gives when nothing is kept",
+      near(kept2.values["PRCP"][0, 0], 120.0, 1e-9) and near(whole2.values["PRCP"][0, 0], 120.0, 1e-9)
+      and kept2.extra["PRCP"]["MoMis"][0, 0] == 0 and kept2.extra["PRCP"]["N"][0, 0] == 2
+      and whole2.extra["PRCP"]["N"][0, 0] == 1 and kept2.used["PRCP"].shape == (1, 1, 2)
+      and kept2.extra["PRCP"]["Mis"][0, 0] == 0, (kept2.values["PRCP"], kept2.extra["PRCP"]))
+raw3 = X.raw_from_rows(X.MONTHLY, ["A", "B"], [("A", D(2021, m, 1), {"PRCP": 10.0, "PRCP_Mis": 0.0}, False)
+                                              for m in range(1, 7)] + [
+    ("B", D(2021, m, 1), {"PRCP": 4.0, "PRCP_Mis": 1.0}, False) for m in (5, 6, 7)])
+kept3 = X.summarize(raw3, two_st, pt_mid, summary=X.S_YEAR, keep_incomplete=True, accuracy=False)
+check("months first: a year at a point of the 7 months that could be estimated (4 of 10, 2 of 7, 1 of 4: 58 mm), "
+      "with the 5 it lacks counted, and its days missing: 2 in the months estimated with the second station, and "
+      "every day of the months not estimated",
+      near(kept3.values["PRCP"][0, 0], 58.0, 1e-9) and kept3.extra["PRCP"]["MoMis"][0, 0] == 5
+      and kept3.extra["PRCP"]["Mis"][0, 0] == 3 + (365 - 212), (kept3.values["PRCP"], kept3.extra["PRCP"]))
+acc_k = res_kp.accuracy
+bad = []
+for name in ("TMAX", "EMXT", "PRCP", "AWDR"):
+    c = next(c_ for c_ in res_kp.cols if c_.name == name)
+    rate = {"max": 7.0, "min": 3.0, "avg": 5.0}.get(c.adjust)
+    arr = MON.values[name]
+    errs, lost = [], 0
+    for j in range(N_ST):
+        for k in range(3):
+            months_k = range(12 * k, 12 * k + 12)
+            if not any(arr[m, j] == arr[m, j] for m in months_k):
+                continue                                       # the station has no value of the year
+            est_m, own_m, wts = [], [], []
+            for m in months_k:
+                if arr[m, j] != arr[m, j]:
+                    continue
+                e = plain(arr[m], BETWEEN.idx[j], BETWEEN.km[j], 5, 2.0, rate=rate, zp=ELEV_GIVEN[j],
+                          direction=c.direction)[0]
+                if e is None:
+                    continue
+                est_m.append(e)
+                own_m.append(arr[m, j])
+                wts.append(DIMS[m])
+            if not est_m:
+                lost += 1
+                continue
+            e = of_months(c.kind, est_m, wts) - of_months(c.kind, own_m, wts)
+            if c.direction:
+                e = abs(e) % 360.0
+                e = 360.0 - e if e > 180 else e
+            errs.append(e)
+    row = next(r_ for r_ in acc_k.rows if r_["name"] == name)
+    want = (len(errs), np.mean(np.abs(errs)), math.sqrt(np.mean(np.square(errs))), lost)
+    if not (row["n"] == want[0] and near(row["mae"], want[1], 1e-7) and near(row["rmse"], want[2], 1e-7)
+            and row["not_est"] == want[3]):
+        bad.append((name, (row["n"], row["mae"], row["rmse"], row["not_est"]), want))
+check("months first, the accuracy test: each station's months from the others, and its year's estimate and "
+      "record both made of the months that the station has and that could be estimated (plain loops)",
+      not bad and "each month is estimated first" in X.accuracy_lines(res_kp)[0]
+      and "each month is estimated first" not in X.accuracy_lines(res_p)[0], bad[:3])
+hw_k = " ".join(X.how_words(res_kp))
+hw_p = " ".join(X.how_words(res_p))
+check("months first, in words: the run says each month is estimated at the point first, and why; it no longer "
+      "says the values are combined at each station first; a run that keeps nothing still does",
+      "each MONTH is estimated at the point first" in hw_k and "never weighed against one that has 12" in hw_k
+      and "nearest 5 stations that have a value for the month" in hw_k
+      and "combined in time at each station first" not in hw_k and "combined in time at each station first" in hw_p
+      and "nearest 5 stations that have a value for the period" in hw_p
+      and "The columns whose names end in _MoMis say how many it lacks." in hw_k, hw_k[:400])
+lc_k = {f[0]: f[4] for f in X.long_columns(res_kp)}
+check("months first, the columns' definitions: the value, the months that could not be estimated, the stations "
+      "of any month, the days missing",
+      "month by month" in lc_k["TMAX"] and "could not be estimated at the point" in lc_k["TMAX_MoMis"]
+      and "in any month of the period" in lc_k["TMAX_IDs"] and "different stations" in lc_k["TMAX_N"]
+      and "of a month that could not be estimated, every day" in lc_k["TMAX_Mis"]
+      and "then the mean of the months" in lc_k["TMAX_dz"]
+      and "month by month" not in {f[0]: f[4] for f in X.long_columns(res_p)}["TMAX"], lc_k["TMAX_IDs"])
+res_kn = X.summarize(RAW, ST, PO, summary=X.S_YEAR, max_km=KM, method=X.M_NEAREST, elements=["PRCP"],
+                     keep_incomplete=True, accuracy=False)
+check("months first with the nearest station alone: the nearest station that has each month, so there may be "
+      "several, and the columns are those of several stations",
+      [f[0] for f in X.long_columns(res_kn)][:8] == ["PRCP", "PRCP_Mis", "PRCP_MoMis", "PRCP_N", "PRCP_IDs",
+                                                      "PRCP_kmNr", "PRCP_kmAv", "PRCP_kmMx"]
+      and [f[0] for f in X.long_columns(res_n)][:4] == ["PRCP", "PRCP_Mis", "PRCP_ID", "PRCP_km"],
+      [f[0] for f in X.long_columns(res_kn)])
+
+# --- across the years with periods that lack months kept: how many of the years averaged lack months
+res_ky = X.summarize(RAW, ST, summary=X.S_YEAR, across_years=True, keep_incomplete=True, elements=["TMAX"])
+want_inc = (np.isfinite(res_k.values["TMAX"]) & (res_k.extra["TMAX"]["MoMis"] > 0)).sum(axis=0)
+check("across the years, incomplete years kept: the years averaged that lack months are counted for each "
+      "station (the one that starts in September and the one with no March 2019 have 1 each); the count is a "
+      "column after the years averaged; without the keeping there is none",
+      np.array_equal(res_ky.extra["TMAX"]["yinc"][0], want_inc) and want_inc[3] == 1 and want_inc[4] == 1
+      and want_inc[0] == 0 and res_ky.extra["TMAX"]["yn"][0, 4] == 3
+      and [f[0] for f in X.long_columns(res_ky)][:6] == ["TMAX", "TMAX_ylo", "TMAX_yhi", "TMAX_ysd", "TMAX_yn",
+                                                          "TMAX_yinc"]
+      and "yinc" not in X.summarize(RAW, ST, summary=X.S_YEAR, across_years=True, elements=["TMAX"]).extra["TMAX"]
+      and "_yinc says how many of the years averaged are such years" in " ".join(X.how_words(res_ky))
+      and "_MoMis" not in " ".join(X.how_words(res_ky)), (res_ky.extra["TMAX"]["yinc"], want_inc))
+res_kpy = X.summarize(RAW, ST, PO, summary=X.S_YEAR, across_years=True, keep_incomplete=True, max_km=KM,
+                      elements=["PRCP"], accuracy=False)
+check("across the years at points, incomplete years kept: the years are the points' own, month by month, and "
+      "their average is that of the run for each year",
+      near(res_kpy.values["PRCP"][0, 0], np.mean(res_kp.values["PRCP"][:, 0]), 1e-9)
+      and res_kpy.extra["PRCP"]["yinc"][0, 0] == (res_kp.extra["PRCP"]["MoMis"][:, 0] > 0).sum(),
+      (res_kpy.values["PRCP"][0, 0], res_kp.values["PRCP"][:, 0]))
+
+# --- what a run says, in a table that lacks the column it would point to; and of what it did not use
+res_kp.layout = X.L_WIDE
+hw_w = " ".join(X.how_words(res_kp))
+res_kp.layout = X.L_LONG
+check("a table with a row for each feature has the values alone, and the run does not point to columns it "
+      "lacks (_MoMis, _Mis)", "The columns whose names end in _MoMis say" not in hw_w
+      and "the column whose name ends in _Mis gives them" not in hw_w
+      and "this table format has not" in hw_w and "ending in _MoMis" in hw_w, hw_w[:300])
+res_rain = X.summarize(RAW, ST, PO, summary=X.S_YEAR, max_km=KM, elements=["PRCP"], adjust=True)
+check("no temperature among the columns: the rate that the stations imply is not spoken of",
+      X.rate_words(res_rain) is None and res_rain.rates["TMAX"][0] is not None and X.rate_words(res_p) is not None)
+check("each day at points: a row is the day's estimate, not what a station recorded",
+      "the day's values estimated at the point" in " ".join(X.how_words(res_ed))
+      and "as the station recorded it" in " ".join(X.how_words(res_e))
+      and "combined in time" not in " ".join(X.how_words(res_ed)))
+al = {l.split(" (")[0]: l for l in X.accuracy_lines(res_p)[1:]}
+rt = next(r_ for r_ in res_p.accuracy.rows if r_["name"] == "TMAX")
+check("accuracy test in words: elevations are spoken of for a temperature that was moved, not for precipitation "
+      "or wind; a value at a station with no elevation is said to be that",
+      rt["no_elev"] == 3 and rt["not_est"] > 3 and rt["adjusted"]
+      and ("3 at station(s) that have no elevation; {} with no other station with a value and an elevation within "
+           "60 km".format(rt["not_est"] - 3)) in al["TMAX"]
+      and "(no other station with a value within 60 km)" in al["PRCP"] and "elevation" not in al["PRCP"]
+      and "elevation" not in al["AWND"], (al["TMAX"][-200:], al["PRCP"][-120:]))
+none_ = X.summarize(X.raw_from_rows(X.MONTHLY, ["A", "B"], [
+    ("A", D(2021, 1, 1), {"PRCP": 5.0}, False), ("B", D(2021, 2, 1), {"PRCP": 5.0}, False)]), two_st,
+    summary=X.S_ALL, accuracy=True)
+check("accuracy test in words: where no station has a value of a period there is nothing to test, and the run "
+      "does not blame the distance", "nothing to test: no station has a value of it" in X.accuracy_lines(none_)[1]
+      and "within" not in X.accuracy_lines(none_)[1], X.accuracy_lines(none_)[1])
 
 # --- the accuracy test, against a plain loop
 acc = res_p.accuracy
@@ -1303,8 +1627,17 @@ ny, rows_y = table_rows(out_y)
 check("across the years, from the table of months: the seasons, each element with its lowest and highest year, "
       "the spread and the years counted; a direction has only its mean and its years",
       ny == ["Station_ID", "Period", "Period_No", "First_Year", "Last_Year", "N_Years", "TMAX", "TMAX_ylo",
-             "TMAX_yhi", "TMAX_ysd", "TMAX_yn", "EMXT", "EMXT_ylo", "EMXT_yhi", "EMXT_ysd", "EMXT_yn", "AWDR", "AWDR_yn"]
+             "TMAX_yhi", "TMAX_ysd", "TMAX_yn", "TMAX_yinc", "EMXT", "EMXT_ylo", "EMXT_yhi", "EMXT_ysd", "EMXT_yn",
+             "EMXT_yinc", "AWDR", "AWDR_yn", "AWDR_yinc"]
       and len(rows_y) == 4 * 13 and RY.charts[0]["kind"] == "bar", (ny, len(rows_y)))
+inc_y = {(r["Station_ID"], r["Period"]): r for r in rows_y}
+check("across the years with periods that lack months kept: the years averaged that lack months are a column. "
+      "The first station's December-to-February is averaged from 4 years, of which the 2 that the table's dates "
+      "cut (January and February 2018; December 2020) lack months; its other seasons have none",
+      [(r["TMAX_yn"], r["TMAX_yinc"]) for r in rows_y if r["Station_ID"] == SIDS[0]]
+      == [(4, 2), (3, 0), (3, 0), (3, 0)]
+      and all(r["TMAX_yinc"] <= r["TMAX_yn"] for r in rows_y if r["TMAX_yn"] is not None),
+      [(r["Period"], r["TMAX_yn"], r["TMAX_yinc"]) for r in rows_y if r["Station_ID"] == SIDS[0]])
 out_w = os.path.join(gdb, "out_wide")
 RW = X.run(FC, T_DAY, out_w, in_points=PT_FC, summary=X.S_YEAR, max_km=KM, layout=X.L_WIDE, elements=["TMAX", "PRCP"])
 nw, rows_w = table_rows(out_w)
@@ -1382,10 +1715,22 @@ nw, _rw = table_rows(out_lw)
 check("with a row for each feature, a geodatabase table's columns begin with the long name",
       any(n.startswith("Days_TMAX_GTE_25_") for n in nw) and any(n.startswith("Days_Precip_GTE_5_") for n in nw), nw)
 out_dw = os.path.join(work, "long_names_wide.dbf")
-X.run(FC, T_DAY, out_dw, summary=X.S_YEAR, layout=X.L_WIDE, day_counts=LONG_COUNTS)
+msgs_dw = Messages()
+X.run(FC, T_DAY, out_dw, summary=X.S_YEAR, layout=X.L_WIDE, day_counts=LONG_COUNTS, messages=msgs_dw)
 ndw, _rdw = table_rows(out_dw)
 check("and a dBASE table's are named from D1, D2, D3, ten letters at most",
       all(len(n) <= 10 for n in ndw) and all(any(n.startswith(d_) for n in ndw) for d_ in ("D1", "D2", "D3")), ndw)
+msgs_lw = Messages()
+X.run(FC, T_DAY, os.path.join(gdb, "out_long_names_wide2"), summary=X.S_YEAR, layout=X.L_WIDE,
+      day_counts=LONG_COUNTS, messages=msgs_lw)
+check("... and the run says which column is which, since the names given are no columns of that table; a "
+      "geodatabase table, which has the names, needs no such line",
+      "the counts of days are named for their order" in msgs_dw.text()
+      and "D1 is Days_TMAX_GTE_25 (" in msgs_dw.text() and "D2 is Days_2 (" in msgs_dw.text()
+      and "D3 is Days_Precip_GTE_5 (" in msgs_dw.text() and "named for their order" not in msgs_lw.text()
+      and "this table format has not" in msgs_lw.text()
+      and "the column whose name ends in _Mis gives them" not in msgs_lw.text(),
+      [l for l in msgs_dw.text().splitlines() if "D1" in l])
 out_lc = os.path.join(work, "long_names.csv")
 X.run(FC, T_DAY, out_lc, summary=X.S_YEAR, day_counts=LONG_COUNTS)
 with open(out_lc, encoding="utf-8-sig") as fh:
@@ -1498,6 +1843,117 @@ X.run(FC, T_DAY, "memory\\wss_z0", in_points=os.path.join(gdb, "pts_z0"), max_km
 arcpy.management.Delete("memory\\wss_z0")
 check("Z values that are all 0 raise a warning that they may not be elevations",
       "Every point's Z value is 0" in msgs.text("w"), msgs.text("w")[:300])
+# --- THE REVIEW OF 24 DECEMBER 2026, at the level of a run
+msgs_k = Messages()
+out_k = os.path.join(gdb, "out_kept")
+RK = X.run(FC, T_DAY, out_k, in_points=PT_FC, id_field="Site", summary=X.S_YEAR, max_km=KM, adjust=True,
+           elev_source=X.E_FIELD, elev_field="Elev_ft", elev_units=X.U_FT, keep_incomplete=True,
+           elements=["TMAX", "PRCP"], messages=msgs_k)
+nk, rows_k = table_rows(out_k)
+bk = {(r["Feat_OID"], r["Period"]): r for r in rows_k}
+ids_k = next(f for f in arcpy.ListFields(out_k) if f.name == "PRCP_IDs")
+check("periods that lack months kept, at points: the table has the months that could not be estimated and the "
+      "stations of any month; the values are the months-first run's; the column of IDs is as long as the most "
+      "stations of a period need; and the run says each month is estimated first",
+      nk[:11] == ["Feat_OID", "Site", "Period", "Start_Date", "End_Date", "Year", "N_Months", "TMAX", "TMAX_Mis",
+                  "TMAX_MoMis", "TMAX_N"] and RK.months_first
+      and near(bk[(1, "2019")]["TMAX"], round(float(res_kp.values["TMAX"][1, 0]), 2), 1e-9)
+      and near(bk[(1, "2019")]["PRCP"], round(float(res_kp.values["PRCP"][1, 0]), 2), 1e-9)
+      and bk[(1, "2019")]["PRCP_N"] == int(res_kp.extra["PRCP"]["N"][1, 0])
+      and bk[(1, "2019")]["PRCP_IDs"] == ",".join(SIDS[j] for j in res_kp.used["PRCP"][1, 0] if j >= 0)
+      and ids_k.length == RK.used["PRCP"].shape[2] * 12 - 1 and ids_k.length <= 254
+      and "each MONTH is estimated at the point first" in msgs_k.text()
+      and "each month is estimated first" in msgs_k.text(), (nk[:12], ids_k.length))
+msgs_0 = Messages()
+out_0 = os.path.join(gdb, "out_none")
+R0 = X.run(FC, T_DAY, out_0, summary=X.S_ALL, elements=["TMAX"], date_to=D(2020, 12, 10), messages=msgs_0,
+           out_accuracy=os.path.join(gdb, "out_none_acc"))
+check("a run that has no value at all (the whole span of dates, cut short by the last day) says so in a "
+      "warning, with what to do; and its accuracy test says there is nothing to test, not that the stations are "
+      "too far",
+      R0.written == 0 and "The table has no rows: the period of the dates (" in msgs_0.text("w")
+      and "has no value of any element chosen at any station." in msgs_0.text("w")
+      and "Check \"Keep periods that lack some of their months\"" in msgs_0.text("w")
+      and "or give a last day that ends a whole month" in msgs_0.text("w")
+      and "nothing to test: no station has a value of it for a period of this run" in msgs_0.text()
+      and "no station could be tested" not in msgs_0.text(), msgs_0.text("w")[:500])
+msgs_1 = Messages()
+R1 = X.run(FC, T_DAY, os.path.join(gdb, "out_some"), summary=X.S_ALL, elements=["TMAX"], date_to=D(2020, 12, 10),
+           keep_incomplete=True, messages=msgs_1)
+check("the same run with the periods that lack months kept has rows and no such warning",
+      R1.written == 13 and "The table has no" not in msgs_1.text("w"), (R1.written, msgs_1.text("w")[:200]))
+msgs_n = Messages()
+X.run(FC, T_DAY, os.path.join(gdb, "out_no_value"), in_points=PT_FC, summary=X.S_YEAR, max_km=KM, adjust=True,
+      elev_source=X.E_FIELD, elev_field="Elev_ft", elev_units=X.U_FT, elements=["TMAX"], messages=msgs_n)
+check("a point that has stations within the distance and still no value in any period is named in a warning, "
+      "apart from the point that has no station",
+      ("1 point(s) have a station within 60 km and still no value of any element chosen, in any period, so they "
+       "have no row: object ID(s) 3.") in msgs_n.text("w")
+      and "or the point has no elevation, which an adjusted temperature needs" in msgs_n.text("w")
+      and "have no station within 60 km and have no row in the table: object ID(s) 4." in msgs_n.text("w")
+      and "still no value" not in warn_text, msgs_n.text("w")[:600])
+check("a count of days cannot be named as the points' ID field, which the table copies: by the field's plain "
+      "name, by the name a joined layer gives it, whatever the case; and nothing is said without points",
+      all("is the name of the points' ID field" in (X.count_names_problem(
+          [["TMAX", "at or above", 1, n_]], os.path.join(gdb, "x"), X.L_LONG, f_) or "")
+          for n_, f_ in (("Site", "Site"), ("site", "pts.Site"), ("SITE", "Site")))
+      and X.count_names_problem([["TMAX", "at or above", 1, "Site"]], os.path.join(gdb, "x"), X.L_LONG) is None
+      and X.count_names_problem([["TMAX", "at or above", 1, "Sites"]], os.path.join(gdb, "x"), X.L_LONG, "Site") is None
+      and "points' ID field" in (X.count_names_problem([["TMAX", "at or above", 1, "Site"]], "", X.L_LONG, "Site") or ""))
+raises("a run refuses such a name before it reads anything", X.StationSummaryError,
+       lambda: X.run(FC, T_DAY, os.path.join(gdb, "o2"), in_points=PT_FC, id_field="Site", summary=X.S_YEAR,
+                     max_km=KM, day_counts=[["TMAX", "at or above", 1, "site"]]), "points' ID field")
+raises("and a count named as one of the table's own columns", X.StationSummaryError,
+       lambda: X.run(FC, T_DAY, os.path.join(gdb, "o2"), summary=X.S_YEAR,
+                     day_counts=[["TMAX", "at or above", 1, "Year"]]), "one of the table's own columns")
+raises("and a count with no value", X.StationSummaryError,
+       lambda: X.run(FC, T_DAY, os.path.join(gdb, "o2"), summary=X.S_YEAR,
+                     day_counts="TMAX 'at or above' # Hot"), "give the value")
+check("none of them left a table", not arcpy.Exists(os.path.join(gdb, "o2")))
+# the columns are counted as the table will have them: a column given at the stations only (the direction of the
+# fastest gust) is none at points, and before the fix it was counted, so this table of 253 columns was refused
+out_fit = os.path.join(work, "wide_fit.dbf")
+RF = X.run(FC, T_DAY, out_fit, in_points=PT_FC, summary=X.S_MONTH, max_km=KM, layout=X.L_WIDE,
+           elements=["WSFG", "PRCP", "TMAX", "TMIN"])
+n_fit = len([f for f in arcpy.ListFields(out_fit) if f.type != "OID"])
+check("a table with a row for each feature that just fits a dBASE table (Feat_OID and 7 columns for each of 36 "
+      "months: 253) is written; the direction of the gust, given at the stations only, is not counted",
+      n_fit == 253 and len(RF.cols) == 7 and [n_ for n_, _w in RF.dropped] == ["WDFG"], (n_fit, len(RF.cols)))
+raises("one column more does not fit, and the run says how many columns it needs", X.StationSummaryError,
+       lambda: X.run(FC, T_DAY, os.path.join(work, "wide_nofit.dbf"), in_points=PT_FC, summary=X.S_MONTH, max_km=KM,
+                     layout=X.L_WIDE, elements=["WSFG", "PRCP", "TMAX", "TMIN", "AWND"]), "needs 289 columns")
+# across the years a column of values has its lowest year, its highest year and its spread beside it, and a
+# direction has only its mean: Station_ID + (4 columns x 4 + 1 direction) x 12 months = 205
+out_fy = os.path.join(work, "wide_years.dbf")
+RFY = X.run(FC, T_MON, out_fy, summary=X.S_MONTH, across_years=True, layout=X.L_WIDE, elements=["TMAX", "TMIN", "AWDR"])
+n_fy = len([f for f in arcpy.ListFields(out_fy) if f.type != "OID"])
+check("a table with a row for each feature, averaged across the years: its columns are counted as it has them",
+      n_fy == 205 and [c.name for c in RFY.cols] == ["TMAX", "EMXT", "TMIN", "EMNT", "AWDR"],
+      (n_fy, [c.name for c in RFY.cols]))
+raises("and with two columns of values more it needs 205 + 2 x 4 x 12 = 301, which a dBASE table does not hold",
+       X.StationSummaryError,
+       lambda: X.run(FC, T_MON, os.path.join(work, "wide_years2.dbf"), summary=X.S_MONTH, across_years=True,
+                     layout=X.L_WIDE, elements=["TMAX", "TMIN", "AWDR", "PRCP"]), "needs 301 columns")
+# a run that is cancelled, or fails, once its table is written leaves no table behind
+real_write = X.write_accuracy
+
+
+def stop_write(*_a, **_k):
+    raise X.Cancelled()
+
+
+for out_cx, acc_cx in ((os.path.join(gdb, "out_cancelled"), os.path.join(gdb, "out_cancelled_acc")),
+                       (os.path.join(work, "cancelled.dbf"), os.path.join(work, "cancelled_acc.dbf"))):
+    X.write_accuracy = stop_write
+    try:
+        raises("a run cancelled while the table of the accuracy test is written stops (%s)"
+               % os.path.basename(out_cx), X.Cancelled,
+               lambda: X.run(FC, T_DAY, out_cx, summary=X.S_YEAR, elements=["PRCP"], out_accuracy=acc_cx))
+    finally:
+        X.write_accuracy = real_write
+    check("... and leaves no table behind: the table of values it had written is removed, with its metadata",
+          not arcpy.Exists(out_cx) and not arcpy.Exists(acc_cx) and not os.path.exists(out_cx + ".xml"),
+          [f for f in os.listdir(work) if f.startswith("cancelled")])
 for kw, has in ((dict(out="x", layout="Sideways"), "table formats"),
                 (dict(out=os.path.join(work, "s.dbf"), layout=X.L_WIDE, summary=X.S_SEASON), "ten letters"),
                 (dict(out=os.path.join(gdb, "o1"), in_points=PT_FC, adjust=True), "where the points' elevations come from"),
@@ -1845,6 +2301,32 @@ dlg2 = Dialog().opened(in_stations=FC, in_table=T_DAY, elements=["TMAX", "PRCP"]
 check("opened with elements named by their codes alone (a script): each gets its label",
       dlg2.b["elements"].value == [label["TMAX"], label["PRCP"]], dlg2.b["elements"].value)
 
+# THE REVIEW OF 24 DECEMBER 2026, in the dialog
+dlg3 = Dialog().opened(in_stations=FC, in_table=T_DAY, in_points=PT_FC, summarize_by=X.S_YEAR)
+on_year = dlg3.b["station_columns"].enabled
+dlg3.sets("across_years", True)
+on_across = dlg3.b["station_columns"].enabled
+dlg3.sets("summarize_by", X.S_ALL)
+on_span = dlg3.b["station_columns"].enabled
+dlg3.sets("summarize_by", X.S_YEAR).sets("across_years", False)
+check("the box of the columns of the stations used is hidden where the table has no such columns: averaged "
+      "across the years. With the whole span of dates, where nothing is averaged across years, it is shown",
+      on_year and not on_across and on_span and dlg3.b["station_columns"].enabled,
+      (on_year, on_across, on_span))
+dlg3.sets("elements", [label["PRCP"]]).sets("id_field", "Site")
+dlg3.sets("day_counts", [[label["PRCP"], "at or above", 5.0, "Site"]])
+errs, warns = dlg3.messages()
+check("a count named as the points' ID field is refused at the list of counts",
+      "points' ID field" in errs.get("day_counts", ""), errs)
+dlg3.sets("day_counts", [[label["PRCP"], "at or above", 5.0, "Year"]])
+errs, warns = dlg3.messages()
+check("and one named as a column of the table's own", "one of the table's own columns" in errs.get("day_counts", ""),
+      errs)
+dlg3.sets("day_counts", [[label["PRCP"], "at or above", None, "Wet"]])
+errs, warns = dlg3.messages()
+check("and a count whose value is empty: the dialog asks for the value, and does not take it at 0",
+      "give the value that a day's PRCP is compared with" in errs.get("day_counts", ""), errs)
+
 # the same code with REAL ArcGIS parameters (the boxes above stand in for them)
 real_params = tool.getParameterInfo()
 RP = {p_.name: p_ for p_ in real_params}
@@ -1885,6 +2367,31 @@ check("real parameters: no points and each day: nothing of an estimate is shown,
       not [n_ for n_ in ESTIMATING if RP[n_].enabled] and not RP["day_counts"].enabled
       and list(RP["elements"].filter.list) == L_DAYS and not [p_.name for p_ in real_params if p_.hasError()],
       ([n_ for n_ in ESTIMATING if RP[n_].enabled], [(p_.name, p_.message) for p_ in real_params if p_.hasError()]))
+
+# a count whose value is left empty: ArcGIS hands the empty number over as a number, and the list's text has #
+real_c = tool.getParameterInfo()
+RC_ = {p_.name: p_ for p_ in real_c}
+RC_["in_stations"].value = FC
+RC_["in_table"].value = T_DAY
+RC_["out_table"].value = os.path.join(gdb, "real_out_c")
+RC_["day_counts"].value = "TMIN 'at or below' # Frost"
+rows_real = tool._count_rows(RC_)
+tool.updateParameters(real_c)
+tool.updateMessages(real_c)
+check("real parameters: a count of days given no value (# in a script, an empty cell in the dialog) keeps no "
+      "value, whatever number ArcGIS makes of the empty cell, and the dialog asks for it",
+      len(rows_real) == 1 and rows_real[0][2] is None and RC_["day_counts"].hasError()
+      and "give the value that a day's TMIN is compared with" in (RC_["day_counts"].message or ""),
+      (rows_real, RC_["day_counts"].valueAsText, RC_["day_counts"].message))
+RC_["day_counts"].value = "TMIN 'at or below' 0 Frost"
+for p_ in real_c:
+    p_.clearMessage()
+rows_real = tool._count_rows(RC_)
+tool.updateParameters(real_c)
+tool.updateMessages(real_c)
+check("real parameters: a count at or below 0 is a count at or below 0",
+      len(rows_real) == 1 and rows_real[0][2] == 0.0 and not RC_["day_counts"].hasError(),
+      (rows_real, RC_["day_counts"].message))
 
 arcpy.ImportToolbox(pyt_copy)
 
@@ -1931,6 +2438,24 @@ got = arcpy.jenness.SummarizeWeatherStationData(
     elevation_units=X.U_FT, out_table=out_a3)
 check("the counts of days given as text, an unnamed one with #: the same table", same_tables(out_a3, out),
       table_rows(out_a3)[0][-8:])
+try:
+    arcpy.jenness.SummarizeWeatherStationData(FC, T_DAY, summarize_by=X.S_YEAR, day_counts="TMIN 'at or below' # Frost",
+                                              out_table=os.path.join(gdb, "never"))
+    refused = ""
+except arcpy.ExecuteError:
+    refused = arcpy.GetMessages(2)
+check("a count of days given no value in a script (#) is refused, not run at 0, and no table is written",
+      "give the value that a day's TMIN is compared with" in refused and not arcpy.Exists(os.path.join(gdb, "never")),
+      refused[:300])
+out_a5 = os.path.join(gdb, "by_arcpy_across")
+got = arcpy.jenness.SummarizeWeatherStationData(FC, T_DAY, PT_FC, elements="PRCP", summarize_by=X.S_YEAR,
+                                                across_years=True, max_distance="60 Kilometers",
+                                                station_columns=True, out_table=out_a5)
+check("the box of the stations' columns left checked where it is hidden (averaged across the years): the run "
+      "completes, the table has no such columns, and nothing is said of them",
+      [n_ for n_ in table_rows(out_a5)[0] if n_.startswith("PRCP")] == ["PRCP", "PRCP_ylo", "PRCP_yhi", "PRCP_ysd",
+                                                                        "PRCP_yn"]
+      and "stations used" not in got.getMessages(1), table_rows(out_a5)[0])
 try:
     arcpy.jenness.SummarizeWeatherStationData(FC, T_DAY, PT_FC, out_table=os.path.join(gdb, "never"))
     refused = ""
