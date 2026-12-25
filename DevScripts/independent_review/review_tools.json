@@ -1,0 +1,741 @@
+{
+  "_about": "What make_review_folders.py puts in the review folder of each tool.  Paths under 'source' are on the developer's computer; they are read, never written.",
+  "source": {
+    "site": "D:\\ArcGIS_stuff\\Jennessent_Website",
+    "test_project": "D:\\ArcGIS_stuff\\general_tools\\Pro_Wildlife\\Pro_Test_Project",
+    "prism_kept": "D:\\GIS_Data\\PRISM\\New_Downloads",
+    "weather_kept": "D:\\GIS_Data\\Weather_Station_Data"
+  },
+  "common_datasets": [
+    {
+      "name": "World_Springs_Slope",
+      "from": "{test_project}\\Test_Roughness.gdb\\World_Springs_Slope",
+      "what": "85 points (springs) near Flagstaff, Arizona."
+    },
+    {
+      "name": "MTBS_fires",
+      "from": "{test_project}\\Test_Roughness.gdb\\MTBS_fires",
+      "what": "13 polygons: the perimeters of fires near Flagstaff."
+    },
+    {
+      "name": "Study_Area_Flagstaff",
+      "make": "rectangle",
+      "box": [
+        -111.92,
+        35.0,
+        -111.25,
+        35.49
+      ],
+      "what": "One rectangle of about 61 by 54 km around Flagstaff (35.00 to 35.49 N, 111.92 to 111.25 W).  Made for this review."
+    },
+    {
+      "name": "Study_Area_Small",
+      "make": "rectangle",
+      "box": [
+        -111.561,
+        35.091,
+        -111.539,
+        35.109
+      ],
+      "what": "One rectangle of about 2 by 2 km inside the larger one.  Made for this review."
+    },
+    {
+      "name": "Transects",
+      "make": "lines",
+      "box": [
+        -111.92,
+        35.0,
+        -111.25,
+        35.49
+      ],
+      "what": "6 straight polylines across the larger rectangle.  Made for this review."
+    }
+  ],
+  "tools": [
+    {
+      "slug": "weather_stations",
+      "title": "Weather Station Data",
+      "released": false,
+      "what": [
+        "\"Weather Station Data\" downloads the records of weather stations, worldwide, from NOAA's National Centers for Environmental Information: GHCN-Daily, and GHCNh (hourly).  It writes a point feature class of the stations and a table of their values by the hour, by the day or by the month.  Months are made from the days.  Where NOAA's daily record of a station stops, days are built from the hourly reports that NOAA files under the same station ID.",
+        "It is a geoprocessing tool in a Python toolbox, and it is also the last step of a window of the add-in, which builds the request and then runs the geoprocessing tool."
+      ],
+      "classes": [
+        "WeatherStationData"
+      ],
+      "engines": [
+        [
+          "weather_stations.py",
+          "The tool's engine."
+        ]
+      ],
+      "code": [
+        [
+          "WildlifeTools\\OnlineData\\Stations\\",
+          "The tool's window (C#, WPF): every file there except `SummarizeStationsButton.cs`, which belongs to another tool.  The window cannot be opened here: review it by reading."
+        ]
+      ],
+      "pages": [
+        [
+          "data-tools/weather-station-data.html",
+          "The tool's help page."
+        ]
+      ],
+      "context_pages": [
+        [
+          "data-tools/about-online-datasets.html",
+          "A page about all the online data tools of the add-in."
+        ]
+      ],
+      "files": [],
+      "trees": [
+        {
+          "to": "Weather_Station_downloads",
+          "from": "{weather_kept}",
+          "what": "`Weather_Station_downloads\\`: a folder of downloaded files as the tool keeps it, last filled on 22 December 2026.  `catalog\\` holds NOAA's station lists and inventories (143 MB), `daily\\` the daily files of 81 stations around Flagstaff, `hourly\\` the hourly files of some of them."
+        }
+      ],
+      "datasets": [
+        {
+          "name": "Weather_Stations_Around_85_Springs",
+          "from": "{test_project}\\Weather_Station_Data.gdb\\Weather_Stations_Around_85_Springs",
+          "what": "52 station points that the tool wrote on 22 December 2026, in a run by day for the stations around the springs."
+        },
+        {
+          "name": "Weather_Stations_Around_85_Springs_Records",
+          "from": "{test_project}\\Weather_Station_Data.gdb\\Weather_Stations_Around_85_Springs_Records",
+          "what": "The table of days of those stations, 29,770 rows, from the same run."
+        }
+      ],
+      "run_notes": [
+        "To run the tool, first copy `data\\Weather_Station_downloads` to `review_output\\Weather_Station_downloads` and give that copy as the tool's folder of downloaded files.  NOAA's lists and inventories are then not downloaded again, so long as the copies are less than seven days old: the tool checks them again after that, and they are of 22 December 2026."
+      ],
+      "web": {
+        "hosts": [
+          "www.ncei.noaa.gov"
+        ],
+        "live": "Runs of the tool that download station files from NOAA, which are public files and need no account.",
+        "never": "",
+        "caps": "Keep every live run small: an extent that holds 5 stations or fewer, and a span of one year or less.  At most 5 live runs in the whole review.  Do not download NOAA's lists and inventories again: they are in the kept folder.",
+        "requests": 40
+      }
+    },
+    {
+      "slug": "era5_climate",
+      "title": "ERA5 Climate Data",
+      "released": false,
+      "what": [
+        "\"ERA5 Climate Data\" writes ERA5 or ERA5-Land climate data for a study area as one netCDF file.  It sends requests to the Climate Data Store of the Copernicus Climate Change Service, waits while they stand in Copernicus's queue, downloads the files, and makes days or months from them (for the wind, from the hourly eastward and northward components).  Every data request needs the user's own key, which the tool's window keeps in Windows Credential Manager, and the dataset's licence must have been accepted by the user on Copernicus's own page.",
+        "It is a geoprocessing tool in a Python toolbox, and it is also the last step of a window of the add-in, which builds the request and then runs the geoprocessing tool."
+      ],
+      "classes": [
+        "ERA5ClimateData"
+      ],
+      "engines": [
+        [
+          "era5_climate.py",
+          "The tool's engine."
+        ]
+      ],
+      "code": [
+        [
+          "WildlifeTools\\OnlineData\\Era5\\",
+          "The tool's window (C#, WPF) and the code that keeps the Copernicus key: every file there except `SummarizeEra5Button.cs`, which belongs to another tool.  The window cannot be opened here: review it by reading."
+        ]
+      ],
+      "pages": [
+        [
+          "data-tools/era5-climate-data.html",
+          "The tool's help page."
+        ]
+      ],
+      "context_pages": [
+        [
+          "data-tools/about-online-datasets.html",
+          "A page about all the online data tools of the add-in."
+        ]
+      ],
+      "files": [
+        {
+          "to": "examples\\ERA5_AZ_Wind_Precip_Temperature.nc",
+          "from": "{test_project}\\ERA5_AZ_Wind_Precip_Temperature.nc",
+          "what": "A netCDF file the tool wrote in an earlier run: the days of September 2026 for Arizona and its surroundings, with air temperature, precipitation and wind."
+        },
+        {
+          "to": "examples\\ERA5_climate_2.nc",
+          "from": "{test_project}\\ERA5_climate_2.nc",
+          "what": "Another, for part of California."
+        }
+      ],
+      "datasets": [],
+      "run_notes": [
+        "No file as Copernicus delivers it is in this folder: none was kept.  The two files under `data\\examples\\` are what the tool makes of such files."
+      ],
+      "web": {
+        "hosts": [],
+        "live": "",
+        "never": "",
+        "caps": "",
+        "note": "A data request to Copernicus needs the owner's key and counts against the owner's account.  The guard hides the key and refuses Copernicus's host.  Review the code that makes requests by reading it, and by running the engine against responses and files that you make yourself."
+      }
+    },
+    {
+      "slug": "era5_summary",
+      "title": "Summarize ERA5 Data for Features",
+      "released": false,
+      "what": [
+        "\"Summarize ERA5 Data for Features\" is a geoprocessing tool in a Python toolbox.  It makes a table of ERA5 climate data for point, polyline and polygon features, from one netCDF file that another tool of the same add-in, ERA5 Climate Data, wrote.  A feature becomes a set of grid cells by the code of Summarize PRISM Data for Features (`prism_summary.py`)."
+      ],
+      "classes": [
+        "SummarizeERA5Data"
+      ],
+      "engines": [
+        [
+          "era5_summary.py",
+          "The tool's engine."
+        ],
+        [
+          "prism_summary.py",
+          "The engine of Summarize PRISM Data for Features.  This tool uses its code for points, polylines and polygons: under review so far as this tool uses it."
+        ]
+      ],
+      "code": [
+        [
+          "WildlifeTools\\OnlineData\\Era5\\SummarizeEra5Button.cs",
+          "The ribbon button that opens the tool (with `addin\\WildlifeTools\\Config.daml`)."
+        ]
+      ],
+      "pages": [
+        [
+          "ecological-analysis/summarize-era5-data-for-features.html",
+          "The tool's help page."
+        ]
+      ],
+      "context_pages": [
+        [
+          "data-tools/era5-climate-data.html",
+          "The help page of ERA5 Climate Data, which writes this tool's input.  That tool is not under review: its page is here as the description of the input."
+        ]
+      ],
+      "files": [
+        {
+          "to": "ERA5_AZ_Wind_Precip_Temperature.nc",
+          "from": "{test_project}\\ERA5_AZ_Wind_Precip_Temperature.nc",
+          "what": "A netCDF file that ERA5 Climate Data wrote: the days of September 2026 for Arizona and its surroundings (30.8 to 37.5 N, 117.8 to 104.9 W), with air temperature, precipitation and wind.  The features of `Example.gdb` lie inside it."
+        },
+        {
+          "to": "ERA5_AZ_Precip_Temperature.nc",
+          "from": "{test_project}\\ERA5_AZ_Precip_Temperature.nc",
+          "what": "The same days and area, with air temperature and precipitation only."
+        },
+        {
+          "to": "ERA5_climate_2.nc",
+          "from": "{test_project}\\ERA5_climate_2.nc",
+          "what": "Another file of the same days, for part of California (36.7 to 39.1 N, 123.3 to 119.9 W), with temperature, precipitation and wind.  No features are given for it."
+        }
+      ],
+      "datasets": [],
+      "run_notes": [
+        "No file of hours, of months or of ocean waves is in this folder: none was at hand.  The tool reads such files too.  To test them, make a file of the same structure yourself, and say in the report that you did."
+      ],
+      "web": {
+        "hosts": [],
+        "live": "",
+        "never": "",
+        "caps": "",
+        "note": "This tool reads files and asks nothing of any web service."
+      }
+    },
+    {
+      "slug": "prism_climate",
+      "title": "PRISM Climate Data",
+      "released": true,
+      "what": [
+        "\"PRISM Climate Data\" is a geoprocessing tool in a Python toolbox.  It writes PRISM climate grids for a study area as one netCDF file.  PRISM (the PRISM Group, Oregon State University) gives one grid for each request, always of the whole conterminous United States, as a zip file.  The tool keeps the zip files in a folder that belongs to the Windows user, reads the cells of the study area out of them, and writes one netCDF file.  A later run downloads nothing it already has."
+      ],
+      "classes": [
+        "PRISMClimateData"
+      ],
+      "engines": [
+        [
+          "prism_climate.py",
+          "The tool's engine."
+        ]
+      ],
+      "code": [
+        [
+          "WildlifeTools\\OnlineData\\Prism\\PrismButton.cs",
+          "The ribbon button that opens the tool (with `addin\\WildlifeTools\\Config.daml`)."
+        ],
+        [
+          "WildlifeTools\\OnlineData\\Prism\\PrismLayerFacts.cs",
+          "With `PrismLayerMetadata.cs` and `PrismTimeSlider.cs`: C# code that describes a layer of the tool's netCDF file in a map and sets the map's time slider for it.  It cannot be run here: review it by reading."
+        ]
+      ],
+      "pages": [
+        [
+          "data-tools/prism-climate-data.html",
+          "The tool's help page."
+        ]
+      ],
+      "context_pages": [
+        [
+          "data-tools/about-online-datasets.html",
+          "A page about all the online data tools of the add-in."
+        ]
+      ],
+      "files": [
+        {
+          "to": "PRISM_downloads\\an_800m\\ppt\\prism_ppt_us_30s_201501.zip",
+          "from": "{prism_kept}\\an_800m\\ppt\\prism_ppt_us_30s_201501.zip",
+          "what": ""
+        },
+        {
+          "to": "PRISM_downloads\\an_800m\\ppt\\prism_ppt_us_30s_201502.zip",
+          "from": "{prism_kept}\\an_800m\\ppt\\prism_ppt_us_30s_201502.zip",
+          "what": ""
+        },
+        {
+          "to": "PRISM_downloads\\an_800m\\ppt\\prism_ppt_us_30s_201503.zip",
+          "from": "{prism_kept}\\an_800m\\ppt\\prism_ppt_us_30s_201503.zip",
+          "what": ""
+        },
+        {
+          "to": "PRISM_downloads\\an_800m\\tmean\\prism_tmean_us_30s_201501.zip",
+          "from": "{prism_kept}\\an_800m\\tmean\\prism_tmean_us_30s_201501.zip",
+          "what": ""
+        },
+        {
+          "to": "PRISM_downloads\\an_800m\\tmean\\prism_tmean_us_30s_201502.zip",
+          "from": "{prism_kept}\\an_800m\\tmean\\prism_tmean_us_30s_201502.zip",
+          "what": ""
+        },
+        {
+          "to": "PRISM_downloads\\an_800m\\tmean\\prism_tmean_us_30s_201503.zip",
+          "from": "{prism_kept}\\an_800m\\tmean\\prism_tmean_us_30s_201503.zip",
+          "what": "`PRISM_downloads\\`: a folder of downloaded files as the tool keeps it, with six of PRISM's grids: monthly precipitation and mean temperature of January, February and March 2015, on PRISM's cells of about 800 m."
+        },
+        {
+          "to": "examples\\PRISM_climate_2.nc",
+          "from": "{test_project}\\PRISM_climate_2.nc",
+          "what": "A netCDF file the tool wrote in an earlier run: monthly precipitation and mean temperature, 2020 to 2025, around Flagstaff."
+        }
+      ],
+      "datasets": [],
+      "run_notes": [
+        "To run the tool, first copy `data\\PRISM_downloads` to `review_output\\PRISM_downloads`, give that copy as the tool's folder of downloaded files, and ask only for grids that are in it (monthly, January to March 2015, precipitation and mean temperature, 800 m).  The tool then has nothing to download."
+      ],
+      "web": {
+        "hosts": [],
+        "live": "",
+        "never": "",
+        "caps": "",
+        "note": "PRISM lets a file be downloaded twice in 24 hours and then refuses it for the rest of that period, and the owner of this computer uses the service.  The guard refuses PRISM's hosts.  Review the code that downloads by reading it, and by running it against responses that you make yourself."
+      }
+    },
+    {
+      "slug": "prism_summary",
+      "title": "Summarize PRISM Data for Features",
+      "released": true,
+      "what": [
+        "\"Summarize PRISM Data for Features\" is a geoprocessing tool in a Python toolbox.  It makes a table of PRISM climate data for point, polyline and polygon features.  It reads the netCDF file that another tool of the same add-in, PRISM Climate Data, writes, and also PRISM grids kept in other forms: folders of BIL or TIFF files, zipped or not, and rasters in file geodatabases."
+      ],
+      "classes": [
+        "SummarizePRISMData"
+      ],
+      "engines": [
+        [
+          "prism_summary.py",
+          "The tool's engine."
+        ]
+      ],
+      "code": [
+        [
+          "WildlifeTools\\OnlineData\\Prism\\SummarizePrismButton.cs",
+          "The ribbon button that opens the tool (with `addin\\WildlifeTools\\Config.daml`)."
+        ]
+      ],
+      "pages": [
+        [
+          "ecological-analysis/summarize-prism-data-for-features.html",
+          "The tool's help page."
+        ]
+      ],
+      "context_pages": [
+        [
+          "data-tools/prism-climate-data.html",
+          "The help page of PRISM Climate Data, which writes this tool's main input.  That tool is not under review: its page is here as the description of the input."
+        ]
+      ],
+      "files": [
+        {
+          "to": "PRISM_climate2.nc",
+          "from": "{test_project}\\PRISM_climate2.nc",
+          "what": "A netCDF file that PRISM Climate Data wrote: monthly precipitation and mean temperature, January 2020 to December 2025, around Flagstaff.  The features of `Example.gdb` lie inside it."
+        },
+        {
+          "to": "PRISM_climate_13.nc",
+          "from": "{test_project}\\PRISM_climate_13.nc",
+          "what": "Another such file: monthly precipitation and mean temperature, January 2010 to November 2026, for a small area in Wyoming (44.66 to 44.95 N, 107.28 to 106.77 W).  No features are given for it."
+        },
+        {
+          "to": "PRISM_grids\\an_800m\\ppt\\prism_ppt_us_30s_202001.zip",
+          "from": "{prism_kept}\\an_800m\\ppt\\prism_ppt_us_30s_202001.zip",
+          "what": ""
+        },
+        {
+          "to": "PRISM_grids\\an_800m\\ppt\\prism_ppt_us_30s_202002.zip",
+          "from": "{prism_kept}\\an_800m\\ppt\\prism_ppt_us_30s_202002.zip",
+          "what": ""
+        },
+        {
+          "to": "PRISM_grids\\an_800m\\tmean\\prism_tmean_us_30s_202001.zip",
+          "from": "{prism_kept}\\an_800m\\tmean\\prism_tmean_us_30s_202001.zip",
+          "what": ""
+        },
+        {
+          "to": "PRISM_grids\\an_800m\\tmean\\prism_tmean_us_30s_202002.zip",
+          "from": "{prism_kept}\\an_800m\\tmean\\prism_tmean_us_30s_202002.zip",
+          "what": "`PRISM_grids\\`: four of PRISM's own grids, as PRISM delivers them and as PRISM Climate Data keeps them (precipitation and mean temperature of January and February 2020, whole conterminous United States, cells of about 800 m).  They are inputs for the tool's other forms of input, and an independent check on the netCDF file."
+        }
+      ],
+      "datasets": [],
+      "run_notes": [],
+      "web": {
+        "hosts": [],
+        "live": "",
+        "never": "",
+        "caps": "",
+        "note": "This tool reads files and asks nothing of any web service."
+      }
+    },
+    {
+      "slug": "gbif",
+      "title": "GBIF Species Occurrences",
+      "released": true,
+      "what": [
+        "\"GBIF Species Occurrences\" gets occurrence records of species from the Global Biodiversity Information Facility (GBIF) and writes them as points.  It gets them in three ways: it fetches them directly from GBIF's search service (up to 100,000 records); it asks GBIF to prepare a download, which needs the user's GBIF account and gives a DOI; or it loads a download that already exists, named by its GBIF key or by the path of its zip file.",
+        "It is a geoprocessing tool in a Python toolbox, and it is also the last step of a window of the add-in, which builds the request and then runs the geoprocessing tool."
+      ],
+      "classes": [
+        "GBIFSpeciesOccurrences"
+      ],
+      "engines": [
+        [
+          "gbif_occurrences.py",
+          "The tool's engine.  Other tools of the add-in use some of its helper functions."
+        ]
+      ],
+      "code": [
+        [
+          "WildlifeTools\\OnlineData\\Gbif\\",
+          "The tool's window (C#, WPF).  `GbifFilter.cs` must build the same request as the engine, and `GbifFeatureWriter.cs` must write the same rows.  The window cannot be opened here: review it by reading."
+        ]
+      ],
+      "pages": [
+        [
+          "data-tools/gbif-species-occurrences.html",
+          "The tool's help page."
+        ]
+      ],
+      "context_pages": [
+        [
+          "data-tools/about-online-datasets.html",
+          "A page about all the online data tools of the add-in."
+        ]
+      ],
+      "files": [
+        {
+          "to": "gbif_downloads\\Coconino_Pronghorn_Download.zip",
+          "from": "{test_project}\\Data_Downloads\\Coconino_Pronghorn_Download.zip",
+          "what": ""
+        },
+        {
+          "to": "gbif_downloads\\Pronghorn_No_Records.zip",
+          "from": "{test_project}\\Data_Downloads\\Pronghorn_No_Records.zip",
+          "what": ""
+        },
+        {
+          "to": "gbif_downloads\\Waxwings_Download.zip",
+          "from": "{test_project}\\Data_Downloads\\Waxwings_Download.zip",
+          "what": "`gbif_downloads\\`: three downloads as GBIF delivered them, to load by the path of the zip file."
+        }
+      ],
+      "datasets": [],
+      "run_notes": [],
+      "web": {
+        "hosts": [
+          "api.gbif.org",
+          ".gbif.org"
+        ],
+        "live": "The tool's direct fetch from GBIF's search service, its look-ups of names, and the loading of an existing public download by its GBIF key, none of which needs an account.",
+        "never": "\"Request a GBIF download\".  It needs the owner's GBIF account, and it makes a permanent public record with a DOI in the owner's name.  The guard hides the account.  Review that path by reading it, and by running it against responses that you make yourself.",
+        "caps": "Keep every live run small: about 900 records at most (one or two species in one of the study areas, three pages of results), and a download of 5 MB or less.  At most 6 live runs of the tool in the whole review.",
+        "requests": 40
+      }
+    },
+    {
+      "slug": "movebank",
+      "title": "Movebank Animal Tracks",
+      "released": true,
+      "what": [
+        "\"Movebank Animal Tracks\" loads animal tracking data as points and as one track line for each animal.  The data come from the Movebank Data Repository, which holds datasets that their owners have published and needs no account, or from Movebank itself, where a signed-in account may download the studies whose owners allow it (`movebank_account.py`).  The first request for a study's data returns the study's licence terms, and the data come only after the account has accepted them.",
+        "It is a geoprocessing tool in a Python toolbox, and it is also the last step of a window of the add-in, which builds the request and then runs the geoprocessing tool."
+      ],
+      "classes": [
+        "MovebankAnimalTracks"
+      ],
+      "engines": [
+        [
+          "movebank_tracks.py",
+          "The tool's engine."
+        ],
+        [
+          "movebank_account.py",
+          "The part that reads studies with a Movebank account."
+        ],
+        [
+          "gbif_occurrences.py",
+          "The engine of another tool.  This tool uses some of its helper functions: under review so far as this tool uses it."
+        ]
+      ],
+      "code": [
+        [
+          "WildlifeTools\\OnlineData\\Movebank\\",
+          "The tool's window (C#, WPF) and the code that keeps the Movebank sign-in.  The window cannot be opened here: review it by reading."
+        ]
+      ],
+      "pages": [
+        [
+          "data-tools/movebank-animal-tracks.html",
+          "The tool's help page."
+        ]
+      ],
+      "context_pages": [
+        [
+          "data-tools/about-online-datasets.html",
+          "A page about all the online data tools of the add-in."
+        ]
+      ],
+      "files": [],
+      "trees": [
+        {
+          "to": "movebank\\Bubo_scandius_points",
+          "from": "{test_project}\\Data_Downloads\\Bubo_scandius_points",
+          "what": "`movebank\\Bubo_scandius_points\\`: a small published dataset of the Movebank Data Repository (snowy owls), as the tool keeps it after a download: the data file, the reference-data file and the README."
+        },
+        {
+          "to": "movebank\\Movebank_Pronghorn_WY_CO",
+          "from": "{test_project}\\Data_Downloads\\Movebank_Pronghorn_WY_CO",
+          "what": "`movebank\\Movebank_Pronghorn_WY_CO\\`: a larger one (pronghorn in Wyoming and Colorado, 16 MB)."
+        }
+      ],
+      "datasets": [],
+      "run_notes": [],
+      "web": {
+        "hosts": [
+          "datarepository.movebank.org"
+        ],
+        "live": "Searches of the Movebank Data Repository and downloads of published datasets from it, which need no account.",
+        "never": "Anything that uses a Movebank account: the sign-in, the list of an account's studies, the download of a study, and above all the acceptance of a study's licence terms.  The guard hides the account and refuses Movebank's own host.  Review `movebank_account.py` by reading it, and by running its functions on text that you make yourself.",
+        "caps": "At most 3 downloads from the Data Repository in the whole review, each of a dataset of 20 MB or less, and at most 10 searches or look-ups of single datasets.  Never ask for the file lists or the details of many datasets: the repository's catalog is not to be walked through.  Two datasets are already in `data\\movebank\\`: use them where they serve.",
+        "requests": 30
+      }
+    },
+    {
+      "slug": "inaturalist",
+      "title": "iNaturalist Observations",
+      "released": true,
+      "what": [
+        "\"iNaturalist Observations\" gets observations from iNaturalist.org and writes them as points.  It asks iNaturalist's own service, which needs no account, 200 observations a request and one request a second at most.  The service searches by rectangle or by one of iNaturalist's named places, so a polygon study area is asked for by its bounding rectangle and cut to the polygons when the points are written.",
+        "It is a geoprocessing tool in a Python toolbox, and it is also the last step of a window of the add-in, which builds the request and then runs the geoprocessing tool."
+      ],
+      "classes": [
+        "INaturalistObservations"
+      ],
+      "engines": [
+        [
+          "inaturalist_observations.py",
+          "The tool's engine."
+        ],
+        [
+          "gbif_occurrences.py",
+          "The engine of another tool.  This tool uses some of its helper functions: under review so far as this tool uses it."
+        ]
+      ],
+      "code": [
+        [
+          "WildlifeTools\\OnlineData\\INaturalist\\",
+          "The tool's window (C#, WPF).  It cannot be opened here: review it by reading."
+        ]
+      ],
+      "pages": [
+        [
+          "data-tools/inaturalist-observations.html",
+          "The tool's help page."
+        ]
+      ],
+      "context_pages": [
+        [
+          "data-tools/about-online-datasets.html",
+          "A page about all the online data tools of the add-in."
+        ]
+      ],
+      "files": [],
+      "datasets": [],
+      "run_notes": [],
+      "web": {
+        "hosts": [
+          "api.inaturalist.org",
+          "www.inaturalist.org"
+        ],
+        "live": "Runs of the tool, which ask iNaturalist's public service.",
+        "never": "",
+        "caps": "Keep every live run small: about 600 observations at most (3 requests).  At most 6 live runs in the whole review.  Leave the tool's wait of one second between requests as it is.",
+        "requests": 40
+      }
+    },
+    {
+      "slug": "burn_severity",
+      "title": "The four burn severity tools",
+      "released": true,
+      "what": [
+        "Four geoprocessing tools in a Python toolbox are under review together.",
+        "\"MTBS Burn Severity\", \"RAVG Burn Severity\" and \"BAER Burn Severity\" find fires by name, year and place in the catalog of the Burn Severity Portal of the United States Government, write their perimeters, and fetch each fire's classified raster from public image services, cut to the fire's perimeter.  They can also ask the portal to prepare the fires' data bundles, which the portal then sends by e-mail.  One engine (`burn_severity.py`) and one window serve the three.",
+        "\"Load Burn Severity Bundle\" (`burn_severity_bundle.py`) takes such a bundle as it arrives, a zip file or a folder already unpacked.  It writes every fire's perimeter to one feature class, copies every raster and gives each classified raster the names of its classes, and summarizes each fire in a table."
+      ],
+      "classes": [
+        "MTBSBurnSeverity",
+        "RAVGBurnSeverity",
+        "BAERBurnSeverity",
+        "LoadBurnSeverityBundle"
+      ],
+      "engines": [
+        [
+          "burn_severity.py",
+          "The engine of the three tools that find fires."
+        ],
+        [
+          "burn_severity_bundle.py",
+          "The engine of Load Burn Severity Bundle."
+        ],
+        [
+          "gbif_occurrences.py",
+          "The engine of another tool.  These tools use some of its helper functions: under review so far as these tools use it."
+        ]
+      ],
+      "code": [
+        [
+          "WildlifeTools\\OnlineData\\BurnSeverity\\",
+          "The window of the three tools that find fires (C#, WPF).  It cannot be opened here: review it by reading."
+        ]
+      ],
+      "pages": [
+        [
+          "data-tools/mtbs-burn-severity.html",
+          "The help page of MTBS Burn Severity."
+        ],
+        [
+          "data-tools/ravg-burn-severity.html",
+          "The help page of RAVG Burn Severity."
+        ],
+        [
+          "data-tools/baer-burn-severity.html",
+          "The help page of BAER Burn Severity."
+        ],
+        [
+          "data-tools/load-burn-severity-bundle.html",
+          "The help page of Load Burn Severity Bundle."
+        ]
+      ],
+      "context_pages": [
+        [
+          "data-tools/about-online-datasets.html",
+          "A page about all the online data tools of the add-in."
+        ]
+      ],
+      "files": [
+        {
+          "to": "bundles\\bsp_942i83defoml085k8fkv.zip",
+          "from": "{test_project}\\Fire_data_downloads\\bsp_942i83defoml085k8fkv.zip",
+          "what": ""
+        },
+        {
+          "to": "bundles\\bsp_b1uj86c0mjho3y7lbqlz.zip",
+          "from": "{test_project}\\Fire_data_downloads\\bsp_b1uj86c0mjho3y7lbqlz.zip",
+          "what": ""
+        },
+        {
+          "to": "bundles\\bsp_jg5kia2opheg1xbxgi0i.zip",
+          "from": "{test_project}\\Fire_data_downloads\\bsp_jg5kia2opheg1xbxgi0i.zip",
+          "what": ""
+        },
+        {
+          "to": "bundles\\bsp_rsihjvhsxhnxlyacln48.zip",
+          "from": "{test_project}\\Fire_data_downloads\\bsp_rsihjvhsxhnxlyacln48.zip",
+          "what": "`bundles\\`: four data bundles as the portal delivered them, to load with Load Burn Severity Bundle."
+        }
+      ],
+      "datasets": [],
+      "run_notes": [],
+      "web": {
+        "hosts": [
+          "edcintl.cr.usgs.gov",
+          "imagery.geoplatform.gov"
+        ],
+        "live": "Searches of the fire catalog and fetches of fires' classified rasters from the public image services, which need no account.",
+        "never": "The request for data bundles.  It puts a job in the portal's queue and makes the portal send e-mail.  Do not run it in any form, to any address.  The guard refuses the portal's host.  Review that path by reading it.",
+        "caps": "At most 3 fires' rasters in one run, and at most 5 live runs in the whole review.",
+        "requests": 40
+      }
+    },
+    {
+      "slug": "naip",
+      "title": "NAIP Imagery",
+      "released": true,
+      "what": [
+        "\"NAIP Imagery\" is a geoprocessing tool in a Python toolbox.  It writes aerial imagery of the National Agriculture Imagery Program for a study area as one raster of four bands, and optionally rasters of NDVI and NDWI.  It reads exactly the cells of the study area out of cloud-optimized image files on Microsoft's Planetary Computer, through GDAL, with a short-lived token that anyone may ask for.  When that source fails it falls back to an image service of the USGS."
+      ],
+      "classes": [
+        "NAIPImagery"
+      ],
+      "engines": [
+        [
+          "naip_imagery.py",
+          "The tool's engine."
+        ]
+      ],
+      "code": [
+        [
+          "WildlifeTools\\OnlineData\\Naip\\NaipButton.cs",
+          "The ribbon button that opens the tool (with `addin\\WildlifeTools\\Config.daml`)."
+        ]
+      ],
+      "pages": [
+        [
+          "data-tools/naip-imagery.html",
+          "The tool's help page."
+        ]
+      ],
+      "context_pages": [
+        [
+          "data-tools/about-online-datasets.html",
+          "A page about all the online data tools of the add-in."
+        ]
+      ],
+      "files": [],
+      "datasets": [],
+      "run_notes": [],
+      "web": {
+        "hosts": [
+          "planetarycomputer.microsoft.com",
+          "imagery.nationalmap.gov"
+        ],
+        "live": "Small runs of the tool.  The tool asks the Planetary Computer for its own short-lived token, as any user's run does, and GDAL then reads from the image files.",
+        "never": "A token written to a file, a message or the report, or used outside the tool's own run; and the download of a whole image.",
+        "caps": "Use an area of 1 square kilometer at most, inside `Study_Area_Small` where that serves.  At most 4 live runs in the whole review.  The guard counts the catalog searches and token requests that Python makes; GDAL's own reads of the images are not counted, which is why the area must stay small.",
+        "requests": 25
+      }
+    }
+  ]
+}

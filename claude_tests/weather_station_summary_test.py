@@ -100,6 +100,14 @@ class Messages(object):
 
 
 work = tempfile.mkdtemp(prefix="wss_test_")
+
+# ---- the settings file and the default folder of Weather Station Data stay out of the user's own -----------
+# Section 10 runs that tool with a downloads folder, and a run REMEMBERS the folder it is given. Until 24
+# December 2026 this suite left the user's own setting pointing at its temporary folder after every run.
+REAL_SETTINGS = W.settings_path()
+REAL_BEFORE = (os.path.isfile(REAL_SETTINGS), os.path.getmtime(REAL_SETTINGS) if os.path.isfile(REAL_SETTINGS) else None)
+W.settings_path = lambda: os.path.join(work, "appdata", "weather_station_settings.json")
+W.default_folder = lambda: os.path.join(work, "home", "Weather_Station_downloads")
 arcpy.env.overwriteOutput = True
 arcpy.env.scratchWorkspace = work
 gdb = arcpy.management.CreateFileGDB(work, "t.gdb").getOutput(0)
@@ -2521,6 +2529,8 @@ check("a table asked for in a folder with no extension is a dBASE table, and no 
 
 shutil.rmtree(weather_stand_in.FILES, ignore_errors=True)
 arcpy.management.ClearWorkspaceCache()
+check("the user's own Weather Station Data settings file was not touched", REAL_BEFORE == (
+    os.path.isfile(REAL_SETTINGS), os.path.getmtime(REAL_SETTINGS) if os.path.isfile(REAL_SETTINGS) else None))
 shutil.rmtree(work, ignore_errors=True)
 print("%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
