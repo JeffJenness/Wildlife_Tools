@@ -60,6 +60,14 @@ BundleError = B.FireError
 ACRE_M2 = 4046.8564224
 FOLDER = "Burn_Severity_Bundles"
 
+# RAVG's four classes of basal area loss, which only its earlier bundles hold. The classes and the colors
+# are the bundle's own: the classes as its ..._ravg_metadata.txt lists them ("1 = 0% BA mortality, 2 = 0% <=
+# BA mort < 25%, 3 = 25% <= BA mort < 75%, 4 = BA mort >= 75%"), the colors from the raster's color table
+# (the Initial assessment of the Prisoner Lake fire of 2012, read 26 December 2026).
+BA4_CLASSES = [
+    B._c(1, "0% basal area loss", 0, 100, 0), B._c(2, ">0% to <25%", 0, 255, 0),
+    B._c(3, "25% to <75%", 255, 255, 0), B._c(4, "75% to 100%", 255, 0, 0)]
+
 # product token of a file name -> (what it is, kind, classes for a classified raster, long name)
 PRODUCTS = {
     "dnbr": ("continuous", None, "dNBR: differenced Normalized Burn Ratio (pre-fire NBR minus post-fire NBR, times 1000)"),
@@ -75,8 +83,23 @@ PRODUCTS = {
     "barc4": ("classified", B.SBS_CLASSES, "BAER Burned Area Reflectance Classification (BARC), 4 classes"),
     "barc": ("classified", B.SBS_CLASSES, "BAER Burned Area Reflectance Classification (BARC), 4 classes"),
     "barc256": ("continuous", None, "BAER Burned Area Reflectance Classification (BARC), 256 values"),
+    # RAVG's earlier bundles (see find_dated). Their metadata file says that the NDVI takes the place of
+    # the NBR "when using alternative imagery", that is, where the satellite images are not Landsat's.
+    "dndvi": ("continuous", None, "dNDVI: differenced Normalized Difference Vegetation Index, which RAVG used in "
+                                  "place of dNBR with satellite images other than Landsat's"),
+    "rdndvi": ("continuous", None, "RdNDVI: Relative differenced Normalized Difference Vegetation Index, which "
+                                   "RAVG used in place of RdNBR with satellite images other than Landsat's"),
+    "ba4": ("classified", BA4_CLASSES, "RAVG percent basal area loss, 4 classes"),
+    # ("Ba7class listed above with no data class (Class 9) burned into data layer": the metadata file's
+    # words. No such file was in the bundle read; class 9 is the mask class of BA7_CLASSES.)
+    "ba7_unmappable": ("classified", B.BA7_CLASSES, "RAVG percent basal area loss, 7 classes, with the cells that "
+                                                    "could not be assessed as class 9"),
 }
 EVENT = re.compile(r"^[a-z]{2}\d{13,}$", re.I)
+# <fire ID>_<date>_..., the names of the files of RAVG's earlier bundles (see find_dated)
+DATED = re.compile(r"^(?P<event>[a-z]{2}\d{13,})_(?P<rest>\d{8}_.+)$", re.I)
+PROGRAM_WORDS = ("MTBS", "RAVG", "BAER")
+RAVG_TOKENS = ("ba", "cc", "cbi", "ba4", "ba7", "cc5", "cbi4")
 OLD_SKIP = ("utm", "alb", "albers", "30m")             # words of an older file name that say nothing of the product
 OLD_PRODUCTS = {"barc4": "barc4", "barc": "barc", "barc256": "barc256", "barca": "barca", "dnbr": "dnbr",
                 "pre": "pre", "prefire": "pre", "post": "post"}
@@ -179,7 +202,8 @@ def _holds_another_bundle(folder, names):
     for _base, _dirs, files in os.walk(folder):
         for f in files:
             stem, ext = os.path.splitext(f)
-            if ext.lower() in (".tif", ".shp") and NAME.match(stem) and f.lower() not in names:
+            if (ext.lower() in (".tif", ".shp") and (NAME.match(stem) or DATED.match(stem))
+                    and f.lower() not in names):
                 return True
     return False
 
@@ -242,27 +266,154 @@ def find_fires(folder):
             else:
                 d.setdefault("found", []).append((product, dates[-1] if dates else "", os.path.join(base, f)))
     for d in fires.values():
-        found = d.pop("found", [])
-        # The satellite images (..._<date>_<sensor>_refl) carry one date each, and it is all that tells
-        # the image before the fire from the one after: their names keep it, and say which is which.
-        images = sorted((i for i in found if i[0].split("_")[-1] == "refl"), key=lambda i: (i[1], i[0]))
-        two = len(images) == 2 and images[0][1] and images[0][1] != images[1][1]
-        for n, (product, date, path) in enumerate(images):
-            label = "_".join(w for w in (("pre", "post")[n] if two else "", date, product) if w)
-            k = 2
-            while label in d["rasters"]:
-                label = "{}_{}_{}".format(k, date, product)
-                k += 1
-            d["rasters"][label] = path
-        rest = [i for i in found if i[0].split("_")[-1] != "refl"]
-        for product in sorted(set(i[0] for i in rest)):
-            same = sorted(i for i in rest if i[0] == product)
-            if len(same) == 1:
-                d["rasters"][product] = same[0][2]
-            else:
-                for n, (_p, date, path) in enumerate(same, 1):
-                    d["rasters"]["{}_{}".format(date or n, product)] = path
+        _label_found(d)
     return fires
+
+
+def _label_found(d):
+    """Names the rasters a fire's folder was found to hold (``found``:
+    product, date, path) by their products, into ``rasters``."""
+    found = d.pop("found", [])
+    # The satellite images (..._<date>_<sensor>_refl) carry one date each, and it is all that tells
+    # the image before the fire from the one after: their names keep it, and say which is which.
+    images = sorted((i for i in found if i[0].split("_")[-1] == "refl"), key=lambda i: (i[1], i[0]))
+    two = len(images) == 2 and images[0][1] and images[0][1] != images[1][1]
+    for n, (product, date, path) in enumerate(images):
+        label = "_".join(w for w in (("pre", "post")[n] if two else "", date, product) if w)
+        k = 2
+        while label in d["rasters"]:
+            label = "{}_{}_{}".format(k, date, product)
+            k += 1
+        d["rasters"][label] = path
+    rest = [i for i in found if i[0].split("_")[-1] != "refl"]
+    for product in sorted(set(i[0] for i in rest)):
+        same = sorted(i for i in rest if i[0] == product)
+        if len(same) == 1:
+            d["rasters"][product] = same[0][2]
+        else:
+            for n, (_p, date, path) in enumerate(same, 1):
+                d["rasters"]["{}_{}".format(date or n, product)] = path
+
+
+def find_dated(folder, fires):
+    """Add to ``fires`` the fires of a bundle whose files are named
+    <fire ID>_<date>_<date>_<product>: the way RAVG named the files of its
+    earlier bundles, which the portal still sends for the assessments its
+    catalog marks "nonstandard" (Jeff's run of 26 December 2026: the
+    Initial assessment of the Prisoner Lake fire of 2012, as the portal
+    sent it). Such a bundle holds GeoTIFFs, its perimeter as
+    ..._burn_bndy.shp and a text file, ..._metadata.txt, that names each
+    raster and its classes; a satellite image is <fire ID>_<date>_<sensor>
+    _refl. The names give no program and no map ID. The bundle was taken
+    for BAER's older form: the run said it held Imagine files and no
+    perimeter, took the perimeter from the catalog, named the rasters by
+    their files and gave the class rasters no class names.
+
+    The program is read from the folders above the files (ravg/2012/<fire
+    ID>), or from the name of a file beside them (..._ravg_metadata.txt),
+    or, failing both, is RAVG where a raster is one of RAVG's products. A
+    folder that tells no program is left to ``find_older``. A fire that is
+    there twice is read from the folder with the most files, as in
+    ``find_fires``. Returns the keys added."""
+    taken = set()
+    for d in fires.values():
+        for p in [d.get("perimeter")] + list(d["rasters"].values()):
+            if p:
+                taken.add(os.path.normcase(os.path.dirname(p)))
+    places = {}                                # key -> {folder: [(extension, product, dates, path)]}
+    words = {}                                 # folder -> the assessment its metadata file names
+    for base, _dirs, files in os.walk(folder):
+        if os.path.normcase(base) in taken:
+            continue
+        hits = []
+        for f in sorted(files):
+            stem, ext = os.path.splitext(f)
+            ext = ext.lower()
+            m = DATED.match(stem) if ext in (".tif", ".img", ".shp") else None
+            if not m:
+                continue
+            tokens = m.group("rest").split("_")
+            dates = [t for t in tokens if re.match(r"^\d{8}$", t)]
+            product = "_".join(t for t in tokens if not re.match(r"^\d{8}$", t)).lower()
+            if product:
+                hits.append((m.group("event").upper(), ext, product, dates, os.path.join(base, f)))
+        # the mark of this way of naming is the PAIR of dates, of the images before and after the fire: a
+        # folder without one file so named is not taken here (BAER's older files are named in their own ways)
+        if not any(len(h[3]) > 1 for h in hits):
+            continue
+        parts = [p.upper() for p in os.path.relpath(base, folder).replace("/", "\\").split("\\")]
+        named = [w.upper() for f in files for w in re.split(r"[_\-\s.]+", f)]
+        program = ([p for p in parts if p in PROGRAM_WORDS] + [w for w in named if w in PROGRAM_WORDS] + [
+            "RAVG" for h in hits if h[1] != ".shp" and h[2].split("_")[-1] in RAVG_TOKENS] + [None])[0]
+        if not program:
+            continue
+        for event, ext, product, dates, path in hits:
+            places.setdefault((program, event, ""), {}).setdefault(base, []).append((ext, product, dates, path))
+        words[base] = _assessment_in(base, files)
+    added = []
+    for key in sorted(places):
+        dirs = places[key]
+        order = sorted(dirs, key=lambda b: (-len(dirs[b]), b.lower()))
+        d = {"perimeter": None, "rasters": {}, "pre": None, "post": None, "dated": True, "dirs": [order[0]],
+             "assessment": words.get(order[0])}
+        if len(order) > 1:
+            d["twice"] = (order[0], order[1:])
+        for ext, product, dates, path in dirs[order[0]]:
+            if len(dates) > 1:
+                d["pre"], d["post"] = dates[0], dates[-1]
+            if ext == ".shp":
+                if "burn" in product or "bndy" in product or "perim" in product or d["perimeter"] is None:
+                    d["perimeter"] = path
+            else:
+                d.setdefault("found", []).append((product, dates[-1], path))
+        _label_found(d)
+        fires[key] = d
+        added.append(key)
+    return added
+
+
+def _assessment_in(base, files):
+    """"Initial" or "Extended", as the metadata text file of a bundle of
+    the dated form says ("Type of assessment: Initial"); None when the
+    folder holds no such file or the file does not say."""
+    for f in sorted(files):
+        if not f.lower().endswith("_metadata.txt"):
+            continue
+        try:
+            with open(os.path.join(base, f), encoding="utf-8", errors="replace") as fh:
+                text = fh.read(200000)
+        except OSError:
+            continue
+        m = re.search(r"Type of assessment:[ \t]*([A-Za-z]+)", text)
+        if m:
+            return m.group(1).capitalize()
+    return None
+
+
+def dated_attributes(attrs, program, event, d):
+    """What the perimeter of a bundle of the dated form says of its fire,
+    under the names the portal's usual perimeters use. Its shapefile has
+    Fire_ID, Fire_Name, Year, StartMonth, StartDay, Acres and Comment; the
+    kind of assessment is in the bundle's metadata text file; it gives no
+    map ID, no fire type and no thresholds. The fire's name is written in
+    capitals, as the portal's catalog and its usual bundles write it (this
+    bundle says "Prisoner Lake", the catalog "PRISONER LAKE"), so that the
+    rasters of one fire are named alike whichever tool made them."""
+    out = dict(attrs)
+    out["MAP_PROG"] = program
+    out["EVENT_ID"] = str(attrs.get("FIRE_ID") or "").strip().upper() or event
+    out["INCID_NAME"] = str(attrs.get("FIRE_NAME") or "").strip().upper() or None
+    try:
+        out["IG_DATE"] = "{:04d}-{:02d}-{:02d}".format(
+            int(attrs.get("YEAR")), int(attrs.get("STARTMONTH")), int(attrs.get("STARTDAY")))
+        if not (1 <= int(attrs.get("STARTMONTH")) <= 12 and 1 <= int(attrs.get("STARTDAY")) <= 31):
+            out["IG_DATE"] = None
+    except (TypeError, ValueError):
+        out["IG_DATE"] = None
+    out["BURNBNDAC"] = attrs.get("ACRES")
+    out["ASMNT_TYPE"] = d.get("assessment")
+    out["MAP_ID"] = None
+    return out
 
 
 def untar(path):
@@ -315,6 +466,9 @@ def find_older(folder, fires):
         for p in [d.get("perimeter")] + list(d["rasters"].values()):
             if p:
                 taken.add(os.path.normcase(os.path.dirname(p)))
+        # (the other copy of a fire that is in the bundle twice is not an older fire: the run names it itself)
+        for p in (d.get("twice") or (None, ()))[1]:
+            taken.add(os.path.normcase(p))
     for base, _dirs, files in list(os.walk(folder)):
         if os.path.normcase(base) not in taken and event_of(base)[1]:
             for f in files:
@@ -466,8 +620,8 @@ def describe_raster(path):
 def classify_product(product, a, nodata, is_byte, np):
     """(kind, classes, long name) of a raster, from its product token
     and, for a token this tool does not know, from its values."""
-    token = product.split("_")[-1]
-    for key in (product, token):
+    tokens = product.split("_")
+    for key in (product, "_".join(tokens[-2:]), tokens[-1]):
         if key in PRODUCTS:
             kind, classes, long_name = PRODUCTS[key]
             return kind, classes, long_name
@@ -694,8 +848,15 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
     if unpacked:
         say("Unpacked the zip file into {}.".format(folder))
     fires = find_fires(folder)
+    dated = find_dated(folder, fires)
     older = find_older(folder, fires)
     unread = find_unread(folder, fires)
+
+    def some_of(keys):
+        """'The fire', 'All 3 fires' or '2 of the 5 fires'."""
+        if len(keys) == len(fires):
+            return "The fire" if len(fires) == 1 else "All {} fires".format(n0(len(fires)))
+        return "{} of the {} fires".format(n0(len(keys)), n0(len(fires)))
 
     def unread_words():
         return "; ".join("{} ({})".format(rel, ", ".join("{} {}".format(n, e) for e, n in sorted(exts.items())))
@@ -718,25 +879,47 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
                  "was" if len(unread) == 1 else "were", unread_words(), folder))
     for key in sorted(k for k in fires if fires[k].get("twice")):
         kept, others = fires[key]["twice"]
-        warn("{} fire {} (map ID {}) is in this bundle {}, in folders that hold files of the same names. It was "
+        warn("{} fire {}{} is in this bundle {}, in folders that hold files of the same names. It was "
              "loaded from {}. The files in {} were NOT LOADED. To load that copy, run the tool on that folder "
              "alone, with another output place: in the same place its rasters would replace these.".format(
-                 key[0], key[1], key[2], "twice" if len(others) == 1 else "{} times".format(len(others) + 1),
+                 key[0], key[1], " (map ID {})".format(key[2]) if key[2] else "",
+                 "twice" if len(others) == 1 else "{} times".format(len(others) + 1),
                  os.path.relpath(kept, folder), "; ".join(os.path.relpath(o, folder) for o in others)))
+    if dated:
+        # (Jeff's run of 26 December 2026: a RAVG bundle of this kind was taken for BAER's older form)
+        say("{} came with files named in an earlier way, by the fire's ID and the dates of its two satellite "
+            "images, as RAVG named the files of its earlier assessments. Such a bundle is read like any other: "
+            "its own perimeter, its rasters under the names of their products, and its classes as the bundle's "
+            "metadata text file lists them. Its files give no map ID, so that field of the perimeters is "
+            "empty.".format(some_of(dated)))
     catalog = {}
     if older:
-        say("{} of the {} came in the portal's older form: rasters in ERDAS Imagine (.img) format, some inside a "
-            "tar archive, named differently for each fire. Such a bundle holds the first classification of the fire (BARC), "
-            "its dNBR and the satellite images, and no soil burn severity raster and no perimeter. All of its "
-            "rasters are loaded, under the names their files have, and the perimeter is taken from the fire "
-            "catalog of the Burn Severity Portal.".format(
-                n0(len(older)), "fire" if len(fires) == 1 else "fires"))
+        # The words about BARC are true of BAER's older bundles only, and were said of any fire that came
+        # here (a RAVG bundle, 26 December 2026): a fire of another program gets words of its own.
+        baer = [k for k in older if k[0] == "BAER"]
+        rest = [k for k in older if k[0] != "BAER"]
+        if baer:
+            say("{} came in the portal's older form: rasters in ERDAS Imagine (.img) format, some inside a "
+                "tar archive, named differently for each fire. Such a bundle holds the first classification of "
+                "the fire (BARC), its dNBR and the satellite images, and no soil burn severity raster and no "
+                "perimeter. All of its rasters are loaded, under the names their files have, and the perimeter "
+                "is taken from the fire catalog of the Burn Severity Portal.".format(some_of(baer)))
+        if rest:
+            say("{} ({}) came with files that are not named as the portal names a bundle's files. All of the "
+                "rasters there are loaded, under the names their files have and without names for their "
+                "classes, and the perimeter is taken from the fire catalog of the Burn Severity Portal.".format(
+                    some_of(rest), ", ".join(sorted(set(k[0] for k in rest)))))
         step(3, "Asking the fire catalog for the perimeters of the older fires...")
+        listed = {}                            # (program, fire ID) -> the assessments the catalog lists
         for program in sorted(set(k[0] for k in older)):
             try:
                 for f in B.search(program, fire_ids=sorted(k[1] for k in older if k[0] == program)):
-                    ev = str((f.get("properties") or {}).get("event_id") or "").upper()
+                    props = f.get("properties") or {}
+                    ev = str(props.get("event_id") or "").upper()
                     catalog.setdefault((program, ev), f)
+                    one = "{}, map ID {}".format(props.get("asmt_type") or "assessment not named", props.get("map_id"))
+                    if one not in listed.setdefault((program, ev), []):
+                        listed[(program, ev)].append(one)
             except BundleError as e:
                 warn("The fire catalog could not be read ({}), so the fires in the older form have no perimeter "
                      "and no name here, and their continuous rasters are summarized over their whole rectangle "
@@ -750,6 +933,14 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
         if lost and catalog:
             warn("The fire catalog has no {} fire with the ID {}, so {} no perimeter and no name here.".format(
                 older[0][0], ", ".join(lost), "it has" if len(lost) == 1 else "they have"))
+        # A fire the catalog lists more than once (Initial and Extended) got the perimeter of the first row
+        # the catalog gave, and nothing said so (26 December 2026: the Prisoner Lake fire of 2012, whose two
+        # assessments have perimeters of 5,526 and 3,641 acres).
+        for (program, ev), rows_ in sorted(listed.items()):
+            if len(rows_) > 1 and (program, ev, "") in older:
+                warn("The fire catalog lists {} assessments of {} fire {} ({}), and the files of this bundle do "
+                     "not say which of them they are. The perimeter and what is said of the fire here are those "
+                     "of the first ({}).".format(n0(len(rows_)), program, ev, "; ".join(rows_), rows_[0]))
 
     scratch = arcpy.env.scratchFolder
     today = datetime.date.today().strftime("%Y-%m-%d")
@@ -777,6 +968,8 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
             for n in empty_numbers(d["perimeter"]):
                 if n in attrs:
                     attrs[n] = None                        # empty in the bundle, not 0 (see empty_numbers)
+        if d.get("dated"):
+            attrs = dated_attributes(attrs, program, event, d)
         if d.get("older") and (program, event) in catalog:
             attrs, shape = catalog_perimeter(catalog[(program, event)], arcpy)
         fire_name = str(attrs.get("INCID_NAME") or event)
@@ -801,7 +994,9 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
         d = fires[key]
         attrs, shape, fire_name, year = facts[key]
         say("{} {} {} ({}{}): {}.".format(
-            program, fire_name, year or "", event, ", older form" if d.get("older") else "",
+            program, fire_name, year or "", event,
+            ", older form" if d.get("older")
+            else ", {} assessment".format(d["assessment"]) if d.get("dated") and d.get("assessment") else "",
             ", ".join(sorted(d["rasters"])) or "no rasters"))
         if shape is not None:
             perims.append((key, attrs, shape, fire_name, year))

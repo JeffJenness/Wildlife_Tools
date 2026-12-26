@@ -596,6 +596,20 @@ check("fire ID with a map ID: that assessment alone; the other is said to be lef
       isinstance(r, dict) and r["written"] == 1 and table(o)[0]["assessment"] == "Initial"
       and m.has("1 other assessment of these fires was left out") and m.warned("The MTBS catalog has no assessment for this entry: AZ3525811164320190721:999."),
       (repr(r), m.lines, m.warnings))
+# (Jeff's run of 26 December 2026, the Prisoner Lake fire of 2012 by its Initial assessment alone: the raster's
+# metadata said that the image service does not tell which assessment its cells show, and the messages did not)
+check("fire ID with a map ID, perimeters only: nothing is said of the image service",
+      not m.has("does not say which assessment its cells show"), m.lines)
+r, o, m = run(fire_ids="AZ3525811164320190721:10016002", products=[B.PRODUCT_MTBS], raster_workspace=ras_gdb)
+check("fire ID with a map ID, with rasters: the run says that the perimeter is the assessment's own, and that the "
+      "image service holds one raster and does not say which assessment its cells show",
+      isinstance(r, dict) and m.has("1 other assessment of these fires was left out: the fire IDs name particular "
+                                    "assessments (a fire ID, a colon and a map ID), and only those were asked for. "
+                                    "The perimeters are those of the assessments asked for. The classified rasters "
+                                    "come from the image service, which holds one raster for a fire's year, a mosaic "
+                                    "of the year's fires, and does not say which assessment its cells show. The data "
+                                    "bundle of an assessment holds that assessment's own rasters."),
+      (repr(r), m.lines))
 
 # sources that have nothing, fail, or hold only part of a fire
 portal = fresh()

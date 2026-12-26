@@ -202,7 +202,11 @@ FIELDS = [
     # 255 of the first releases, which cut it without a word, in 30 of them before the words that name the
     # model used. A value longer than its field is still cut, and now the run says so: see cut_note.)
     ("comment", "Comment", "TEXT", 2000, "comment", "The analyst's comment on the assessment."),
-    ("map_id", "Map ID", "LONG", None, "map_id", "The portal's number for this assessment."),
+    # "Map ID" is the programs' "Mapping ID (ID for a specific mapping activity)": said in full here because
+    # a reader of ArcGIS Pro takes "map" for one of its maps (Jeff, 26 December 2026).
+    ("map_id", "Map ID", "LONG", None, "map_id",
+     "The Burn Severity Portal's number for this mapping of the fire, meaning this assessment of the fire by "
+     "this program. A map ID has nothing to do with a map in ArcGIS Pro."),
     ("irwin_id", "IRWIN ID", "TEXT", 60, "irwinid", "The fire's identifier in the interagency IRWIN system, where it has one."),
     ("portal_url", "On the Burn Severity Portal", "TEXT", 200, None,
      "The Burn Severity Portal's interactive viewer for this program, where the fire's data bundle can be asked for."),
@@ -1653,10 +1657,17 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
                 program, "1 of these assessments" if repeats == 1 else "some of these assessments",
                 "1 repeated row was left out" if repeats == 1 else "{} repeated rows were left out".format(n0(repeats))))
     if left_out:
+        # A fire asked for by ONE of its assessments still gets the image service's one raster, and the run
+        # said so only when two rows of the fire were in it (Jeff's run of the Prisoner Lake fire of 2012,
+        # Initial alone, 26 December 2026: the raster's metadata said it, the messages did not).
         say("{} of these fires {} left out: the fire IDs name particular assessments (a fire ID, a colon "
-            "and a map ID), and only those were asked for.".format(
+            "and a map ID), and only those were asked for.{}".format(
                 "1 other assessment" if left_out == 1 else "{} other assessments".format(n0(left_out)),
-                "was" if left_out == 1 else "were"))
+                "was" if left_out == 1 else "were",
+                " The perimeters are those of the assessments asked for. The classified rasters come from the "
+                "image service, which holds one raster for a fire's year, a mosaic of the year's fires, and "
+                "does not say which assessment its cells show. The data bundle of an assessment holds that "
+                "assessment's own rasters." if products and fires else ""))
     if area_geoms and fires:
         say("The study area only selects the fires. Each fire that touches it is written whole, with the parts "
             "of it that lie outside the study area; nothing is clipped.")

@@ -772,7 +772,7 @@ r5 = BB.run(old_bundle, gdb3, out_perimeters=p3, out_summary=s3, messages=m)
 check("older form: the catalog is asked once, for this fire only",
       asked == [("BAER", {"fire_ids": [OLD]})], asked)
 check("older form: the run explains the older form, and names the fire from the catalog",
-      m.has("1 of the fire came in the portal's older form") and m.has("BAER WALLOW 2011 (%s, older form): "
+      m.has("The fire came in the portal's older form") and m.has("BAER WALLOW 2011 (%s, older form): "
                                                                       "barc256, barc4, dnbr, post_20110605." % OLD),
       m.lines[:4])
 check("older form: four rasters are loaded",
@@ -1079,6 +1079,218 @@ check("older form of two programs, and the catalog says that requests are limite
       "given once, and the rasters are loaded",
       limited_calls == ["BAER"] and len([w for w in m18.warnings if "The fire catalog could not be read" in w]) == 1
       and m18.warned("limiting requests") and len(r18["rasters"]) == 2, (limited_calls, m18.warnings, r18["rasters"]))
+check("older form of two programs: the words about BARC are said of the BAER fire alone, and the fire of another "
+      "program gets words of its own",
+      m18.has("1 of the 2 fires came in the portal's older form: rasters in ERDAS Imagine (.img) format")
+      and m18.has("1 of the 2 fires (RAVG) came with files that are not named as the portal names a bundle's files")
+      and len([x for x in m18.lines if "(BARC)" in x]) == 1, m18.lines[:4])
+
+# ---- RAVG's earlier way of naming a bundle's files: <fire ID>_<date>_<date>_<product>, with the perimeter and a
+#      metadata text file beside the rasters, and no program or map ID in the names. (Jeff's run of 26 December
+#      2026: the bundle the portal sent for the Initial assessment of the Prisoner Lake fire of 2012 was taken for
+#      BAER's older form. The run said it held Imagine files and no perimeter, took the perimeter from the
+#      catalog, named the rasters by their files and gave the four class rasters no class names.)
+DT = "MT4700011300020120730"
+dated_bundle = os.path.join(work, "dated_bundle")
+dt_dir = os.path.join(dated_bundle, "ravg", "2012", DT.lower())
+os.makedirs(dt_dir)
+dt = os.path.join(dt_dir, "%s_20110813_20120916_" % DT.lower())
+BA4_COUNTS = [(1, 30), (2, 40), (3, 30), (4, 20)]
+BA4 = classes_inside(BA4_COUNTS, 0)
+BA4[0, 0] = 4                  # RAVG cuts its class rasters to its own perimeter: every cell above 0 is counted
+BA7U_COUNTS = [(1, 20), (2, 10), (3, 10), (4, 20), (5, 20), (6, 20), (7, 10), (9, 10)]      # 9: could not be assessed
+CC5_COUNTS = [(1, 24), (2, 24), (3, 24), (4, 24), (5, 24)]
+BA_DEC = (RAMP / 16.0).astype(np.float32)
+write_raster(dt + "dndvi.tif", RAMP.astype(np.int16), 32612, nodata=-32768)
+write_raster(dt + "rdndvi.tif", (2000 - RAMP).astype(np.int16), 32612)
+write_raster(dt + "rdndvi_ba.tif", BA_DEC, 32612)
+write_raster(dt + "rdndvi_ba4.tif", BA4, 32612, colors=True)
+write_raster(dt + "rdndvi_ba7.tif", classes_inside(BA7_COUNTS, 0), 32612, colors=True)
+write_raster(dt + "rdndvi_cbi4.tif", classes_inside(CBI4_COUNTS, 0), 32612, colors=True)
+write_raster(dt + "rdndvi_cc5.tif", classes_inside(CC5_COUNTS, 0), 32612, colors=True)
+write_raster(dt + "rdndvi_ba7_unmappable.tif", classes_inside(BA7U_COUNTS, 0), 32612, colors=True)
+write_raster(os.path.join(dt_dir, "%s_20110813_s4_refl.tif" % DT.lower()), IMAGE, 32612)
+write_raster(os.path.join(dt_dir, "%s_20120916_s4_refl.tif" % DT.lower()), IMAGE, 32612)
+
+
+def write_dated_perimeter(path, epsg, fire_id, name, acres):
+    """The perimeter as such a bundle holds it: other field names, and no program, map ID or assessment."""
+    folder_, name_ = os.path.split(path)
+    fc = arcpy.management.CreateFeatureclass(folder_, name_, "POLYGON",
+                                             spatial_reference=arcpy.SpatialReference(epsg))[0]
+    spec = [("Area", "DOUBLE"), ("Perimeter", "DOUBLE"), ("Acres", "DOUBLE"), ("Fire_ID", "TEXT"),
+            ("Fire_Name", "TEXT"), ("Year", "LONG"), ("StartMonth", "LONG"), ("StartDay", "LONG"),
+            ("Confidence", "TEXT"), ("Comment", "TEXT")]
+    for nm, kind in spec:
+        arcpy.management.AddField(fc, nm, kind, field_length=60 if kind == "TEXT" else None)
+    shape = arcpy.Polygon(arcpy.Array([arcpy.Point(x, y) for x, y in PERIM + PERIM[:1]]), arcpy.SpatialReference(epsg))
+    with arcpy.da.InsertCursor(fc, ["SHAPE@"] + [s[0] for s in spec]) as c:
+        c.insertRow([shape, 108000.0, 1320.0, acres, fire_id, name, 2012, 7, 30, "", ""])
+
+
+write_dated_perimeter(dt + "burn_bndy.shp", 32612, DT, "Test Lake", 26.69)
+with open(os.path.join(dt_dir, "%s_20110813_20120916_ravg_metadata.txt" % DT), "w") as fh:
+    fh.write("Identification_Information:\n  Description:\n    Supplemental_Information:\n"
+             "      Fire Name: TEST LAKE\n      Type of assessment: Initial\n      Pre-Fire Image Date: 2011-08-13\n")
+for extra in ("ravg_map.pdf", "ravg_table.xlsx"):
+    with open(os.path.join(dt_dir, "%s_20110813_20120916_%s" % (DT, extra)), "wb") as fh:
+        fh.write(b"not read by the tool")
+
+found = BB.find_fires(dated_bundle)
+check("dated names: the portal's usual way of reading finds nothing there", found == {}, found)
+added = BB.find_dated(dated_bundle, found)
+dkey = ("RAVG", DT, "")
+dd = found.get(dkey, {"rasters": {}})
+check("dated names: the fire is found, with its program from the folders above it and no map ID",
+      added == [dkey] and dd.get("dated") is True and not dd.get("older"), added)
+check("dated names: the perimeter is the bundle's own, and the assessment is read from its metadata text file",
+      os.path.basename(dd.get("perimeter") or "") == os.path.basename(dt + "burn_bndy.shp")
+      and dd.get("assessment") == "Initial" and (dd.get("pre"), dd.get("post")) == ("20110813", "20120916"),
+      (dd.get("perimeter"), dd.get("assessment"), dd.get("pre"), dd.get("post")))
+check("dated names: every raster is named for its product, and the two images for their dates",
+      sorted(dd["rasters"]) == ["dndvi", "post_20120916_s4_refl", "pre_20110813_s4_refl", "rdndvi", "rdndvi_ba",
+                                "rdndvi_ba4", "rdndvi_ba7", "rdndvi_ba7_unmappable", "rdndvi_cbi4", "rdndvi_cc5"],
+      sorted(dd["rasters"]))
+check("dated names: the older form's reading then takes nothing, and no folder is left unread",
+      BB.find_older(dated_bundle, found) == [] and BB.find_unread(dated_bundle, found) == [],
+      BB.find_unread(dated_bundle, found))
+check("dated names: with the fire's own folder as the bundle, the program is read from a file's name "
+      "(..._ravg_metadata.txt)", BB.find_dated(dt_dir, {}) == [dkey], BB.find_dated(dt_dir, {}))
+bare = os.path.join(work, "dated_bare", DT.lower())
+os.makedirs(bare)
+for fn in os.listdir(dt_dir):
+    if "ravg" not in fn.lower():
+        shutil.copy2(os.path.join(dt_dir, fn), os.path.join(bare, fn))
+check("dated names: with nothing that names a program, a folder with RAVG's products is RAVG's",
+      BB.find_dated(os.path.dirname(bare), {}) == [dkey], BB.find_dated(os.path.dirname(bare), {}))
+check("dated names: BAER's older form is not taken for it (its files are not named by the fire's ID and two dates)",
+      BB.find_dated(old_bundle, {}) == [], BB.find_dated(old_bundle, {}))
+single = os.path.join(work, "dated_single")
+os.makedirs(os.path.join(single, "baer", OLD.lower()))
+write_raster(os.path.join(single, "baer", OLD.lower(), "%s_20110605_barc4.img" % OLD.lower()), BARC4, 32612,
+             driver="HFA")
+check("dated names: a folder whose files carry the fire's ID and ONE date is left to the older form",
+      BB.find_dated(single, {}) == [] and BB.find_older(single, {}) == [("BAER", OLD, "")], BB.find_dated(single, {}))
+check("dated names: such files count as a bundle's own when a zip of the same name is unpacked beside them",
+      BB._holds_another_bundle(dated_bundle, set()) is True
+      and BB._holds_another_bundle(dated_bundle, set(fn.lower() for fn in os.listdir(dt_dir))) is False)
+a_ = np.zeros((2, 2), np.uint8)
+check("dated names: the four classes of basal area loss are named as the bundle's metadata lists them",
+      [(c["value"], c["name"]) for c in BB.classify_product("rdndvi_ba4", a_, None, True, np)[1]]
+      == [(1, "0% basal area loss"), (2, ">0% to <25%"), (3, "25% to <75%"), (4, "75% to 100%")],
+      BB.classify_product("rdndvi_ba4", a_, None, True, np)[1])
+check("dated names: dNDVI and RdNDVI are continuous rasters with names of their own, and the seven classes with "
+      "the cells that could not be assessed are the seven classes",
+      BB.classify_product("dndvi", a_, None, False, np)[0] == "continuous"
+      and BB.classify_product("dndvi", a_, None, False, np)[2].startswith("dNDVI: differenced Normalized Difference")
+      and BB.classify_product("rdndvi", a_, None, False, np)[2].startswith("RdNDVI: Relative differenced")
+      and BB.classify_product("rdndvi_ba7_unmappable", a_, None, True, np)[1] is B.BA7_CLASSES
+      and BB.classify_product("rdndvi_cbi4", a_, None, True, np)[1] is B.CBI4_CLASSES)
+
+gdb9 = arcpy.management.CreateFileGDB(work, "dated.gdb")[0]
+p9, s9 = os.path.join(gdb9, "perims"), os.path.join(gdb9, "summary")
+m = Msgs()
+r9 = BB.run(dated_bundle, gdb9, out_perimeters=p9, out_summary=s9, messages=m)      # (the catalog is not asked)
+check("dated names, a run: it says how the files are named, names the fire and its assessment, and says nothing of "
+      "an older form, of Imagine files or of BARC",
+      m.has("The fire came with files named in an earlier way, by the fire's ID and the dates of its two satellite "
+            "images") and m.has("RAVG TEST LAKE 2012 (%s, Initial assessment): dndvi, " % DT)
+      and not [x for x in m.lines + m.warnings if "older form" in x or "Imagine" in x or "BARC" in x], m.lines[:4])
+check("dated names, a run: the rasters are named for the fire and the product, as any bundle's",
+      sorted(os.path.basename(p) for p in r9["rasters"]) == sorted(
+          "RAVG_TEST_LAKE_2012_" + x for x in ("dndvi", "post_20120916_s4_refl", "pre_20110813_s4_refl", "rdndvi",
+                                                 "rdndvi_ba", "rdndvi_ba4", "rdndvi_ba7", "rdndvi_ba7_unmappable",
+                                                 "rdndvi_cbi4", "rdndvi_cc5")), r9["rasters"])
+check("dated names, a run: no class raster is 'of a kind this tool does not know'",
+      not m.warned("of a kind this tool does not know"), m.warnings)
+rows = [x for x in r9["rows"] if x[4] == "rdndvi_ba4"]
+check("dated names, a run: the four classes are named and every cell above 0 is counted (30, 40, 30 and 21 of 121): "
+      "the program cut the raster to its own perimeter",
+      sorted((x[6], x[7], x[8]) for x in rows) == [(1, "0% basal area loss", 30), (2, ">0% to <25%", 40),
+                                                    (3, "25% to <75%", 30), (4, "75% to 100%", 21)]
+      and all(close(x[11], 100.0 * x[8] / 121.0) for x in rows), [(x[6], x[7], x[8], x[11]) for x in rows])
+rows = [x for x in r9["rows"] if x[4] == "rdndvi_ba7_unmappable"]
+check("dated names, a run: class 9 of the seven classes is the mask class: named, without a percent, and not in "
+      "the total of the others (110 cells)",
+      sorted((x[6], x[8]) for x in rows) == sorted(BA7U_COUNTS)
+      and [x[7] for x in rows if x[6] == 9] == ["Masked"] and [x[11] for x in rows if x[6] == 9] == [None]
+      and all(close(x[11], 100.0 * x[8] / 110.0) for x in rows if x[6] != 9), [(x[6], x[7], x[8], x[11]) for x in rows])
+rows = [x for x in r9["rows"] if x[4] in ("dndvi", "rdndvi_ba")]
+check("dated names, a run: the continuous rasters are summarized inside the bundle's own perimeter (120 cells)",
+      sorted((x[4], x[8]) for x in rows) == [("dndvi", 120), ("rdndvi_ba", 120)]
+      and close([x[12] for x in rows if x[4] == "dndvi"][0], RAMP[INSIDE].astype(float).mean())
+      and close([x[12] for x in rows if x[4] == "rdndvi_ba"][0], BA_DEC[INSIDE].astype(float).mean()), rows)
+got = [row for row in arcpy.da.SearchCursor(p9, ["program", "fire_name", "fire_id", "fire_year", "ignition_date",
+                                                 "assessment", "acres", "fire_type", "map_id", "low_t", "SHAPE@"])]
+check("dated names, a run: the perimeter is the bundle's own, with what the bundle says of the fire: its name in "
+      "capitals as the catalog writes it, the date from the year, month and day, the assessment from the metadata "
+      "file, and no map ID, fire type or threshold",
+      len(got) == 1 and got[0][:6] == ("RAVG", "TEST LAKE", DT, 2012, "2012-07-30", "Initial")
+      and close(got[0][6], 26.69) and got[0][7:10] == (None, None, None)
+      and abs(got[0][-1].getArea("GEODESIC", "SQUAREMETERS") - 108000.0) < 216.0, got and got[0][:10])
+check("dated names, a run: the perimeters' metadata does not speak of an older form or of the catalog",
+      "older form" not in (arcpy.metadata.Metadata(p9).description or "")
+      and "fire catalog" not in (arcpy.metadata.Metadata(p9).description or ""))
+tab = dict((int(r_[0]), r_[1:]) for r_ in arcpy.da.SearchCursor(
+    os.path.join(gdb9, "RAVG_TEST_LAKE_2012_rdndvi_ba4"), ["Value", "Class_Name", "Red", "Green", "Blue", "Count"]))
+check("dated names, a run: the raster's attribute table names the four classes, in the colors of the bundle's own "
+      "raster",
+      tab == {1: ("0% basal area loss", 0, 100, 0, 30), 2: (">0% to <25%", 0, 255, 0, 40),
+              3: ("25% to <75%", 255, 255, 0, 30), 4: ("75% to 100%", 255, 0, 0, 21)}, tab)
+check("dated names, a run: a raster's description does not say that the bundle came in the older form",
+      "older form" not in (arcpy.metadata.Metadata(os.path.join(gdb9, "RAVG_TEST_LAKE_2012_rdndvi_ba4")).description
+                           or "x older form"))
+
+# the same fire's folder twice in one bundle
+twice_dated = os.path.join(work, "dated_twice")
+for sub in ("albers", "utm"):
+    shutil.copytree(dt_dir, os.path.join(twice_dated, sub, "ravg", "2012", DT.lower()))
+os.remove(os.path.join(twice_dated, "utm", "ravg", "2012", DT.lower(), os.path.basename(dt + "rdndvi_cc5.tif")))
+out_twice = os.path.join(work, "dated_twice_out")
+os.makedirs(out_twice)
+m = Msgs()
+r10 = BB.run(twice_dated, out_twice, messages=m)
+check("dated names, the fire's folder twice: one of the two is loaded (the one with more files), and the warning "
+      "names the other and has no empty map ID in it",
+      r10["fires"] == 1 and len(r10["rasters"]) == 10
+      and m.warned("RAVG fire %s is in this bundle twice, in folders that hold files of the same names. It was "
+                   "loaded from %s. The files in %s were NOT LOADED." % (
+                       DT, os.path.join("albers", "ravg", "2012", DT.lower()),
+                       os.path.join("utm", "ravg", "2012", DT.lower())))
+      and not m.warned("NOT LOADED, because this tool found no raster"), m.warnings)
+
+
+# ---- an older fire that the catalog lists twice: the run says whose perimeter it took
+def catalog_two(program, cancelled=None, with_geometry=True, limit=None, **criteria):
+    return [{"type": "Feature",
+             "properties": {"event_id": OLD, "incid_name": "WALLOW", "incid_type": "Wildfire", "map_prog": "BAER",
+                            "asmt_type": kind_, "map_id": map_id_, "ig_date": "2011-05-29T00:00:00Z",
+                            "burnbndac": acres_},
+             "geometry": {"type": "Polygon", "coordinates": [ring]}}
+            for kind_, map_id_, acres_ in (("Initial", 0, 26.7), ("Extended", 77, 19.0), ("Extended", 77, 19.0))]
+
+
+B.search = catalog_two
+m = Msgs()
+try:
+    r11 = BB.run(old_bundle, gdb3, out_perimeters=os.path.join(gdb3, "perims3"), messages=m)
+finally:
+    B.search = no_catalog
+got = [row for row in arcpy.da.SearchCursor(os.path.join(gdb3, "perims3"), ["assessment", "map_id", "acres"])]
+check("older form, a fire the catalog lists twice: the warning names the assessments (a repeated row once) and "
+      "says that the first one's perimeter was taken; and it was",
+      m.warned("The fire catalog lists 2 assessments of BAER fire %s (Initial, map ID 0; Extended, map ID 77), and the "
+               "files of this bundle do not say which of them they are. The perimeter and what is said of the fire "
+               "here are those of the first (Initial, map ID 0)." % OLD) and got == [("Initial", 0, 26.7)],
+      (m.warnings, got))
+B.search = catalog
+m = Msgs()
+try:
+    BB.run(old_bundle, gdb3, out_perimeters=os.path.join(gdb3, "perims4"), messages=m)
+finally:
+    B.search = no_catalog
+check("older form, a fire the catalog lists once: no such warning", not m.warned("The fire catalog lists"),
+      m.warnings)
 
 print("\n%d passed, %d failed%s" % (passed, failed, " (and %d known faults not yet fixed)" % known if known else ""))
 B.search = REAL_SEARCH
