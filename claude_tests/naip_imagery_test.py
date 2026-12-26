@@ -544,7 +544,7 @@ check("at the outer edge of the imagery: the cells off it are NoData, a cell hal
       (i_o["mask"][0, :4].tolist(), float(np.abs(mo[:, :, 3:] - wo[:, :, 3:]).max())))
 check("the rows of means read at a time: about eight million cells of the imagery, one row at the least, and none where the cells are not means",
       N.mean_rows(plan_5, [NA]) == int(N.MEAN_CELLS // (100 * (5 / 0.6) ** 2)) and N.mean_rows(N.Plan(26914, 30.0, 0, 0, 5000, 100), [NA]) == 1
-      and N.mean_rows(plan1, [A, B]) is None and N.mean_rows(N.Plan(26914, 0.8, 0, 0, 10, 10), [NA]) is None,
+      and N.mean_rows(plan1, [A, B]) is None,
       (N.mean_rows(plan_5, [NA]), N.mean_rows(plan1, [A, B])))
 steps = []
 with pointed(N, MEAN_CELLS=70000):                             # ten rows of this plan at a time
@@ -829,9 +829,38 @@ with StandIn() as web:
         web.forget()
         web.answer("/stac/search", handler=pages)
         images, complete = pc.search(BOX, 2023)
-        check("one year: the catalog is asked for that year, and an image of another year it sends is left out",
-              web.asked("/stac/search")[0].json().get("datetime") == "2023-01-01T00:00:00Z/2023-12-31T23:59:59Z"
-              and [im.id for im in images] == ["p0", "p1", "p2"], [im.id for im in images])
+        check("one year: the catalog is asked for that NAIP year (not for a span of dates), and an image of another year "
+              "it sends is left out",
+              web.asked("/stac/search")[0].json().get("query") == {"naip:year": {"eq": "2023"}}
+              and "datetime" not in web.asked("/stac/search")[0].json()
+              and [im.id for im in images] == ["p0", "p1", "p2"], web.asked("/stac/search")[0].json())
+
+        # (independent review, 2026-12-25: a year was asked for by its dates, 1 January to 31 December, so an image of
+        # NAIP year 2021 that was flown on 14 January 2022 was never listed. The real catalog holds such images.)
+        flown_late = [stac_item("fl_m_20220114", 2021, "2022-01-14"), stac_item("fl_m_20230107", 2023, "2023-01-07")]
+
+        def as_the_catalog(req):                               # answers by NAIP year, or by date, as it is asked
+            body = req.json()
+            feats = list(flown_late)
+            want = ((body.get("query") or {}).get("naip:year") or {}).get("eq")
+            if want is not None:
+                feats = [f for f in feats if str(f["properties"]["naip:year"]) == str(want)]
+            if body.get("datetime"):
+                a_, b_ = body["datetime"].split("/")
+                feats = [f for f in feats if a_ <= f["properties"]["datetime"] <= b_]
+            return {"features": feats, "links": []}
+
+        web.forget()
+        web.answer("/stac/search", handler=as_the_catalog)
+        images, complete = pc.search(BOX, 2021)
+        check("an image of NAIP year 2021 that was flown in January 2022 is found when 2021 is asked for",
+              [(im.id, im.year, im.day) for im in images] == [("fl_m_20220114", 2021, "2022-01-14")],
+              [(im.id, im.year, im.day) for im in images])
+        check("... and is no image of 2022", pc.search(BOX, 2022)[0] == [])
+        web.forget()
+        web.answer("/stac/search", handler=as_the_catalog)
+        check("... and the years found by asking year by year hold 2021",
+              sorted(N.years_asked(pc, BOX)) == [2021, 2023], sorted(N.years_asked(pc, BOX)))
 
         def token_only(req):                                   # the token alone, to be laid over the request
             if req.json().get("token") == "t2":
@@ -983,9 +1012,11 @@ with StandIn() as web:
 
         def cut_short(req):
             body = req.json()
-            when = body.get("datetime")
-            if when:                                            # one year, by itself
-                return {"features": on_edge.get(int(when[:4]), []), "links": []}
+            # one year, by itself (by its NAIP year; an engine that asks by dates is answered too, and fails the check
+            # of what was asked)
+            when = ((body.get("query") or {}).get("naip:year") or {}).get("eq") or (body.get("datetime") or "")[:4]
+            if when:
+                return {"features": on_edge.get(int(when), []), "links": []}
             if max(body["bbox"][2] - body["bbox"][0], body["bbox"][3] - body["bbox"][1]) < 0.01:
                 return {"features": five[3:], "links": []}      # the middle point: the older year only
             return {"features": five[:3], "links": [               # all years: 2023, and always more to come
@@ -996,16 +1027,16 @@ with StandIn() as web:
         web.answer("/stac/search", handler=cut_short)
         big = N.years_at((-99.0, 38.0, -97.0, 40.0))
         sent = [r.json() for r in web.asked("/stac/search")]
-        single = [b for b in sent if b.get("datetime")]
+        single = [b for b in sent if b.get("query")]
         check("the dialog's question on a rectangle of more images than the catalog lists at once: every year with "
               "imagery anywhere on it, the year the cut list held and the years found by asking",
               sorted(big) == [2022, 2023, 2024], sorted(big))
         check("... each year asked of the catalog by itself on the WHOLE rectangle, a few images at a time, from this "
               "year back to the catalog's first, and the year the list held not asked again; the middle point is "
               "not asked",
-              [int(b["datetime"][:4]) for b in single] == [y for y in range(this_year, 2009, -1) if y != 2023]
+              [int(b["query"]["naip:year"]["eq"]) for b in single] == [y for y in range(this_year, 2009, -1) if y != 2023]
               and all(b["limit"] == N.FEW and b["bbox"] == [-99.0, 38.0, -97.0, 40.0] for b in single)
-              and len(sent) == N.DIALOG_PAGES + len(single), ([b.get("datetime", "")[:4] for b in sent], len(sent)))
+              and len(sent) == N.DIALOG_PAGES + len(single), ([b.get("query") for b in sent], len(sent)))
         check("... a year's images are not counted there (0) and its share is not known, its cells are those seen",
               all(f["images"] == 0 and f["share"] is None for f in big.values()) and big[2022]["gsd"] == 0.3
               and big[2023]["gsd"] == 0.6, big)
@@ -1672,6 +1703,281 @@ raises("an output in a GeoPackage: refused, as by every tool", N.NaipError,
        lambda: N.run(os.path.join(work, "data.gpkg", "naip"), study_area_layer=tri_fc, service=every), "GeoPackage")
 check("none of the refused runs left a file", not any(n.startswith(("bad", "same", "empty", "one.", "tiles0", "tiles21"))
                                                     for n in os.listdir(folder)), os.listdir(folder))
+
+# ---- a projected study area of many vertices with one long straight side (independent review, 2026-12-25) ----------
+# 400 km wide in UTM zone 12, 604 vertices, 600 of them along the south side: the straight north side bows north
+# when it is unprojected. Shapes of 400 vertices or more were not given vertices along their sides before.
+utm12_ = arcpy.SpatialReference(26912)
+many_ = arcpy.Polygon(arcpy.Array([arcpy.Point(300000, 4000000), arcpy.Point(700000, 4000000)]
+                                  + [arcpy.Point(700000 - 400000.0 * i_ / 600, 3960000) for i_ in range(601)]), utm12_)
+mid_ = arcpy.PointGeometry(arcpy.Point(500000, 4000000), utm12_).projectAs(arcpy.SpatialReference(4326)).firstPoint
+end_ = arcpy.PointGeometry(arcpy.Point(300000, 4000000), utm12_).projectAs(arcpy.SpatialReference(4326)).firstPoint
+made_ = N._straightened(many_)
+far_ = max(math.hypot(a_.X - b_.X, a_.Y - b_.Y) for part_ in made_ for a_, b_ in zip(list(part_)[:-1], list(part_)[1:]))
+check("study area: a projected polygon of 604 vertices with a straight side 400 km long is given vertices along that "
+      "side (no piece longer than 1/500 of its width, 800 m)", far_ <= 800.0 + 1e-6, (made_.pointCount, far_))
+
+# ---- an image that lies only on a corner of the raster's rectangle (independent review, 2026-12-25) -----------------
+# Two points at ONE latitude, 3 km apart near the east edge of UTM zone 14: there the zone's grid leans against the
+# lines of longitude and latitude, so the east point lies some 85 m farther north on the grid, and the raster (a
+# rectangle on the grid) has a north-west corner that lies north of the study area's rectangle in degrees. The
+# catalog was asked about the rectangle in degrees alone, so an image on that corner was never listed.
+sr83_ = arcpy.SpatialReference(4269)
+lat0_, lon1_, lon2_ = 38.80, -96.40, -96.36542
+e1_, n1_ = (int(round(v_)) for v_ in to(4269, 26914, lon1_, lat0_))
+e2_, n2_ = (int(round(v_)) for v_ in to(4269, 26914, lon2_, lat0_))
+rise_ = n2_ - n1_
+strip_ = make_image("m_strip", 26914, e1_ - 40, n1_ + 30, (e2_ - e1_) + 80, 60, 1.0, 50, 2023, "2023-07-02")
+corner_ = make_image("m_corner", 26914, e1_ - 40, n2_ + 20, 150, rise_ - 25, 1.0, 60, 2023, "2023-07-03")
+two_ = fc("two_at_one_latitude", "POINT", [arcpy.PointGeometry(arcpy.Point(lon1_, lat0_), sr83_),
+                                           arcpy.PointGeometry(arcpy.Point(lon2_, lat0_), sr83_)], sr83_)
+plain_ = N.lonlat_box(N.study_area(two_, None)[0], 10.0)
+check("the made-up case is the reviewers' case: the east point lies more than 70 m farther north on the grid, and the "
+      "corner image lies wholly north of the study area's rectangle in degrees",
+      rise_ > 70 and corner_.lonlat[1] > plain_[3] and strip_.lonlat[1] < plain_[3], (rise_, corner_.lonlat, plain_))
+src_ = Local([strip_, corner_])
+msgs = Msgs()
+out_ = os.path.join(run_dir("run_corner"), "corner.tif")
+got = N.run(out_, study_area_layer=two_, margin=10.0, year="2023", service=src_, messages=msgs)
+ds_ = gdal.Open(out_)
+gt_ = ds_.GetGeoTransform()
+west_, north_ = gt_[0], gt_[3]
+east_, south_ = west_ + ds_.RasterXSize * gt_[1], north_ + ds_.RasterYSize * gt_[5]
+ds_ = None
+arr_ = seen(out_)
+asked_ = src_.searches[-1][0]
+at_ = [to(26914, 4269, x_, y_) for x_ in (west_, east_) for y_ in (south_, north_)]
+check("the catalog is asked about ALL of the raster's rectangle: each of its four corners lies inside the rectangle asked",
+      all(asked_[0] <= lon_ <= asked_[2] and asked_[1] <= lat_ <= asked_[3] for lon_, lat_ in at_), (asked_, at_))
+check("an image that lies only on a corner of the raster's rectangle is read: its cells hold its values, not NoData",
+      got["images"] == 2 and int(arr_[2, int(north_ - (n2_ - 5)), int((e1_ + 35) - west_)]) == 60
+      and int(arr_[2, int(north_ - n1_), int((e1_ + 35) - west_)]) == 50,
+      (got["images"], arr_[:, int(north_ - (n2_ - 5)), int((e1_ + 35) - west_)].tolist()))
+tri_before_ = len(every.searches)
+N.run(os.path.join(run_dir("run_corner"), "tri_again.tif"), study_area_layer=tri_fc, year="2023", service=every)
+check("a raster cut to polygons asks about the study area's own rectangle in degrees, as before: no cell outside it is "
+      "written", every.searches[tri_before_][0] == tuple(N.lonlat_box(N.study_area(tri_fc, None)[0], 0.0)),
+      (every.searches[tri_before_][0], N.lonlat_box(N.study_area(tri_fc, None)[0], 0.0)))
+
+# ---- the minor faults of the independent review (25 December 2026) ------------------------------------------------
+# (1) a larger cell is the mean of the imagery's own cells at ANY larger size (Jeff's decision B of 3 December 2026).
+# Between 1 and 1.5 times the imagery's cell size the cells were interpolated: at 0.75, 0.8 and 0.89 m from 0.6 m
+# they were 6 to 12 of 255 from the true mean on average (the judging's measure on an image of noise).
+plan_075 = N.Plan(26914, 0.75, NA.box[0] + 30.1, NA.box[3] - 20.3, 200, 160)
+got = N.build(out_path("mean_075.tif"), plan_075, nsrc, [NA])
+m075, i075 = read(out_path("mean_075.tif"))
+want075, share075 = true_mean(plan_075, NA, na)
+check("cells of 0.75 m from an image of 0.6 m (1.25 times its cells): each is the mean of the image's cells it covers, as at "
+      "any larger cell size",
+      got["methods"] == ["average"] and i075["mask"].all() and bool((share075 > 0.999999).all())
+      and float(np.abs(m075 - want075).max()) <= 0.5 + 1e-6, (got["methods"], float(np.abs(m075 - want075).max())))
+ten_own = N.Plan(26914, 0.6, 0, 0, 10, 10)
+check("... and the reading is counted and said as that of means; at the imagery's own cell size nothing is a mean",
+      abs(N.cells_read(plan_075, 0.6) - plan_075.cells * 1.5625) < 1e-6 and N.mean_rows(plan_075, [NA]) is not None
+      and "Each cell is the mean" in N.size_sentence(plan_075, 1, nsrc, False, False, 2023, 0.6)
+      and N.cells_read(ten_own, 0.6) == 100.0 and N.mean_rows(ten_own, [NA]) is None,
+      (N.cells_read(plan_075, 0.6), N.mean_rows(plan_075, [NA]), N.size_sentence(plan_075, 1, nsrc, False, False, 2023, 0.6)))
+minor_dir = run_dir("run_minor")
+box_a = arcpy.Extent(XA + 100, Y0 + 100, XA + 300, Y0 + 250, spatial_reference=sr14)
+msgs = Msgs()
+out_m = os.path.join(minor_dir, "mean_125.tif")
+got = N.run(out_m, extent=box_a, year="2023", cell_size=1.25, service=every, messages=msgs)
+md = arcpy.metadata.Metadata(out_m)
+check("a run at 1.25 times the imagery's cell size says that each cell is a mean, in the messages and in the metadata",
+      "each the mean of the imagery's own cells it covers" in msgs.all() and "interpolated" not in msgs.all()
+      and "Each cell is the mean of the imagery's own cells of 1 m that it covers" in (md.summary or ""),
+      (msgs.all()[-500:], md.summary))
+
+# (2) the days and the names are those of the images that gave cells
+plan_ov = N.Plan(26914, 1.0, XA + 610.0, Y0 + 500.0, 80, 300)          # on A and on B; B is the later, and lies on top
+got = N.build(out_path("used.tif"), plan_ov, src, [A, B])
+check("build tells which images gave cells: under a later image that covers the plan, the earlier gave none",
+      got.get("used") == ["m_b"], got.get("used"))
+loose = Local([A, B], loose=True)                                      # a catalog that lists B too, which lies beside
+msgs = Msgs()
+out_u = os.path.join(minor_dir, "used_a.tif")
+got = N.run(out_u, extent=box_a, year="2023", service=loose, messages=msgs)
+md = arcpy.metadata.Metadata(out_u)
+check("the days and the names in the messages and the metadata are those of the images that gave cells, not of every "
+      "image the catalog listed",
+      "(flown 2023-07-01)" in msgs.all() and "2023-07-20" not in msgs.all() and got.get("ids") == ["m_a"]
+      and tuple(got.get("days")) == ("2023-07-01", "2023-07-01") and got.get("images_used") == 1
+      and "m_a" in (md.description or "") and "m_b" not in (md.description or "") and "2023-07-20" not in (md.summary or ""),
+      (msgs.all()[:400], got.get("ids"), got.get("days"), got.get("images_used")))
+
+# (3) the source that sends tiles: nothing is known of its cells but their size
+msgs = Msgs()
+out_t = os.path.join(minor_dir, "tiles_words.tif")
+got = N.run(out_t, study_area_layer=tri_fc, service=Tiles([A, B]), messages=msgs)
+md = arcpy.metadata.Metadata(out_t)
+check("a run from the source that sends tiles does not say that nothing was resampled: the cells are of the imagery's "
+      "size, each with the value of the nearest cell, which can move values by up to half a cell",
+      "nothing was resampled" not in msgs.all() and "nearest" in msgs.all() and "half a cell" in msgs.all()
+      and "The cells are the imagery's own." not in (md.summary or "") and "nearest" in (md.summary or ""),
+      (msgs.all()[-500:], md.summary))
+
+# (4) a signature that begins with an encoded character
+other_ = "https://x.blob/naip/m.tif?sv=2024-05-04&se=2026-12-25T10%3A00%3A00Z&sig=%2BOTHEROTHER%2Fabc%3D&sp=rl"
+clean = N.PlanetaryComputer().scrub("could not open " + other_ + " or " + N.urllib.parse.quote(other_, safe=""))
+check("a signature that begins with an encoded character, in a token the tool does not hold, is taken out as well",
+      "OTHEROTHER" not in clean and "m.tif" in clean, clean)
+
+# (5) a distance around polygons: the round corners
+sq_ = [(XA + 400.0, Y0 + 400.0), (XA + 500.0, Y0 + 400.0), (XA + 500.0, Y0 + 500.0), (XA + 400.0, Y0 + 500.0)]
+plan_b = N.Plan(26914, 0.6, XA + 97.0, Y0 + 803.0, 1177, 1177)
+inside_b = N._Clip([polygon_wkb(sq_)], plan_b, 300.0).inside(0, plan_b.rows)
+xs_ = plan_b.x0 + (np.arange(plan_b.cols) + 0.5) * 0.6
+ys_ = plan_b.y1 - (np.arange(plan_b.rows) + 0.5) * 0.6
+dist_ = np.hypot(np.maximum(np.abs(xs_ - (XA + 450.0)) - 50.0, 0.0)[None, :],
+                 np.maximum(np.abs(ys_ - (Y0 + 450.0)) - 50.0, 0.0)[:, None])
+left_out = (dist_ <= 300.0) & ~inside_b
+beyond_ = (dist_ > 300.0) & inside_b
+deepest = float((300.0 - dist_[left_out]).max()) if left_out.any() else 0.0
+check("a distance of 300 m around a polygon, cells of 0.6 m: the round corners are followed to within a quarter of a "
+      "cell, and no cell beyond the distance is kept",
+      deepest <= 0.15 + 1e-9 and not beyond_.any(), (int(left_out.sum()), deepest, int(beyond_.sum())))
+
+
+# (6) the image store, read as the real one is: through GDAL's /vsicurl, from the stand-in on this computer
+def ranged(data):
+    """An answer that sends a file whole or in the pieces asked for, as a file store does."""
+    def answer(req):
+        rng = req.headers.get("range") or ""
+        if rng.startswith("bytes="):
+            a, b = rng[6:].split("-")
+            a = int(a)
+            b = min(int(b) if b else len(data) - 1, len(data) - 1)
+            return 206, {"Content-Range": "bytes {}-{}/{}".format(a, b, len(data)), "Accept-Ranges": "bytes",
+                         "Content-Type": "image/tiff"}, data[a:b + 1]
+        return 200, {"Accept-Ranges": "bytes", "Content-Type": "image/tiff"}, data
+    return answer
+
+
+class Curl(Local):
+    """The made-up images behind an address. (GDAL's own tries are turned off: they wait seconds.)"""
+    words = "the stand-in's file store"
+
+    def __init__(self, images, base):
+        Local.__init__(self, images)
+        self.base = base
+
+    def path(self, image):
+        self.paths += 1
+        return "/vsicurl?empty_dir=yes&max_retry=0&url=" + N.urllib.parse.quote(
+            self.base + os.path.basename(image.href), safe="")
+
+
+def built(name, plan, service, images):
+    try:
+        return N.build(out_path(name), plan, service, images), None
+    except N.NaipError as err:
+        return None, err
+
+
+with StandIn() as web:
+    store = web.url + "store/"
+    data_a = open(A.href, "rb").read()
+    plan_c = N.Plan(26914, 1.0, XA + 100.0, Y0 + 300.0, 120, 100)
+    want_c, _tc = truth(plan_c, [A])
+    # (GDAL keeps what it has read of an address, so each case has an address of its own)
+    web.answer("/store/one/m_a.tif", status=404, body=b"", times=1)
+    web.answer("/store/one/m_a.tif", handler=ranged(data_a))
+    with pointed(time, sleep=lambda s: None):
+        got, e = built("curl_404.tif", plan_c, Curl([A], store + "one/"), [A])
+    asked_c = len(web.asked("/store/one/m_a.tif"))
+    check("an image whose first request fails (404) is really asked for again: the tool's next try is not answered from "
+          "GDAL's memory of the failure, and the run succeeds",
+          e is None and got is not None and asked_c >= 2 and np.array_equal(read(out_path("curl_404.tif"))[0], want_c),
+          (repr(e)[:260], asked_c))
+    web.forget()
+    web.answer("/store/two/m_a.tif", status=429, body=b"slow down", headers={"Retry-After": "120"})
+    with pointed(time, sleep=lambda s: None):
+        got, e = built("curl_429.tif", plan_c, Curl([A], store + "two/"), [A])
+    asked_c = len(web.asked("/store/two/m_a.tif"))
+    check("the image store says that requests are limited (429): the run stops with the words for a limit, not with "
+          "advice to check the internet connection",
+          isinstance(e, N.NaipError) and "limiting requests" in str(e) and "Check the internet connection" not in str(e),
+          repr(e)[:300])
+    check("... and the tool does not ask the store again", asked_c == 1, asked_c)
+    web.forget()
+    web.answer("/store/two/m_a.tif", handler=ranged(data_a))
+    got, e = built("curl_after.tif", plan_c, Curl([A], store + "two/"), [A])
+    check("a failed open is not remembered into the next run: the same address, answered properly, is read",
+          e is None and got is not None and len(web.asked("/store/two/m_a.tif")) >= 1
+          and np.array_equal(read(out_path("curl_after.tif"))[0], want_c),
+          (repr(e)[:260], len(web.asked("/store/two/m_a.tif"))))
+
+    # (7) a limit said by the catalog and by The National Map
+    with pointed(N, STAC=web.url + "stac", TOKEN_URL=web.url + "token"):
+        web.forget()
+        web.answer("/stac/search", status=429, body="slow down", headers={"Retry-After": "120"})
+        text = raises("the catalog says that requests are limited, and for how long: the message gives the time",
+                      N.NaipError, lambda: N.PlanetaryComputer().search(BOX), "2 minutes")
+        check("... in the words for a limit, after one request", "limiting requests" in text and len(web.requests) == 1,
+              (text, len(web.requests)))
+    with pointed(N, USGS=web.url + "usgs", USGS_TIMEOUT=2):
+        nm = N.NationalMap(pause=0.0)
+        web.forget()
+        web.answer("/usgs/exportImage", status=429, body="slow down", headers={"Retry-After": "120"})
+        text = raises("The National Map says that requests are limited (429): the run stops there, in the words for a limit",
+                      N.NaipError, lambda: nm.read_tile(26914, 584000.0, 4260000.0, 200, 200, 1.0), "limiting requests")
+        check("... after one request and not three, with the time it asks for",
+              len(web.requests) == 1 and "2 minutes" in text, (len(web.requests), text))
+        web.forget()
+        web.answer("/usgs/exportImage", status=403, body="no")
+        raises("The National Map refuses a tile (403): an error that carries the code", N.NaipError,
+               lambda: nm.read_tile(26914, 584000.0, 4260000.0, 200, 200, 1.0), "error 403")
+        check("... and a refusal is not asked again", len(web.requests) == 1, len(web.requests))
+        web.forget()
+        web.answer("/usgs/query", status=429, body="slow down")
+        raises("The National Map's catalog says that requests are limited: the words for a limit", N.NaipError,
+               lambda: nm.newest(BOX), "limiting requests")
+        slow = N.NationalMap(pause=0.4)
+        web.forget()
+        web.answer("/usgs/exportImage", handler=tile_of, delay=0.5)
+        slow.read_tile(26914, 584000.0, 4260000.0, 20, 20, 1.0)
+        slow.read_tile(26914, 584020.0, 4260000.0, 20, 20, 1.0)
+        gap_ = web.requests[1].time - web.requests[0].time
+        check("the pause between two requests is counted from the END of the first answer: a tile that takes half a "
+              "second is followed by the whole pause", gap_ >= 0.5 + 0.38, gap_)
+    check("no request the stand-in could not answer (the minor faults)", web.unanswered == [], web.unanswered)
+
+# (8) a wait between two tries that Cancel can end
+stops = []
+
+
+def cancel_in_the_wait():
+    stops.append(1)
+    return len(stops) >= 3                                             # asked before the try, and then during the wait
+
+
+with pointed(N.Mosaic, read=breaking):
+    breaks.update(left=99, seen=0)
+    began = time.time()
+    raises("Cancel during the wait between two tries of a read ends the run", N.Cancelled,
+           lambda: N.build(out_path("wait_cancel.tif"), plan1, src, [A, B], cancelled=cancel_in_the_wait))
+    check("... at once, after the one try", breaks["seen"] == 1 and time.time() - began < 1.5,
+          (breaks["seen"], time.time() - began))
+
+# (9) Newest takes a year whose images lie beside the polygons
+K = make_image("m_k", 26914, XA + 500, Y0 + 600, 200, 200, 1.0, 70, 2024, "2024-08-01")
+ell = fc("ell", "POLYGON", [poly([(XA + 100, Y0 + 100), (XA + 650, Y0 + 100), (XA + 650, Y0 + 300), (XA + 300, Y0 + 300),
+                                  (XA + 300, Y0 + 550), (XA + 100, Y0 + 550)])])
+text = raises("Newest takes a year whose images lie beside the polygons: the error names the other years there",
+              N.NaipError, lambda: N.run(os.path.join(minor_dir, "ell.tif"), study_area_layer=ell, year="Newest",
+                                         service=Local([A, K])), "2023")
+check("... after saying what happened, and with what to do", "No imagery of 2024 lies on the study area itself" in text
+      and "choose" in text.lower() and not os.path.exists(os.path.join(minor_dir, "ell.tif")), text)
+
+# (10) polygons so narrow that no cell center lies inside them
+# (a strip 0.2 m wide that runs on the diagonal BETWEEN the cell centers: a center on its edge would count as inside)
+thin = fc("thin", "POLYGON", [poly([(XA + 200.3, Y0 + 100.0), (XA + 200.5, Y0 + 100.0), (XA + 300.5, Y0 + 200.0),
+                                    (XA + 300.3, Y0 + 200.0)])])
+text = raises("polygons narrower than a cell, with no cell center inside: the error says so, and does not say that the "
+              "images lie beside the study area", N.NaipError,
+              lambda: N.run(os.path.join(minor_dir, "thin.tif"), study_area_layer=thin, year="2023", service=every),
+              "No cell center", "beside it")
+check("... and it names the cure, a distance around the study area", "distance to add around" in text.lower(), text)
 
 # ---- the end --------------------------------------------------------------------------------------------------
 check("nothing in this suite reached, or tried to reach, another computer", guard.attempts == [], guard.attempts)

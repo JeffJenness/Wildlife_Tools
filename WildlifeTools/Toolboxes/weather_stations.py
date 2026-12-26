@@ -62,7 +62,8 @@ THE RULES (each one Jeff's decision of 6 December 2026, recorded in the memory n
     hours ending at one UTC hour, the one that gives it the most whole days (often the hour of its synoptic
     24-hour total), so that the days neither overlap nor leave gaps; a column gives that hour.
   * An hourly row is a station's UTC clock hour; each element is the last report of the hour that holds it
-    (NOAA's own rule for hourly precipitation, GHCNh documentation section IX).
+    (NOAA's own rule for hourly precipitation, GHCNh documentation section IX). For precipitation the hour
+    ends at the airport's routine report: a report filed after it belongs to the next hour (AIRPORT_REPORTS).
   * Jeff, 8 December 2026 ("Our tool needs to report the correct values"; "Proceed with the tool edits"): a
     value of the hourly precipitation column whose report type is FM94_1 is NOT an hour's total and is left
     out everywhere (the hourly table, and a day's hourly totals), and counted. Measured that day in NOAA's
@@ -121,6 +122,12 @@ GSOM_DOC = ("https://www.ncei.noaa.gov/data/global-summary-of-the-month/doc/"
 PAUSE = 0.5                          # seconds between requests to NOAA's server
 TRIES = 3                            # tries at a request the server answers "busy" (429, 500, 502, 503, 504)
 BUSY_WAITS = (10.0, 30.0)            # seconds waited before the second and third tries
+# A server that refuses (429, 503) or cannot be reached at every try of one request is asked nothing more in
+# the run (Service.down): to 2026-12-25 every kept file after it cost three more requests, 40 seconds apart.
+# A server that says how long to leave it alone (Retry-After) is waited for when that is short, and not asked
+# again in the run when it is longer than LONGEST_WAIT.
+DOWN_CODES = (429, 503)
+LONGEST_WAIT = 60.0                  # seconds
 CATALOG_DAYS = 7.0                   # a kept station list older than this is checked against NOAA's
 CHECK_AFTER_HOURS = 20.0             # a kept data file younger than this is not checked again
 SAME_ID_KM = 5.0                     # NOAA's two lists must place one ID within this for its hours to continue its days
@@ -176,6 +183,42 @@ class StationError(Exception):
 
 class NotThere(Exception):
     """NOAA's server has no file at the address (404): a station with no file for a year, usually."""
+
+
+class ServerDown(StationError):
+    """NOAA's server refused or could not be reached at every try of an earlier request of the run, so this
+    one was not made. ``first`` is what was said of that earlier request."""
+
+    def __init__(self, text, first=None):
+        StationError.__init__(self, text)
+        self.first = first or text
+
+
+def retry_after(headers, now=None):
+    """The seconds a server asks to be left alone (its Retry-After header: a number of seconds, or a date),
+    or None when it does not say."""
+    try:
+        text = (headers.get("Retry-After") or "").strip()
+    except AttributeError:
+        return None
+    if not text:
+        return None
+    if text.isdigit():
+        return float(text)
+    try:
+        import email.utils
+        when = email.utils.parsedate_to_datetime(text).timestamp()
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    return max(0.0, when - (time.time() if now is None else now))
+
+
+def _wait_words(seconds):
+    if seconds < 90:
+        return "{:.0f} seconds".format(seconds)
+    if seconds < 5400:
+        return "about {:.0f} minutes".format(seconds / 60.0)
+    return "about {:.0f} hours".format(seconds / 3600.0)
 
 
 def citation_daily(version=None, day=None):
@@ -536,9 +579,58 @@ _FAIL_ANYWHERE = set("abcdefhiklmnopqrstuvwxz")     # GHCNh's integrated checks,
 _LEGACY_313 = {"313", "314", "315", "322", "335", "343", "344", "346"}
 _LEGACY_220 = {"220", "221", "222", "223", "347", "348"}
 _PRCP_NOT_A_TOTAL = set("1357IJ4")                  # measurement codes: impossible, missing, accumulated ...
+_VRB = re.compile(r"(?<![A-Z0-9])VRB\d{2,3}(?:G\d{2,3})?(?:KT|MPS|KMH)")   # a variable wind in a report's text
+
+
+def prcp_not_a_total(code, source=None):
+    """True when the measurement code of an hourly precipitation value says that the value is not the total of
+    its hours (GHCNh documentation, Table 2): 1 the measurement was impossible or inaccurate, 3 and 4 the
+    beginning and end of a period whose amount was gathered at its end, 5 and 7 the beginning of a deleted or
+    missing period, I and J an incomplete amount. The hourly precipitation stations (source 382) give the
+    number of hours of the period instead: more than one hour is not an hour's total. A trace (2 or T), an
+    estimate (E) and the ends of deleted and missing periods (6, 8) are totals."""
+    mc = str(code or "").strip().split(";")[0].strip()
+    if not mc:
+        return False
+    if str(source or "").strip() == "382" and mc.isdigit():
+        return int(mc) > 1
+    return any(ch in _PRCP_NOT_A_TOTAL for ch in mc)
 # Report types whose values in the hourly column "precipitation" are not the total of an hour (module
 # docstring, 8 December 2026). Their 6-, 12- and 24-hour totals are used as every other report type's.
 NOT_HOURLY_TOTALS = frozenset(["FM94_1"])
+# An airport's hourly precipitation is a RUNNING total that starts again after its routine report (FM15), which
+# "comes near the end of the hour: at or after minute 45" (GHCNh documentation, section IX); a report between two
+# routine reports (FM16, and some FM15) carries the total so far. So a report filed in the minutes AFTER the
+# routine report belongs to the NEXT hour, and "the last report of the clock hour" took it for the hour's total:
+# Sheridan, Wyoming, 8 July 2026, 23:53 UTC 4.6 mm, 23:55 UTC 0.3 mm, and the table said 0.3 (independent review,
+# 2026-12-25). Measured that day on NOAA's files of seven U.S. airports against their GHCN-Daily records: with
+# such reports filed under the next hour the days' totals differ from the daily record by 24 to 48 percent less
+# (Sheridan 28.5 to 19.7 mm over 112 days, Quillayute 102.9 to 53.3 mm over 113), and by more at no station.
+AIRPORT_REPORTS = frozenset(["FM15", "FM16"])
+# For dates after the end of NOAA's hourly inventory, a record is presumed to go on when it reported in one of
+# the inventory's last so many months, and its file then says whether it does. Taken as "reported in the LAST
+# month", records whose reports reach the inventory late were dropped though NOAA's files held their data
+# (independent review, 2026-12-25: Oak Creek Canyon, Arizona, 720 hourly values in June 2026, and a run for June
+# 2026 found "no station"). In the inventory that ends in February 2026, 10,178 records report in its last
+# month; 1,444 more stop in the three months before it (1,309 of them in December 2025), 2,652 in the six
+# months before, 3,071 in the twelve. THE NUMBER IS JEFF'S TO CHOOSE (put to him 2026-12-25).
+STILL_REPORTING_MONTHS = 12
+ROUTINE_REPORT = "FM15"
+
+
+def routine_minute(minutes_of_hour):
+    """The minute of the hour at which a station files its routine airport report, from the minutes of the
+    routine reports in one of its files: the minute most of them share, when there are at least ten, more than
+    half are at that minute, and it is minute 45 or later. None when the file shows no such minute (then no
+    report is taken to follow a routine one)."""
+    counts = collections.Counter(minutes_of_hour)
+    n = sum(counts.values())
+    if n < 10:
+        return None
+    minute, most = counts.most_common(1)[0]
+    if minute < 45 or 2 * most <= n:
+        return None
+    return minute
 
 
 def qc_failed(code, source=None):
@@ -791,7 +883,11 @@ def choose_folder(given=None):
 
 def folder_to_offer():
     try:
-        folder, _how, _lost = choose_folder(None)
+        folder, how, _lost = choose_folder(None)
+        # as in prism_climate.folder_to_offer: a remembered folder that cannot be found offers nothing, so
+        # that the dialog warns and the run does not remember the default folder in its place (2026-12-25)
+        if how == HOW_LOST:
+            return None
         return folder if os.path.isdir(folder) else None
     except Exception:                                            # noqa: BLE001
         return None
@@ -902,6 +998,8 @@ class Service(object):
         self._last = 0.0
         self._swept = set()
         self.requests = 0
+        self.down = None                 # what was said when the server refused or could not be reached at
+        #                                  every try of a request: nothing more is asked by this object (a run)
 
     def _wait(self, cancelled=None, seconds=None):
         wait_until = self._last + (self.pause if seconds is None else seconds)
@@ -915,9 +1013,15 @@ class Service(object):
         self._last = time.time()
 
     def _open(self, url, method="GET", cancelled=None, timeout=None):
+        if self.down is not None:
+            raise ServerDown("{} After that the tool asked NOAA's server nothing more in this run, so {} was "
+                             "not asked for. Run the tool again later.".format(self.down, url), self.down)
         last = None
+        down = False
+        asked = None                     # the seconds the server asked to be left alone, the last time
         for attempt in range(TRIES):
-            self._wait(cancelled, None if attempt == 0 else BUSY_WAITS[min(attempt - 1, len(BUSY_WAITS) - 1)])
+            self._wait(cancelled, None if attempt == 0 else max(
+                BUSY_WAITS[min(attempt - 1, len(BUSY_WAITS) - 1)], asked or 0.0))
             self.requests += 1
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT}, method=method)
             try:
@@ -931,14 +1035,23 @@ class Service(object):
                     detail = ""
                 last = StationError("NOAA's server answered {} for {}.{}".format(
                     e.code, url, " It said: " + " ".join(detail.split())[:200] if detail else ""))
-                if e.code in (429, 500, 502, 503, 504):
-                    continue
-                raise last
+                if e.code not in (429, 500, 502, 503, 504):
+                    raise last
+                down = e.code in DOWN_CODES
+                asked = retry_after(getattr(e, "headers", None)) if down else None
+                if asked is not None and asked > LONGEST_WAIT:
+                    last = StationError("NOAA's server answered {} for {} and asked for no more requests for "
+                                        "{}.".format(e.code, url, _wait_words(asked)))
+                    break
+                continue
             except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
                 last = StationError("NOAA's server at {} could not be reached ({}). Check the internet "
                                     "connection, or try again in a few minutes.".format(
                                         urllib.parse.urlsplit(url).netloc, getattr(e, "reason", e)))
+                down, asked = True, None
                 continue
+        if down:
+            self.down = " ".join(str(last).split())
         raise last
 
     def head(self, url, cancelled=None):
@@ -958,10 +1071,12 @@ class Service(object):
                 modified = None
         return length, modified
 
-    def fetch(self, url, dest, cancelled=None):
+    def fetch(self, url, dest, cancelled=None, fault=None):
         """Downloads a file to ``dest``; returns its size. NotThere for 404. A transfer that breaks off is tried
         once more. Written under a name of its own and renamed when whole, so no one ever reads half a file
-        (the folder may be shared)."""
+        (the folder may be shared). ``fault``: a function of a file's path that says why it is not the file it
+        should be, or None (daily_file_fault, hourly_file_fault): what the server sent is tested before it gets
+        the file's name, so a web page is never kept and never replaces a kept copy."""
         folder = os.path.dirname(dest)
         if folder:
             os.makedirs(folder, exist_ok=True)
@@ -1001,6 +1116,11 @@ class Service(object):
                                     "a few minutes.".format(url, n0(size), n0(promised)))
                 _remove(part)
                 continue
+            why = fault(part) if fault is not None else None
+            if why:
+                _remove(part)
+                raise StationError("NOAA's server sent something for {} that is not the file asked for: {}. "
+                                   "Nothing was kept of it. Try again in a few minutes.".format(url, why))
             for tries in range(REPLACE_TRIES):
                 try:
                     os.replace(part, dest)
@@ -1028,12 +1148,18 @@ class Downloads(object):
         self.missing = 0
         self.made_here = []
         self.deleted = 0
+        self.unchecked = []              # (path, its time) of kept files NOAA could not be asked about
+        self.unchecked_why = ""          # what the server said, the last time
+        self.stale = []                  # (path, its time) of kept files NOAA has a newer copy of, which
+        self.stale_why = ""              # could not be fetched; and what happened, the last time
 
 
-def ensure_file(service, url, dest, downloads, check=True, max_age_hours=CHECK_AFTER_HOURS, cancelled=None):
+def ensure_file(service, url, dest, downloads, check=True, max_age_hours=CHECK_AFTER_HOURS, cancelled=None,
+                fault=None):
     """The kept copy of a file, fetched when there is none or when NOAA's copy is newer (asked only when
     ``check`` and the kept copy is older than ``max_age_hours``). Returns the path, or None when NOAA has no
-    such file and none is kept. A kept copy is used when NOAA cannot be asked."""
+    such file and none is kept. A kept copy is used when NOAA cannot be asked, and when NOAA's newer copy
+    cannot be fetched: the run says so (unchecked_note, stale_note). ``fault``: see Service.fetch."""
     if os.path.isfile(dest):
         mtime = os.path.getmtime(dest)
         if not check or time.time() - mtime < max_age_hours * 3600.0:
@@ -1044,8 +1170,13 @@ def ensure_file(service, url, dest, downloads, check=True, max_age_hours=CHECK_A
         except NotThere:
             downloads.kept += 1
             return dest
-        except StationError:
+        except StationError as e:
+            # NOAA refused or could not be reached: the kept copy is used, and the run SAYS so (unchecked_note).
+            # Until 2026-12-25 it said nothing, and the messages, the citation's access date and the note on
+            # how current the data are all read as if the files were NOAA's of that day (independent review).
             downloads.kept += 1
+            downloads.unchecked.append((dest, mtime))
+            downloads.unchecked_why = " ".join(str(getattr(e, "first", None) or e).split())
             return dest
         size = os.path.getsize(dest)
         if (modified is not None and modified > mtime + 1.0) or (length is not None and length != size):
@@ -1060,10 +1191,20 @@ def ensure_file(service, url, dest, downloads, check=True, max_age_hours=CHECK_A
     else:
         had = False
     try:
-        size = service.fetch(url, dest, cancelled)
+        size = (service.fetch(url, dest, cancelled) if fault is None
+                else service.fetch(url, dest, cancelled, fault=fault))
     except NotThere:
         downloads.missing += 1
         return dest if had else None
+    except StationError as e:
+        if not had:
+            raise
+        # NOAA has a newer copy, and it broke off, was refused or was not the file: the kept copy is whole and
+        # is used, and the run SAYS so (stale_note). Until 2026-12-25 the whole run failed (independent review).
+        downloads.kept += 1
+        downloads.stale.append((dest, mtime))
+        downloads.stale_why = " ".join(str(getattr(e, "first", None) or e).split())
+        return dest
     downloads.fetched += 1
     downloads.bytes += size
     if had:
@@ -1076,9 +1217,15 @@ def ensure_file(service, url, dest, downloads, check=True, max_age_hours=CHECK_A
 # ---------------------------------------------------------------------------
 #  the station lists
 # ---------------------------------------------------------------------------
+# The third character of an ID. GHCN-Daily's readme (section IV) defines 0, 1, C, E, M, N, P, R, S and W; GHCNh's
+# documentation (version 1.1.0, updated March 10, 2026, section II) defines A, I, L and U as well, which 16,577
+# of its 38,870 records have (the field was empty for them to 2026-12-25).
 NETWORKS = {"0": "unspecified", "1": "CoCoRaHS", "C": "U.S. Cooperative Network", "E": "ECA&D",
             "M": "WMO number", "N": "National meteorological or hydrological service", "P": "Pre-Coop",
-            "R": "RAWS (Remote Automatic Weather Stations)", "S": "SNOTEL", "W": "WBAN number"}
+            "R": "RAWS (Remote Automatic Weather Stations)", "S": "SNOTEL", "W": "WBAN number",
+            "A": "Retired WMO identifier used by the USAF 14th Weather Squadron",
+            "I": "International Civil Aviation Organization (ICAO) identifier",
+            "L": "U.S. National Weather Service Location Identifier (NWSLI)", "U": "unspecified"}
 
 
 class Station(object):
@@ -1117,14 +1264,22 @@ class Station(object):
     def has_data(self, d0, d1, inventory_end=None):
         """Whether the inventory says the record has data between the dates d0 and d1: in some year of them for
         a GHCN-Daily station (its inventory knows years), in some month of them for an hourly record. For months
-        after the GHCNh inventory's end (``inventory_end``, a (year, month)), an hourly record with data in the
-        inventory's last month is presumed to go on (the files are newer than the inventory)."""
+        after the GHCNh inventory's end (``inventory_end``, a (year, month)), an hourly record with data in one
+        of the inventory's last STILL_REPORTING_MONTHS months is presumed to go on (the files are newer than
+        the inventory, and the file then says whether it does)."""
         if self.kind == KIND_DAILY:
             return any(not (v[1] < d0.year or v[0] > d1.year) for v in self.elements.values())
         active = False
         if inventory_end is not None:
-            counts = self.months.get(inventory_end[0])
-            active = bool(counts) and counts[inventory_end[1] - 1] > 0
+            y, m = inventory_end
+            for _n in range(STILL_REPORTING_MONTHS):
+                counts = self.months.get(y)
+                if counts and counts[m - 1] > 0:
+                    active = True
+                    break
+                m -= 1
+                if m < 1:
+                    y, m = y - 1, 12
         y, m = d0.year, d0.month
         while (y, m) <= (d1.year, d1.month):
             if inventory_end is not None and (y, m) > tuple(inventory_end):
@@ -1322,8 +1477,10 @@ def ensure_catalog(folder, service, downloads, check=True, cancelled=None, say=N
         if cancelled is not None and cancelled():
             raise Cancelled()
         dest = os.path.join(catalog_folder(folder), name)
-        got = ensure_file(service, url, dest, downloads, check=check, max_age_hours=CATALOG_DAYS * 24.0,
-                          cancelled=cancelled)
+        # GHCN-Daily's version (270 bytes) is asked about as often as the station files are: asked about once a
+        # week, like the lists, the citation could name a version up to a week older than the data it cites.
+        got = ensure_file(service, url, dest, downloads, check=check, cancelled=cancelled,
+                          max_age_hours=CHECK_AFTER_HOURS if key == "daily_version" else CATALOG_DAYS * 24.0)
         if got is None and key not in ("daily_version",):
             raise StationError("NOAA's server has no {} at {}: the tool cannot find stations without it.".format(
                 what, url))
@@ -1596,7 +1753,7 @@ class DayRow(object):
     and source flags, and for a day built from hours the hours used and how its precipitation was made."""
 
     __slots__ = ("series", "station", "day", "source", "values", "failed", "mflags", "sflags", "temp_hours",
-                 "wind_hours", "prcp_how", "prcp_end", "quiet")
+                 "wind_hours", "prcp_how", "prcp_end", "quiet", "prcp_obs", "month_skip")
 
     def __init__(self, series, station, day, source):
         self.series, self.station, self.day, self.source = series, station, day, source
@@ -1609,15 +1766,56 @@ class DayRow(object):
         self.prcp_how = None
         self.prcp_end = None
         self.quiet = set()               # codes known to have nothing to report (no gust in a whole day of wind)
+        self.prcp_obs = None             # a GHCN-Daily day: the observation time NOAA gives with its precipitation
+        self.month_skip = False          # its precipitation is left out of the month's total (seam_precip)
 
 
 _CORE = ("TMAX", "TMIN", "TAVG", "PRCP", "SNOW", "SNWD")
 
 
+def daily_file_fault(path):
+    """Why a file is not a GHCN-Daily station file, or None. Such a file begins with a line that names its
+    columns, STATION and DATE among them. An empty file and a web page were read as a station with no days: the
+    station was dropped, or all its days were built from hourly reports, and nothing was said (independent
+    review, 2026-12-25)."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace", newline="") as f:
+            head = next(csv.reader(f), None)
+    except (OSError, csv.Error) as e:
+        return "it could not be read ({})".format(e)
+    if not head:
+        return "it is empty"
+    if not {"STATION", "DATE"} <= set(h.strip().lstrip("\ufeff") for h in head):
+        return ("its first line does not name the columns STATION and DATE, so it is not a GHCN-Daily "
+                "station file")
+    return None
+
+
+def hourly_file_fault(path):
+    """Why a file is not a parquet file, or None: a parquet file begins and ends with the letters PAR1."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            first = f.read(4)
+            f.seek(max(0, size - 4))
+            last = f.read(4)
+    except OSError as e:
+        return "it could not be read ({})".format(e)
+    if size == 0:
+        return "it is empty"
+    if size < 12 or first != b"PAR1" or last != b"PAR1":
+        return "it does not begin and end as a parquet file does, so it is not a file of hourly reports"
+    return None
+
+
 def read_daily_csv(path, series, d0, d1, keep_flagged=False):
     """(rows in the span, the last day with a core element anywhere in the file, failed count, codes seen) from
     a GHCN-Daily station file. A value whose quality flag is not blank failed one of NOAA's checks (readme
-    section III): it is left out, or kept and marked when ``keep_flagged``."""
+    section III): it is left out, or kept and marked when ``keep_flagged``. A file that is not a GHCN-Daily
+    station file raises csv.Error with the reason (daily_file_fault)."""
+    why = daily_file_fault(path)
+    if why:
+        raise csv.Error(why)
     rows = []
     last_core = None
     last_any = None
@@ -1629,7 +1827,7 @@ def read_daily_csv(path, series, d0, d1, keep_flagged=False):
         head = next(reader, None)
         if not head:
             return rows, None, failed, seen
-        head = [h.strip() for h in head]
+        head = [h.strip().lstrip("\ufeff") for h in head]
         ix = {h: i for i, h in enumerate(head)}
         i_date, i_station = ix.get("DATE"), ix.get("STATION")
         cols = [(h, i, ix.get(h + "_ATTRIBUTES")) for h, i in ix.items()
@@ -1693,6 +1891,8 @@ def read_daily_csv(path, series, d0, d1, keep_flagged=False):
                     row.mflags[code] = mflag
                 if sflag:
                     row.sflags.add(sflag)
+                if code == "PRCP" and len(attrs) > 3:
+                    row.prcp_obs = attrs[3].strip() or None      # 2400: the day ends at its own midnight
             if any_here:
                 last_any = ds
             if core_here:
@@ -1732,8 +1932,11 @@ class HourStore(object):
         self.gusts = []                                  # [(minute, gust, direction or None)]
         self.totals = {n: {} for n in TOTAL_HOURS}       # hours -> {end hour key: value}
         self.prcp = {}                                   # hour key -> the hour's precipitation
+        self.routine = set()                             # hour keys that hold a routine airport report (FM15)
+        self.prcp_routine = False                        # its routine reports carry the hour's precipitation
         self.failed = collections.Counter()
         self.not_totals = 0                              # hourly precipitation values left out: NOT_HOURLY_TOTALS
+        self.prcp_coded = 0                              # ... and those left out for their measurement code
         self.first_minute = None
         self.last_minute = None
         self.files = 0
@@ -1755,6 +1958,10 @@ class HourStore(object):
                         want.append(col + suffix)
         if "precipitation" in want and "precipitation_Report_Type" in names:
             want.append("precipitation_Report_Type")
+        # which clock hours hold a routine airport report, whether or not it reports precipitation (seam_precip:
+        # at an airport that reports the hour's precipitation, a routine report without one is a dry hour)
+        kind_columns = [c for c in ("temperature_Report_Type", "wind_speed_Report_Type") if c in names]
+        want += kind_columns
         t = pq.read_table(path, columns=want)
         minutes = [minute_key(s) for s in t.column("DATE").to_pylist()]
         idx = [i for _m, i in sorted((m, i) for i, m in enumerate(minutes) if m is not None)]
@@ -1794,6 +2001,11 @@ class HourStore(object):
                 verdicts[key] = qc_failed(code, source)
             return verdicts[key]
 
+        for name in kind_columns + ["precipitation_Report_Type"]:
+            rows = rows_with(name)
+            for j, kind in enumerate(column(name, rows) if rows else []):
+                if str(kind or "").strip() == ROUTINE_REPORT:
+                    self.routine.add(minutes[rows[j]] // 60)
         totals = {"precipitation_6_hour": 6, "precipitation_12_hour": 12, "precipitation_24_hour": 24}
         file_gusts = []
         count_lo, count_hi = self.counted or (-math.inf, math.inf)
@@ -1808,7 +2020,15 @@ class HourStore(object):
             hours = self.hour[col]
             keep_reports = col in ("temperature", "relative_humidity")
             total_n = totals.get(col)
+            is_prcp = col.startswith("precipitation")
             kinds = column("precipitation_Report_Type", rows) if col == "precipitation" else None
+            routine = None
+            carried = set()                               # hours that so far hold only a report carried into them
+            if kinds is not None:
+                routine = routine_minute(minutes[i] % 60 for j, i in enumerate(rows)
+                                         if vals[j] not in (None, "") and str(kinds[j] or "").strip() == ROUTINE_REPORT)
+                if routine is not None:
+                    self.prcp_routine = True
             for j, i in enumerate(rows):
                 v = vals[j]
                 if v is None or v == "":
@@ -1827,25 +2047,39 @@ class HourStore(object):
                         continue
                 m = minutes[i]
                 h = m // 60
+                if (routine is not None and m % 60 > routine
+                        and str(kinds[j] or "").strip() in AIRPORT_REPORTS):
+                    # filed after the hour's routine report: the start of the NEXT hour's running total. It
+                    # stands for that hour only until a report of that hour itself comes, and never replaces
+                    # a value that another file has already given the hour.
+                    h += 1
+                    if h in hours and h not in carried:
+                        continue
+                    carried.add(h)
+                else:
+                    carried.discard(h)
                 if failed(qcs[j], srcs[j]):
                     if count_lo <= m < count_hi:
                         self.failed[col] += 1
                     if keep_flagged:
                         self.kept[h][var.short] = v
                     continue
+                if is_prcp and prcp_not_a_total(mcs[j], srcs[j]):
+                    # not the total of its hours: in no day and not in the hourly table, where it would stand
+                    # unmarked beside the hours' totals (to 2026-12-25 it was left out of days only, and the
+                    # number of hours that source 382 gives was read digit by digit: "02" was taken for a total)
+                    if count_lo <= m < count_hi:
+                        self.prcp_coded += 1
+                    continue
                 hours[h] = v
                 if h in self.kept:
                     self.kept[h].pop(var.short, None)    # a later report of the hour passed
                 if keep_reports:
                     self.reports[col].append((m, v))
-                if col == "precipitation" or total_n:
-                    mc = str(mcs[j] or "").strip().split(";")[0]
-                    if mc and any(ch in _PRCP_NOT_A_TOTAL for ch in mc):
-                        continue
-                    if col == "precipitation":
-                        self.prcp[h] = v
-                    else:
-                        self.totals[total_n][(m + 30) // 60] = v
+                if col == "precipitation":
+                    self.prcp[h] = v
+                elif total_n:
+                    self.totals[total_n][(m + 30) // 60] = v
                 if col == "wind_gust":
                     file_gusts.append((m, v, i))
         # wind: speed, direction and code belong to one report
@@ -1857,6 +2091,24 @@ class HourStore(object):
             dr, dq, ds, dm = (column("wind_direction", rows), column("wind_direction_Quality_Code", rows),
                               column("wind_direction_Source_Code", rows),
                               column("wind_direction_Measurement_Code", rows))
+            # A report with a speed above 0, no direction and no measurement code: from April 2026 the airport
+            # reports come from a source that fills in no code, and a variable wind is known only from the
+            # report's own text (the column REM: "KSEZ 121535Z VRB05KT ..."). Of 4,229 such reports in five
+            # kept files of 2026, 4,227 say VRB there; the code V is on every variable wind through 26 March
+            # 2026 and on none after it (independent review, 2026-12-25). The text is read only for those
+            # reports.
+            said_vrb = set()
+            if "REM" in names:
+                ask = []
+                for j in range(len(rows)):
+                    s, d = _num(sp[j]), _num(dr[j])
+                    if (s is not None and s > 0.0 and (d is None or not 0.0 <= d <= 360.0)
+                            and not str(dm[j] or "").strip() and not str(sm[j] or "").strip()):
+                        ask.append(j)
+                if ask:
+                    rem = pq.read_table(path, columns=["REM"]).column("REM").take(
+                        pa.array([rows[j] for j in ask], type=pa.int64())).to_pylist()
+                    said_vrb = set(j for j, words in zip(ask, rem) if words and _VRB.search(str(words)))
             for j, i in enumerate(rows):
                 s, d = _num(sp[j]), _num(dr[j])
                 if s is None and d is None:
@@ -1872,7 +2124,7 @@ class HourStore(object):
                     if d_bad:
                         self.failed["wind_direction"] += 1
                 calm = code == "C" or (s == 0.0 and (d is None or d in (0.0, 999.0)))
-                variable = code == "V"
+                variable = code == "V" or j in said_vrb
                 # a direction is 0 to 360 degrees; 999 is none, and NOAA's files hold a few numbers that are
                 # neither (930 and 969 at Nairobi in 2026): those are no direction either
                 usable = d is not None and not calm and not variable and 0.0 <= d <= 360.0
@@ -1981,14 +2233,81 @@ def window_end(day, offset, end_hour):
 
 def choose_end_hour(store, days, offset):
     """The UTC hour at which the record's precipitation days end: the one that gives the most whole days over
-    ``days``; ties go to the day clock's own midnight, then to the earliest hour. None when no hour gives one."""
-    best = None
+    ``days``; ties go to the day clock's own midnight, then to the earliest hour. None when no hour gives one.
+
+    The hours are compared over the SAME days: those that the record's reports cover whole together with the
+    day before, so that every hour's 24 hours for the day lie inside the record. Counted over all the days,
+    the day in which a record's reports END gave every hour after midnight one whole day more than midnight
+    itself (its 24 hours end early in that day, midnight's at the day's end, which the reports do not reach),
+    so a run whose dates passed the end of the record dated all its precipitation by an hour after midnight:
+    one day late (independent review, 2026-12-25; Clatskanie, Oregon: 08:00 UTC, its midnight, for dates
+    inside the record, 09:00 UTC for dates that passed its end, and 8 of 20 days differed). Where no day is
+    covered so, all the days are counted, as before."""
     midnight = (-offset) % 24
-    for e in sorted(range(24), key=lambda e: (e != midnight, e)):
-        n = sum(1 for d in days if precip_window(store, window_end(d, offset, e))[0] is not None)
-        if n and (best is None or n > best[0]):
-            best = (n, e)
-    return None if best is None else best[1]
+    lo, hi = store.first_minute, store.last_minute
+
+    def inside(d):
+        start = day_ordinal(d) * 24 - offset
+        return lo is not None and hi is not None and (start - 24) * 60 >= lo and (start + 24) * 60 <= hi
+
+    for over in ([d for d in days if inside(d)], days):
+        best = None
+        for e in sorted(range(24), key=lambda e: (e != midnight, e)):
+            n = sum(1 for d in over if precip_window(store, window_end(d, offset, e))[0] is not None)
+            if n and (best is None or n > best[0]):
+                best = (n, e)
+        if best is not None:
+            return best[1]
+    return None
+
+
+def daily_day_end(day, offset, obs=None):
+    """The UTC hour key at which a GHCN-Daily day ends: the observation time NOAA gives with the day's
+    precipitation (HHMM on the station's local standard time; 2400 is the midnight that ends the day), and
+    local midnight where it gives none. ``offset``: the hours local standard time is ahead of UTC."""
+    hours = 24
+    text = str(obs or "").strip()
+    if len(text) == 4 and text.isdigit():
+        got = (int(text[:2]) * 60 + int(text[2:]) + 30) // 60
+        if 0 < got <= 24:
+            hours = got
+    return day_ordinal(day) * 24 - offset + hours
+
+
+SEAM_HOURS = "hours"                 # the first built day's precipitation: the hours after NOAA's last day ended
+SEAM_TOTAL = "total"                 # ... or its 24-hour total, part of which NOAA's last day also holds
+
+
+def seam_precip(store, row, end, daily_end):
+    """Settles the precipitation of the FIRST day built from hourly reports after a GHCN-Daily record, whose 24
+    hours (ending at hour key ``end``) begin before NOAA's last daily day ended (hour key ``daily_end``): a
+    Flagstaff day ends at 12 UTC, five in the morning, so the first built day reaches 19 hours back into the
+    last day of the daily record, and that rain was written under both days (independent review, 2026-12-25:
+    17 July 36.3 mm from GHCN-Daily and 18 July 36.3 mm built). Returns None when the two do not overlap, or
+    (how, hours added up, hours shared, counted in the month).
+
+    Jeff's decisions of 25 December 2026. The day holds ONLY the rain after NOAA's day ended, added up from
+    the hourly totals of those hours: every one of them needs a routine airport report, and at a record whose
+    routine reports carry the hour's precipitation a routine report without one is a dry hour (0). Where that
+    cannot be done, the day keeps its 24-hour total and says how many of its hours NOAA's value also holds;
+    a MONTH's total counts it when half or less of the 24 hours are shared (12 or fewer: counting it is the
+    smaller error) and leaves it out when more are. Hours stand in for rain there, since the rain cannot be
+    divided without hourly amounts. Never an empty day when there are data."""
+    shared = min(24, daily_end - (end - 24))
+    if shared <= 0:
+        return None
+    hours = list(range(daily_end, end))
+    if hours and store.prcp_routine and all(h in store.routine for h in hours):
+        row.values["PRCP"] = round(sum(store.prcp.get(h) or 0.0 for h in hours), 2)
+        row.prcp_how = "{} hourly total{} after the daily record".format(len(hours), "" if len(hours) == 1 else "s")
+        row.prcp_end = "{:02d}:00 UTC".format(end % 24)
+        return SEAM_HOURS, len(hours), shared, True
+    if "PRCP" not in row.values:
+        return None                      # no 24-hour total either: a built day without precipitation, as any
+    counted = shared <= 12
+    row.prcp_how = "{}, {} h also in the day before".format(row.prcp_how or "24-hour total", shared)
+    row.month_skip = not counted
+    return SEAM_TOTAL, 24 - shared, shared, counted
 
 
 def _vector_mean(pairs):
@@ -2152,6 +2471,8 @@ def month_from_days(series, rows, year, month, codes):
         r = rows.get(d)
         if r is None or code in r.failed:
             return None
+        if code == "PRCP" and r.month_skip and "PRCP" in r.values:
+            return 0.0                   # most of its 24 hours are in the day before, which holds that rain
         return r.values.get(code)
 
     def temp_rule(code):
@@ -2430,7 +2751,9 @@ class Result(object):
         self.failed = collections.Counter()     # element -> values that failed NOAA's checks
         self.incomplete = collections.defaultdict(lambda: [set(), 0])   # what -> [station IDs, days]
         self.prcp_built = [0, 0]                # days built from hours: [with precipitation, all]
+        self.seams = []                         # (station ID, day, how, hours added up, hours shared, counted)
         self.not_totals = 0                     # hourly precipitation values left out (NOT_HOURLY_TOTALS)
+        self.prcp_coded = 0                     # ... and those left out for their measurement code
         self.notes = []
         self.warnings = []
         self.downloads = Downloads()
@@ -2457,7 +2780,7 @@ def _store_for(service, folder, st, years, result, keep_flagged, cancelled, d0, 
         if cancelled is not None and cancelled():
             raise Cancelled()
         path = ensure_file(service, hourly_url(st.id, y), hourly_path(folder, st.id, y), result.downloads,
-                           cancelled=cancelled)
+                           cancelled=cancelled, fault=hourly_file_fault)
         if path is None:
             continue
         try:
@@ -2469,6 +2792,7 @@ def _store_for(service, folder, st, years, result, keep_flagged, cancelled, d0, 
         var = HOUR_VARS.get(col)
         result.failed[var.short if var else col] += n
     result.not_totals += store.not_totals
+    result.prcp_coded += store.prcp_coded
     return store
 
 
@@ -2476,10 +2800,12 @@ def _days(d0, d1):
     return [d0 + datetime.timedelta(days=i) for i in range((d1 - d0).days + 1)]
 
 
-def _hours_days(service, folder, st, d0, d1, result, clock, cancelled, same_id=None):
+def _hours_days(service, folder, st, d0, d1, result, clock, cancelled, same_id=None, daily_end=None):
     """DayRows built from an hourly record's reports, d0 to d1. ``same_id``: the SameID when these are the
     hourly reports of a GHCN-Daily station of the run: then the station is one record of the run and one point,
-    the daily station's, and the hours' newest day is kept beside the days'."""
+    the daily station's, and the hours' newest day is kept beside the days'. ``daily_end``: the UTC hour key
+    at which the last day of that station's GHCN-Daily record ended, when d0 is the day after it and that day
+    has precipitation in the run's rows (then the first built day is settled by seam_precip)."""
     at = st if same_id is None else same_id.daily
     offset = offset_for(at.lon) if clock == CLOCK_LOCAL else 0
     first = d0 - datetime.timedelta(days=2)
@@ -2503,6 +2829,10 @@ def _hours_days(service, folder, st, d0, d1, result, clock, cancelled, same_id=N
     rows = []
     for d in days:
         r = day_from_hours(store, st.id, d, offset, end_hour, counts)
+        if daily_end is not None and d == d0 and end_hour is not None:
+            seam = seam_precip(store, r, window_end(d, offset, end_hour), daily_end)
+            if seam is not None:
+                result.seams.append((at.id, d) + seam)
         if r.values or r.temp_hours or r.wind_hours:
             rows.append(r)
             result.prcp_built[1] += 1
@@ -2607,7 +2937,7 @@ def _collect(result, folder, service, say, progress, cancelled, version, downloa
         step_progress("Daily records of {} ({})".format(d.id, d.name))
         offset = offset_for(d.lon) if clock == CLOCK_LOCAL else 0
         path = ensure_file(service, daily_url(d.id), daily_path(folder, d.id), result.downloads, check=True,
-                           cancelled=cancelled)
+                           cancelled=cancelled, fault=daily_file_fault)
         rows, last_day = [], None
         u = result.use(d, offset)
         if path is None:
@@ -2625,7 +2955,15 @@ def _collect(result, folder, service, say, progress, cancelled, version, downloa
         if same is not None and (last_day is None or last_day < p.d1):
             start = max(p.d0, (last_day + datetime.timedelta(days=1)) if last_day else p.d0)
             step_progress("Hourly reports of {} ({}), after its daily record".format(d.id, d.name))
-            for r in _hours_days(service, folder, same.hourly, start, p.d1, result, clock, cancelled, same_id=same):
+            # where the first built day follows a day of the daily record that has precipitation in this run,
+            # its 24 hours begin before that day ended: see seam_precip. NOAA's day is one of the station's
+            # local standard time, whatever clock the run's built days keep.
+            daily_end = None
+            before = mine.get(last_day) if last_day else None
+            if before is not None and "PRCP" in before.values and start == last_day + datetime.timedelta(days=1):
+                daily_end = daily_day_end(last_day, offset_for(d.lon), before.prcp_obs)
+            for r in _hours_days(service, folder, same.hourly, start, p.d1, result, clock, cancelled, same_id=same,
+                                 daily_end=daily_end):
                 mine[r.day] = r
                 if u.hours_from is None or r.day < u.hours_from:
                     u.hours_from = r.day
@@ -2711,11 +3049,53 @@ def precipitation_note(result):
     with_p, all_days = result.prcp_built
     if not all_days:
         return None
-    return ("Of the {} days built from hourly reports, {} have precipitation. A day gets precipitation only from "
+    return ("Of the {} day{} built from hourly reports, {} {} precipitation. A day gets precipitation only from "
             "a reported 24-hour total, from 12- and 6-hour totals that make up its 24 hours, or from hourly totals "
             "in all 24 hours: an hour with no report is not taken to be dry. The Prcp_How and Prcp_End columns "
-            "say how each day's total was made and the UTC hour its 24 hours end.".format(n0(all_days),
-                                                                                           n0(with_p)))
+            "say how each day's total was made and the UTC hour its 24 hours end.".format(
+                n0(all_days), "" if all_days == 1 else "s", n0(with_p), "has" if with_p == 1 else "have"))
+
+
+def seam_note(result, most=8):
+    """What was done with the first day built from hourly reports after a GHCN-Daily record, whose 24 hours of
+    precipitation begin before the record's last day ended (seam_precip), or None."""
+    if not result.seams:
+        return None
+
+    def some(items):
+        return "; ".join(items[:most]) + (" ..." if len(items) > most else "")
+
+    hours = [x for x in result.seams if x[2] == SEAM_HOURS]
+    whole = [x for x in result.seams if x[2] == SEAM_TOTAL]
+    out = ["A built day's 24 hours of precipitation end at one UTC hour, so the first day built from hourly "
+           "reports after a station's GHCN-Daily record begins before that record's last day ended, and the "
+           "rain of the hours they share is in NOAA's value of that last day."]
+    if hours:
+        out.append("At {} station{} the first built day therefore holds only the rain after NOAA's day ended, "
+                   "added up from the hourly totals of those hours (a routine report without precipitation "
+                   "counts as a dry hour), so that no rain is written under two days: {}.".format(
+                       n0(len(hours)), "" if len(hours) == 1 else "s",
+                       some(["{} {} ({} hour{})".format(sid, day.isoformat(), n, "" if n == 1 else "s")
+                             for sid, day, _how, n, _shared, _counted in hours])))
+    if whole:
+        out.append("At {} station{} those hours could not be added up (the record has no routine hourly "
+                   "precipitation, or an hour lacks its routine report), so the first built day keeps its 24-hour "
+                   "total, and the rain of the shared hours is written under BOTH days: {}.".format(
+                       n0(len(whole)), "" if len(whole) == 1 else "s",
+                       some(["{} {} ({} of its 24 hours are also in the day before{})".format(
+                           sid, day.isoformat(), shared,
+                           "" if result.step != STEP_MONTHLY else
+                           (": counted in the month's total" if counted else ": left out of the month's total"))
+                           for sid, day, _how, _n, shared, counted in whole])))
+        if result.step == STEP_MONTHLY:
+            out.append("A month's total counts such a day when half or less of its 24 hours are shared, and "
+                       "leaves it out when more are: the hours stand in for the rain, which cannot be divided "
+                       "without hourly amounts.")
+        else:
+            out.append("A sum of the daily rows counts that rain twice. The Prcp_How column of the row gives "
+                       "the hours shared; at the monthly time step this tool leaves such a day out of the "
+                       "month's total when more than half of its 24 hours are shared.")
+    return " ".join(out)
 
 
 def not_totals_note(result):
@@ -2729,6 +3109,18 @@ def not_totals_note(result):
                 n0(result.not_totals), "" if result.not_totals == 1 else "s",
                 "was" if result.not_totals == 1 else "were", "it is" if result.not_totals == 1 else "they are",
                 " or ".join(sorted(NOT_HOURLY_TOTALS))))
+
+
+def coded_note(result):
+    """The run counts the hourly precipitation values it left out for their measurement code, and says why."""
+    n = getattr(result, "prcp_coded", 0)
+    if not n:
+        return None
+    return ("{} value{} of NOAA's hourly precipitation columns {} left out: {} measurement code says that {} not "
+            "the total of {} hours (the measurement was impossible or inaccurate, the amount is incomplete, or it "
+            "was gathered over a longer period). Such a value is in no day and not in an hourly table.".format(
+                n0(n), "" if n == 1 else "s", "was" if n == 1 else "were", "its" if n == 1 else "their",
+                "it is" if n == 1 else "they are", "its" if n == 1 else "their"))
 
 
 def failed_note(result):
@@ -2761,8 +3153,9 @@ STATION_FIELDS = [
     ("Elev_m", "DOUBLE", "Elevation (m)", None, "Elevation from NOAA's station list, in meters."),
     ("WMO_ID", "TEXT", "WMO number", 5, "The station's World Meteorological Organization number, when known."),
     ("ICAO", "TEXT", "ICAO airport code", 4, "The airport's ICAO code, for hourly records at airports."),
-    ("Network", "TEXT", "Network", 50,
-     "The numbering system of the ID's third character, as GHCN-Daily's readme defines it."),
+    ("Network", "TEXT", "Network", 80,
+     "The numbering system that the ID's third character stands for, as GHCN-Daily's readme (section IV) and "
+     "GHCNh's documentation (version 1.1.0, section II) define it."),
     ("Hours_From", "DATE", "First day built from hourly reports", None,
      "The first day that the tool built from hourly reports (GHCNh) because the station's daily record "
      "(GHCN-Daily) had already stopped. For example, if you ask for data through December 10 and the daily "
@@ -2783,12 +3176,16 @@ STATION_FIELDS = [
      "The hours that the tool's local standard time for this station is ahead of UTC (a negative number is "
      "behind UTC). It is an estimate made from the station's longitude: one hour for every 15 degrees, to the "
      "nearest whole hour, with no daylight saving time. NOAA's files do not give a station's time zone, and the "
-     "tool does not use a map of time zones, because the zones kept in practice follow political boundaries, some "
+     "tool does not look up the boundaries of the time zones, because the zones kept in practice follow political boundaries, some "
      "are a half hour off, and they change over time. So the number can differ from the official time at the "
      "station. It applies to days built from hourly reports and to the local times of an hourly table; days from "
      "GHCN-Daily are the station's own observation days. 0 for every station when you choose UTC."),
-    ("First_Row", "DATE", "First time step written", None, "The first day, month or hour of the record's rows."),
-    ("Last_Row", "DATE", "Last time step written", None, "The last day, month or hour of the record's rows."),
+    ("First_Row", "DATE", "First time step written", None,
+     "The first of the record's rows: its day, or the first day of its month. For an hourly table, the day of "
+     "the first hour on the run's day clock; the hour itself is not kept here."),
+    ("Last_Row", "DATE", "Last time step written", None,
+     "The last of the record's rows: its day, or the first day of its month. For an hourly table, the day of "
+     "the last hour on the run's day clock; the hour itself is not kept here."),
     ("Rows", "LONG", "Rows written", None, "The number of rows of this record in the table."),
     ("Prcp_Steps", "LONG", "Time steps with precipitation", None,
      "The number of the record's rows that have a precipitation value."),
@@ -2810,11 +3207,14 @@ def _table_fields(result):
              ["Hour_UTC", "SHORT", "Hour of the day (UTC)", None, "0 to 23."],
              ["Time_Local", "DATE", "Hour (local standard time)", None,
               "The same hour in local standard time estimated from the record's longitude (one hour for every 15 "
-              "degrees; no daylight saving time, and no map of time zones, so it can differ from the official time "
+              "degrees; no daylight saving time, and no look at the boundaries of the time zones, so it can differ from the official time "
               "there), or UTC when the run's day clock is UTC."],
              ["Hour_Local", "SHORT", "Hour of the day (local)", None, "0 to 23."],
              ["Wind_Code", "TEXT", "Wind code", 10,
-              "calm or variable when the hour's last wind report said so (then WDIR is empty)."],
+              "calm or variable when the hour's last wind report said so (then WDIR is empty). Variable is read "
+              "from the report's measurement code or, where NOAA's file gives a speed with no direction and no "
+              "code, from the letters VRB where the wind stands in the report's own text (GHCNh column REM). A "
+              "speed with no direction has no code here when the report gives neither."],
              ["QC_Flags", "TEXT", "Values that failed NOAA's checks", 120,
               "The columns of this row whose values failed NOAA's quality checks and were kept (only when the run "
               "kept them)."]]
@@ -2824,7 +3224,9 @@ def _table_fields(result):
                           None if var.kind == "num" else 60,
                           "{}: the last report of the clock hour that holds it (GHCNh column {}).{}".format(
                               var.alias, var.column,
-                              " Values of the report type {} are left out: they are not an hour's total.".format(
+                              " An airport's hour ends at its routine report: a report filed after it in the same "
+                              "clock hour is counted in the next hour. Values of the report type {} are left out: "
+                              "they are not an hour's total.".format(
                                   " or ".join(sorted(NOT_HOURLY_TOTALS))) if var.column == "precipitation" else "")])
         return f
     if step == STEP_MONTHLY:
@@ -2850,18 +3252,23 @@ def _table_fields(result):
           "For a day built from hourly reports: the clock hours that had a temperature report."],
          ["Wind_Hours", "SHORT", "Hours with a wind report", None,
           "For a day built from hourly reports: the clock hours that had a wind report."],
-         ["Prcp_How", "TEXT", "How the precipitation was made", 24,
+         ["Prcp_How", "TEXT", "How the precipitation was made", 60,
           "For a day built from hourly reports: 24-hour total, two 12-hour totals, four 6-hour totals, 12- and "
-          "6-hour totals, or 24 hourly totals."],
+          "6-hour totals, or 24 hourly totals. On the first built day after a station's GHCN-Daily record, whose "
+          "24 hours begin before that record's last day ended: the number of hourly totals added up (the hours "
+          "after NOAA's day ended), or the total with the number of its hours that are also in the day before."],
          ["Prcp_End", "TEXT", "Precipitation day ends (UTC)", 10,
           "For a day built from hourly reports: the UTC hour its 24 hours of precipitation end."],
          ["QC_Flags", "TEXT", "Values that failed NOAA's checks", 120,
           "Elements of the row whose values failed one of NOAA's quality checks; kept only when the run was "
           "asked to keep them, and otherwise left out of the row."],
          ["M_Flags", "TEXT", "Measurement flags", 120,
-          "GHCN-Daily's measurement flags of the row's values, as ELEMENT:flag (T = trace, H = highest or lowest "
-          "hourly temperature or a precipitation total from hourly reports, A-G = a precipitation total built "
-          "from 6-, 12- or 24-hour reports; see GHCN-Daily's readme)."],
+          "GHCN-Daily's measurement flags of the row's values, as ELEMENT:flag (T = trace; H = for a "
+          "temperature, the highest or lowest hourly temperature or the mean of the hourly values; for "
+          "precipitation, an amount that the station reported as 0, or that could not be calculated, on a day "
+          "when its weather observations noted precipitation, so that a trace or more may have fallen; A-G = "
+          "a precipitation total built from 6-, 12- or 24-hour reports; see GHCN-Daily's readme, section "
+          "III)."],
          ["S_Flags", "TEXT", "Source codes", 30,
           "GHCN-Daily's source codes of the row's values. S and 2 mark values NOAA itself made from hourly "
           "synoptic reports (S = its Global Summary of the Day, ended in 2025; 2 = its successor, the Synoptic "
@@ -3098,6 +3505,53 @@ def _row_values(result, row, fields):
 # ---------------------------------------------------------------------------
 #  metadata
 # ---------------------------------------------------------------------------
+def unchecked_note(result):
+    """The warning for kept files that NOAA could not be asked about (they were used as kept), or None."""
+    d = getattr(result, "downloads", None)
+    files = list(getattr(d, "unchecked", None) or [])
+    if not files:
+        return None
+    days = sorted(datetime.date.fromtimestamp(m).isoformat() for _p, m in files)
+    one = len(files) == 1
+    why = getattr(d, "unchecked_why", "")
+    return ("NOAA'S SERVER COULD NOT BE ASKED whether {} still current{}, so {} used as kept: {} last fetched or "
+            "checked {}. The values, the access date in the citation and the note on how current the data are "
+            "describe {}, which may be older than NOAA's files of today. Run the tool again later to check "
+            "{}.".format(
+                "1 kept file is" if one else "{} kept files are".format(n0(len(files))),
+                " ({})".format(why.rstrip(".")) if why else "",
+                "it was" if one else "they were",
+                "a copy" if one else "copies",
+                "on {}".format(days[0]) if days[0] == days[-1] else "between {} and {}".format(days[0], days[-1]),
+                "that kept copy" if one else "those kept copies",
+                "it" if one else "them"))
+
+
+def stale_note(result):
+    """The warning for kept files that NOAA has a newer copy of, which could not be fetched (the kept copies were
+    used), or None."""
+    d = getattr(result, "downloads", None)
+    files = list(getattr(d, "stale", None) or [])
+    if not files:
+        return None
+    days = sorted(datetime.date.fromtimestamp(m).isoformat() for _p, m in files)
+    one = len(files) == 1
+    why = getattr(d, "stale_why", "")
+    return ("NOAA HAS A NEWER COPY of {}, but {} could not be fetched{}, so the kept {} used: {} last fetched "
+            "or checked {}. The values, the access date in the citation and the note on how current the data "
+            "are describe {}, which {} older than NOAA's {} of today. Run the tool again later to fetch "
+            "{}.".format(
+                "1 kept file" if one else "{} kept files".format(n0(len(files))),
+                "it" if one else "they",
+                " ({})".format(why.rstrip(".")) if why else "",
+                "copy was" if one else "copies were",
+                "a copy" if one else "copies",
+                "on {}".format(days[0]) if days[0] == days[-1] else "between {} and {}".format(days[0], days[-1]),
+                "that kept copy" if one else "those kept copies",
+                "is" if one else "are", "file" if one else "files",
+                "it" if one else "them"))
+
+
 def report_lines(result):
     """The notes and warnings of a run, as (text, is a warning): the same words go into the metadata."""
     out = []
@@ -3112,7 +3566,13 @@ def report_lines(result):
     note = precipitation_note(result)
     if note:
         out.append((note, False))
+    note = seam_note(result)
+    if note:
+        out.append((note, any(x[2] == SEAM_TOTAL for x in result.seams)))
     note = not_totals_note(result)
+    if note:
+        out.append((note, False))
+    note = coded_note(result)
     if note:
         out.append((note, False))
     note = failed_note(result)
@@ -3121,6 +3581,12 @@ def report_lines(result):
     if result.no_file:
         out.append(("NOAA's server had no file for {} of the run's records ({}{}), so they have no rows.".format(
             len(result.no_file), ", ".join(result.no_file[:10]), " ..." if len(result.no_file) > 10 else ""), True))
+    note = unchecked_note(result)
+    if note:
+        out.append((note, True))
+    note = stale_note(result)
+    if note:
+        out.append((note, True))
     cur = currency_lines(result)
     if cur:
         out.append(("How current the data are, by country (the newest day in NOAA's files when the tool ran): "
@@ -3163,6 +3629,9 @@ def how_words(result):
     if result.step == STEP_HOURLY:
         words.append("Each row is one UTC clock hour of one hourly record; each element is the last report of the "
                      "hour that holds it (NOAA's own rule for hourly precipitation, GHCNh documentation section IX). "
+                     "An airport's hourly precipitation is a running total that starts again after its routine "
+                     "report near the end of the hour, so a report filed after the routine report in the same clock "
+                     "hour is counted in the next hour. "
                      "A value of the hourly precipitation column whose report type is {} is not an hour's total "
                      "and is left out (the 6-, 12- and 24-hour totals of such reports are written). "
                      "Five- and fifteen-minute rain records and the raw report text are not written.".format(
@@ -3185,7 +3654,14 @@ def how_words(result):
                      "the highest gust. Precipitation only from a reported 24-hour total, 12- and 6-hour "
                      "totals that make up the 24 hours, or hourly totals in all 24 hours (never from an hourly "
                      "value of the report type FM94_1, which is not an hour's total); each record's days are "
-                     "the 24 hours ending at the one UTC hour that gives it the most whole days.".format(
+                     "the 24 hours ending at the one UTC hour that gives it the most whole days. The first "
+                     "built day after a station's GHCN-Daily record begins before that record's last day ended "
+                     "(a GHCN-Daily day ends at the observation time NOAA gives with it, at these stations "
+                     "the station's own midnight): it holds only the rain after NOAA's day ended, added up "
+                     "from the hourly totals of those hours, where the record's routine reports give them; "
+                     "where they do not, it keeps its 24-hour total, its Prcp_How says how many of its hours "
+                     "are also in the day before, and a month's total leaves it out when more than half "
+                     "are.".format(
                          "local standard time from each record's longitude (15 degrees to the hour, no daylight "
                          "saving)" if result.clock == CLOCK_LOCAL else "UTC"))
         words.append(SYNOPTIC_CAUTION)
@@ -3267,6 +3743,14 @@ def stamp_metadata(path, result, kind, fields, area_words, messages=None):
 # ---------------------------------------------------------------------------
 #  the study area
 # ---------------------------------------------------------------------------
+# A layer with no coordinate system cannot be used: its numbers were taken as degrees (UTM coordinates then
+# gave "No station ... has data"), and ArcGIS's Near tool, which measures the distances, stops with ERROR
+# 000523 whatever the numbers are (independent review, 2026-12-25).
+NO_CS_LAYER = ("The study area layer has no coordinate system, so the tool cannot tell where its features are or "
+               "measure distances from them. Give the layer its coordinate system (ArcGIS's Define Projection "
+               "tool) and run the tool again.")
+
+
 def study_area_box(layer=None, extent=None):
     """(west, south, east, north) on WGS 84 of a layer's features (selection and definition query honored) or of
     an extent: the arithmetic of era5_climate.study_area_box."""
@@ -3282,6 +3766,9 @@ def study_area_box(layer=None, extent=None):
                     geoms.append(g)
         if not geoms:
             raise StationError("The study area layer has no features to use.")
+        sr = geoms[0].spatialReference
+        if sr is None or (getattr(sr, "name", "") or "Unknown") == "Unknown":
+            raise StationError(NO_CS_LAYER)
     elif extent is not None:
         sr = getattr(extent, "spatialReference", None)
         if sr is None or getattr(sr, "name", "") in ("", "Unknown"):
@@ -3326,7 +3813,10 @@ def study_area_box(layer=None, extent=None):
             if g.type in ("polygon", "polyline"):
                 ext = g.extent
                 size = max(ext.width, ext.height) / 200.0
-                if size > 0 and (getattr(g, "hasCurves", False) or (projected and g.pointCount < 400)):
+                # EVERY projected shape, whatever its number of vertices. Until 2026-12-25 one with 400 vertices or more was
+                # taken to have short sides and left as it was: a polygon 400 km wide in UTM with 603 vertices and one
+                # straight north side lost a strip of 0.007 degrees along that side (independent review).
+                if size > 0 and (getattr(g, "hasCurves", False) or projected):
                     import wildlife_geom as _wg
                     g = _wg.densify_curves(g, size)
         except Exception:                                        # noqa: BLE001
@@ -3420,9 +3910,12 @@ class LayerArea(Area):
     def __init__(self, layer, distance_m, words=""):
         box = study_area_box(layer)
         km = max(0.0, float(distance_m or 0.0)) / 1000.0
-        mid = (box[1] + box[3]) / 2.0
+        # A degree of longitude is shortest at the rectangle's edge nearest a pole: the margin is the distance
+        # in degrees THERE. Reckoned at the middle latitude, as it was to 2026-12-25, the rectangle of a tall
+        # area ended short of stations that were within the distance of its poleward features.
+        far = max(abs(box[1]), abs(box[3]))
         dlat = km / 111.32 + 0.01
-        dlon = km / max(1.0, 111.32 * math.cos(math.radians(min(89.0, abs(mid) + dlat)))) + 0.01
+        dlon = km / max(1.0, 111.32 * math.cos(math.radians(min(89.0, far + dlat)))) + 0.01
         Area.__init__(self, (box[0] - dlon, max(-90.0, box[1] - dlat), box[2] + dlon, min(90.0, box[3] + dlat)),
                       None, words)
         self.layer = layer
@@ -3469,6 +3962,18 @@ def parse_ids(text):
     if isinstance(text, (list, tuple)):
         text = " ".join(str(t) for t in text)
     return [t for t in re.split(r"[\s,;]+", str(text).strip().upper()) if t]
+
+
+OUT_STATIONS_WORDS, OUT_TABLE_WORDS = "the station feature class", "the table of values"
+
+
+def ids_in_catalog(ids, chosen):
+    """(the IDs given that NOAA's lists do not have, the IDs they have in NOAA's OWN spelling), both in the order
+    given. ``ids`` come from ``parse_ids`` in capitals; NOAA spells 1,679 GHCN-Daily IDs and 96 hourly ones
+    with small letters (US10adam008), and compared letter for letter those were used and still warned of as
+    "in neither of NOAA's station lists" (independent review, 2026-12-25)."""
+    spelled = {c.upper(): c for c in (chosen or ())}
+    return [i for i in ids if i.upper() not in spelled], [spelled[i.upper()] for i in ids if i.upper() in spelled]
 
 
 # ---------------------------------------------------------------------------
@@ -3536,6 +4041,10 @@ def _run_phases(out_stations, out_table, layer, distance_m, extent, station_ids,
                 service, say, cancelled, progress, _mh):
     if time_step not in TIME_STEPS:
         raise StationError("The time step must be one of: {}.".format(", ".join(TIME_STEPS)))
+    # (given one name, the table replaced the stations and the run still said it wrote both: review, 2026-12-25)
+    same = None if list_file else _mh.same_dataset_words(out_stations, OUT_STATIONS_WORDS, out_table, OUT_TABLE_WORDS)
+    if same:
+        raise StationError(same)
     ids = parse_ids(station_ids)
     folder, how, lost = choose_folder(download_folder)
     why = check_folder(folder)
@@ -3568,8 +4077,9 @@ def _run_phases(out_stations, out_table, layer, distance_m, extent, station_ids,
     cat = load_catalog(folder, area, ids=ids or None)
     if isinstance(area, LayerArea):
         area.prepare([(s.lat, s.lon) for s in list(cat.daily.values()) + list(cat.hourly.values())])
+    known = []
     if ids:
-        unknown = [i for i in ids if i not in cat.chosen]
+        unknown, known = ids_in_catalog(ids, cat.chosen)
         if unknown:
             say("These IDs are in neither of NOAA's station lists: {}.".format(", ".join(unknown)), True)
     p = plan(cat, area, time_step, date_from, date_to, ids=ids or None)
@@ -3577,7 +4087,7 @@ def _run_phases(out_stations, out_table, layer, distance_m, extent, station_ids,
         # an ID that was asked for by name and gives no rows is said, with the reason
         taken = {d.id for d in p.daily} | {h.id for h in p.hourly}
         why = {h.id: text for h, text in p.left_out}
-        idle = [i for i in ids if i in cat.chosen and i not in taken]
+        idle = [i for i in known if i not in taken]
         if idle:
             say("{} of the IDs given {} not used: {}.".format(
                 len(idle), "is" if len(idle) == 1 else "are", "; ".join("{} ({})".format(
@@ -3589,8 +4099,11 @@ def _run_phases(out_stations, out_table, layer, distance_m, extent, station_ids,
         " ({} with hourly reports under the same ID)".format(len(p.same_id)) if p.daily else "", len(p.hourly),
         "" if len(p.hourly) == 1 else "s", words, p.d0.isoformat(), p.d1.isoformat()))
     if p.inventory_end and p.d1.year >= p.inventory_end[0] and (p.hourly or p.same_id):
-        say("NOAA's inventory of hourly records ends in {}-{:02d}; records active then are taken to go on, and the "
-            "files themselves say how far they reach.".format(*p.inventory_end))
+        say("NOAA's list of which hourly records have data in which months ends in {0}-{1:02d}. For later dates the "
+            "tool asks for every record that reported in the {2} months before that list's end, and each record's "
+            "own file then says how far it reaches. A station that began reporting after {0}-{1:02d} is not yet "
+            "in NOAA's list and cannot be found.".format(p.inventory_end[0], p.inventory_end[1],
+                                                         STILL_REPORTING_MONTHS))
     estimate = p.estimate_bytes(folder)
     if list_file:
         data = plan_listing(p, cat)
@@ -3605,10 +4118,10 @@ def _run_phases(out_stations, out_table, layer, distance_m, extent, station_ids,
     if not p.stations:
         raise StationError("No station in {} has data from {} to {}.".format(words, p.d0, p.d1))
     if max_download_gb is not None and estimate > float(max_download_gb) * 1e9:
-        raise StationError("The run could download up to about {} ({} stations), more than the most allowed ({} GB). "
-                           "Choose a smaller area or a shorter span, or allow more. {}".format(
-                               G.size_words(estimate), p.stations, max_download_gb,
-                               download_words(p.download_sizes(folder))))
+        raise StationError("The run could download up to about {} ({} station{}), more than the most allowed ({} "
+                           "GB). Choose a smaller area or a shorter span, or allow more. {}".format(
+                               G.size_words(estimate), p.stations, "" if p.stations == 1 else "s",
+                               max_download_gb, download_words(p.download_sizes(folder))))
     say(download_words(p.download_sizes(folder)))
     result = None
     made_out = []
@@ -3618,6 +4131,17 @@ def _run_phases(out_stations, out_table, layer, distance_m, extent, station_ids,
                          progress=progress, cancelled=cancelled, version=cat.version, downloads=downloads)
         if not result.rows:
             raise StationError("The stations of {} have no values from {} to {}.".format(words, p.d0, p.d1))
+        if ids:
+            # an ID that was asked for by name, is in NOAA's lists for the years, and has no value between the
+            # dates is in neither output: it is said (the IDs NOAA had no file for are named by report_lines)
+            silent = [i for i in known if i in taken and i not in result.no_file
+                      and not getattr(result.used.get(i), "rows", 0)]
+            if silent:
+                result.warnings.append(
+                    "{} of the IDs given {} no values from {} to {} in NOAA's files, and {} in neither output: "
+                    "{}{}.".format(len(silent), "has" if len(silent) == 1 else "have", p.d0, p.d1,
+                                   "is" if len(silent) == 1 else "are", ", ".join(silent[:20]),
+                                   " ..." if len(silent) > 20 else ""))
         _mh.phase_advance()
         fc, n_st, st_fields = write_stations(out_stations, result, cancelled)
         made_out.append(fc)

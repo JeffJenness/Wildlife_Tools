@@ -66,6 +66,8 @@ namespace WildlifeTools.OnlineData.Gbif
         private object _areaPolygonsFor;
         private DateTime _areaPolygonsAt;       // when they were read
         private int _areaVersion;               // raised whenever they may have changed
+        private string _areaLost;               // the study area layer that is no longer in the active map, until the user chooses again
+        private bool _fillingAreas;             // the list of study areas is being read again: a change of it is not the user's
         private const double AreaKeepSeconds = 60;
         private string _photoKey;
         private int _photoOffset;
@@ -431,7 +433,19 @@ namespace WildlifeTools.OnlineData.Gbif
                         }
                         try
                         {
-                            var (common, cls, kingdom, canonical) = await _gbif.TaxonSummaryAsync(row.Taxon.Key, ct).ConfigureAwait(false);
+                            var (common, cls, kingdom, canonical, status, acceptedKey, acceptedName) =
+                                await _gbif.TaxonSummaryAsync(row.Taxon.Key, ct).ConfigureAwait(false);
+                            // the same answer says whether the name is an older name, and of which (the list of
+                            // suggestions does not always say): the row is then counted, and added, as that name
+                            if (string.IsNullOrEmpty(row.Taxon.Status))
+                            {
+                                row.Taxon.Status = status;
+                            }
+                            if (string.IsNullOrEmpty(row.Taxon.AcceptedKey))
+                            {
+                                row.Taxon.AcceptedKey = acceptedKey;
+                                row.Taxon.AcceptedName = acceptedName;
+                            }
                             await Dispatcher.InvokeAsync(() =>
                             {
                                 row.Common = common;
@@ -452,7 +466,8 @@ namespace WildlifeTools.OnlineData.Gbif
                         }
                         try
                         {
-                            long n = await _gbif.TaxonRecordCountAsync(row.Taxon.Key, ct).ConfigureAwait(false);
+                            // an older name is counted as it is searched: under the name GBIF now uses
+                            long n = await _gbif.TaxonRecordCountAsync(row.Taxon.SearchKey, ct).ConfigureAwait(false);
                             await Dispatcher.InvokeAsync(() => row.Count = n);
                         }
                         catch (OperationCanceledException)
@@ -519,9 +534,52 @@ namespace WildlifeTools.OnlineData.Gbif
             }
         }
 
-        private void AddChosen(GbifTaxon t)
+        private async void AddChosen(GbifTaxon t)
         {
-            if (string.IsNullOrEmpty(t.Key) || ChosenList.Items.Cast<TaxonItem>().Any(x => x.Taxon.Key == t.Key))
+            if (string.IsNullOrEmpty(t.Key))
+            {
+                return;
+            }
+            if (string.IsNullOrEmpty(t.AcceptedKey) && !string.IsNullOrEmpty(t.Status)
+                && (t.Status.IndexOf("SYNONYM", StringComparison.OrdinalIgnoreCase) >= 0
+                    || t.Status.IndexOf("MISAPPLIED", StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                // called a synonym, but the answer it came from did not say of which name: ask for the name itself
+                try
+                {
+                    GbifTaxon full = await _gbif.TaxonAsync(t.Key);
+                    t.AcceptedKey = full.AcceptedKey;
+                    t.AcceptedName = full.AcceptedName;
+                }
+                catch (Exception)
+                {
+                    // added under its own key; the tool looks the key up again and searches under the accepted name
+                }
+            }
+            if (t.IsOlderName)
+            {
+                // An older name (a synonym) is chosen as the name GBIF now uses: a search under that name returns the
+                // records filed under either, and the count the window shows is then the count the tool fetches.
+                // (Jeff, 2026-12-25: a search for a species with synonyms gets all instances of the species.)
+                string older = t.ScientificName ?? t.Key;
+                GbifTaxon now;
+                try
+                {
+                    now = await _gbif.TaxonAsync(t.AcceptedKey);
+                    if (string.IsNullOrEmpty(now.Key))
+                    {
+                        now.Key = t.AcceptedKey;
+                    }
+                }
+                catch (Exception)
+                {
+                    now = new GbifTaxon { Key = t.AcceptedKey, ScientificName = t.AcceptedName ?? ("GBIF taxon " + t.AcceptedKey), Rank = t.Rank };
+                }
+                MatchNote.Text = "GBIF treats " + older + " as an older name (a synonym) of " + (now.ScientificName ?? now.Key)
+                    + ", so " + (now.ScientificName ?? now.Key) + " was added: a search under it returns the records filed under either name.";
+                t = now;
+            }
+            if (ChosenList.Items.Cast<TaxonItem>().Any(x => x.Taxon.Key == t.Key))
             {
                 return;
             }
@@ -619,8 +677,9 @@ namespace WildlifeTools.OnlineData.Gbif
 
         private async Task RefreshAreasAsync()
         {
-            object keep = (AreaBox.SelectedItem as GbifActions.AreaChoice)?.Layer;
-            int keepKind = (AreaBox.SelectedItem as GbifActions.AreaChoice)?.Kind ?? -1;
+            var kept = AreaBox.SelectedItem as GbifActions.AreaChoice;
+            object keep = kept?.Layer;
+            int keepKind = kept?.Kind ?? -1;
             List<GbifActions.AreaChoice> list;
             try
             {
@@ -630,22 +689,47 @@ namespace WildlifeTools.OnlineData.Gbif
             {
                 list = new List<GbifActions.AreaChoice> { GbifActions.AreaChoice.World() };
             }
-            AreaBox.Items.Clear();
-            foreach (GbifActions.AreaChoice a in list)
+            _fillingAreas = true;
+            try
             {
-                AreaBox.Items.Add(a);
+                AreaBox.Items.Clear();
+                foreach (GbifActions.AreaChoice a in list)
+                {
+                    AreaBox.Items.Add(a);
+                }
+                int pick = list.FindIndex(a => a.Kind == keepKind && ReferenceEquals(a.Layer, keep));
+                // A study area LAYER that is no longer in the list (another map became active, or the
+                // layer was removed) cannot be kept. Another choice took its place without a word
+                // (independent review, 2026-12-25): the note under the box now says so, until the user
+                // chooses a study area again.
+                if (pick < 0 && kept != null && kept.Kind == GbifActions.AreaChoice.KindLayer)
+                {
+                    _areaLost = kept.Label;
+                }
+                if (pick < 0)
+                {
+                    pick = list.FindIndex(a => a.IsSelectedInContents);
+                }
+                if (pick < 0)
+                {
+                    pick = list.FindIndex(a => a.Kind == GbifActions.AreaChoice.KindExtent);
+                }
+                AreaBox.SelectedIndex = pick < 0 ? 0 : pick;
             }
-            int pick = list.FindIndex(a => a.Kind == keepKind && ReferenceEquals(a.Layer, keep));
-            if (pick < 0)
+            finally
             {
-                pick = list.FindIndex(a => a.IsSelectedInContents);
+                _fillingAreas = false;
             }
-            if (pick < 0)
-            {
-                pick = list.FindIndex(a => a.Kind == GbifActions.AreaChoice.KindExtent);
-            }
-            AreaBox.SelectedIndex = pick < 0 ? 0 : pick;
+            ShowAreaNote();
             InvalidateArea();
+        }
+
+        private void ShowAreaNote()
+        {
+            var a = AreaBox.SelectedItem as GbifActions.AreaChoice;
+            AreaNote.Text = (_areaLost == null || a == null ? ""
+                : "The study area \"" + _areaLost + "\" is not in the map that is active now, so the study area is now \""
+                  + a.Label + "\". ") + (a?.Note ?? "");
         }
 
         /// <summary>Forgets the study area's polygons: they are read again
@@ -706,7 +790,11 @@ namespace WildlifeTools.OnlineData.Gbif
 
         private void OnAreaChanged(object sender, SelectionChangedEventArgs e)
         {
-            AreaNote.Text = (AreaBox.SelectedItem as GbifActions.AreaChoice)?.Note ?? "";
+            if (!_fillingAreas)
+            {
+                _areaLost = null;                       // the user chose for themselves
+            }
+            ShowAreaNote();
             ShowNoCoordNote();
             InvalidateArea();
             CountText.Text = "";
@@ -1835,13 +1923,18 @@ namespace WildlifeTools.OnlineData.Gbif
             DownloadsNote.Text = "Asking GBIF...";
             try
             {
-                List<GbifDownload> list = await _gbif.ListDownloadsAsync(100);
+                const int Most = 100;      // one request; GBIF lists the newest first
+                List<GbifDownload> list = await _gbif.ListDownloadsAsync(Most);
                 _downloads.Clear();
                 foreach (GbifDownload d in list)
                 {
                     _downloads.Add(new DownloadRow(d));
                 }
+                // a full list may not be the whole of it: the note said "100 downloads on the account"
+                // of an account that had more (independent review, 2026-12-25)
                 DownloadsNote.Text = list.Count == 0 ? "No downloads on the account " + _gbif.UserName + "."
+                    : list.Count >= Most ? "The newest " + Most + " downloads on the account " + _gbif.UserName
+                        + " (it may have older ones, which the account's page on GBIF.org lists)."
                     : list.Count + (list.Count == 1 ? " download" : " downloads") + " on the account " + _gbif.UserName + ", newest first.";
             }
             catch (Exception ex)

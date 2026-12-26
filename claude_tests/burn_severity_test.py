@@ -223,6 +223,9 @@ class FakePortal:
         self.image = "ok"                # ok | empty | error | refusal | partial
         self.queue = {"success": True, "message": "Your request has been successfully submitted."}
         self.queued = []
+        self.near = []                   # fires that only a search by rectangle finds: a fire's neighbours
+        self.near_fails = False          # ... or the catalog fails when it is asked for them
+        self.boxes = []                  # the rectangles the raster services were asked for (Web Mercator)
         web.answer("/geoserver/wfs", handler=self.wfs)
         web.answer("/geoserver/wcs", handler=self.coverage)
         web.answer("/images/", handler=self.export)
@@ -235,9 +238,13 @@ class FakePortal:
         if m:
             ids = set(x.strip().strip("'") for x in m.group(1).split(","))
             out = [f for f in out if f["properties"]["event_id"] in ids]
+        if "BBOX(" in cql:
+            out = out + list(self.near)
         return out
 
     def wfs(self, q):
+        if self.near_fails and "BBOX(" in (q.one("cql_filter") or ""):
+            return 500, {}, "Internal error"
         hits = self.match(q)
         if q.one("resultType") == "hits":
             return 200, {"Content-Type": "text/xml"}, '<wfs:FeatureCollection numberMatched="%d" numberReturned="0"/>' % len(hits)
@@ -253,6 +260,7 @@ class FakePortal:
             return 200, {"Content-Type": "image/tiff"}, "<html><body>Service is restarting</body></html>"
         xs = re.search(r"X\(([-\d.]+),([-\d.]+)\)", q.query_text.replace("%28", "(").replace("%29", ")").replace("%2C", ","))
         ys = re.search(r"Y\(([-\d.]+),([-\d.]+)\)", q.query_text.replace("%28", "(").replace("%29", ")").replace("%2C", ","))
+        self.boxes.append((float(xs.group(1)), float(ys.group(1)), float(xs.group(2)), float(ys.group(2))))
         return 200, {"Content-Type": "image/tiff"}, tiff(float(xs.group(1)), float(ys.group(1)), float(xs.group(2)), float(ys.group(2)))
 
     def export(self, q):
@@ -261,6 +269,7 @@ class FakePortal:
         if self.image == "refusal":      # the image services answer some failures with 200 and a message
             return 200, {"Content-Type": "image/tiff"}, json.dumps({"error": {"code": 400, "message": "Invalid or missing input parameters."}})
         x0, y0, x1, y1 = [float(v) for v in q.one("bbox").split(",")]
+        self.boxes.append((x0, y0, x1, y1))
         return 200, {"Content-Type": "image/tiff"}, tiff(x0, y0, x1, y1, empty=self.image == "empty",
                                                          only_cols=range(CX + 10, CX + 14) if self.image == "partial" else None)
 
@@ -347,7 +356,7 @@ with pointed(B, PAUSE=0.0):
     web.answer("/geoserver/busy", body="ok")
     check("busy twice, then an answer: asked three times, after waits of 2 and 5 seconds",
           B._read(web.url + "geoserver/busy")[0] == b"ok" and len(web.asked("/geoserver/busy")) == 3 and clock.slept == [2.0, 5.0], clock.slept)
-    for status, again in ((429, 3), (408, 3), (400, 1), (404, 1), (403, 1)):
+    for status, again in ((429, 1), (408, 3), (400, 1), (404, 1), (403, 1)):
         web.forget()
         web.answer("/geoserver/no", status=status, body="the reason given")
         e = error_of(lambda: B._read(web.url + "geoserver/no"))
@@ -550,7 +559,11 @@ order = [("queue" if a.path == "/queue" else "raster") for a in web.requests if 
 check("bundles: asked for BEFORE the rasters are fetched, so the portal works meanwhile", order[:1] == ["queue"] and "raster" in order[1:], order)
 check("bundles: the run says they were asked for, and afterward that they were NOT downloaded and where the link goes",
       m.has("The request for the data bundles of 2 fires was sent to the Burn Severity Portal") and m.warned("THE DATA BUNDLES WERE NOT DOWNLOADED.")
-      and m.warned(EMAIL), (m.lines, m.warnings))
+      and m.warned("sends an email with a link to the address you gave") and m.has("will send an email with a link to the address you gave"),
+      (m.lines, m.warnings))
+# (Jeff, 2026-12-25: "Remove it." The address went into every run's messages, and so into the geoprocessing history)
+check("bundles: the address itself is in NO message of the run", not [t for t in m.lines + m.warnings if EMAIL in t],
+      [t for t in m.lines + m.warnings if EMAIL in t])
 md = arcpy.metadata.Metadata(o)
 check("metadata: what was asked for and done; the address the link was mailed to is NOT written into the output",
       'Choices: name contains "wood; neil"; 2019 to 2020. 2 perimeters written; 2 classified rasters fetched into' in (md.summary or "")
@@ -627,6 +640,374 @@ r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=folder
 check("rasters into a folder: a GeoTIFF with its class table", isinstance(r, dict) and r["rasters"] == [os.path.join(folder, "MTBS_WOODBURY_2019_severity.tif")]
       and os.path.isfile(r["rasters"][0]) and [x[0] for x in arcpy.da.SearchCursor(r["rasters"][0], ["Class_Name"])][:1] == ["Unburned to Low"], repr(r))
 
+# ---- a later run into the same folder: the earlier run's raster is replaced only by a whole new one
+#      (independent review, 2026-12-25: a run in which the image service failed deleted the earlier raster, and a
+#      raster that was open in ArcGIS Pro stopped the run with a bare PermissionError)
+first = r["rasters"][0]
+
+
+def classes_in(path):
+    with arcpy.da.SearchCursor(path, ["Value", "Class_Name", "Hectares"]) as c_:
+        return sorted((int(v), n, round(h, 6)) for v, n, h in c_)
+
+
+def bytes_of(path):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+was = (bytes_of(first), classes_in(first))
+for how_, wcs_, image_, said in (("fails", "error", "error", "1 raster COULD NOT BE FETCHED"),
+                                 ("has no raster for the fire", "none", "empty", "hold no classified raster for 1 of the fires")):
+    portal = fresh()
+    portal.fires = [f0]
+    portal.wcs, portal.image = wcs_, image_
+    r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=folder)
+    check("a later run into the folder, in which the image service %s: the earlier run's raster is still there, cell for cell, "
+          "with its class table" % how_,
+          isinstance(r, dict) and r["rasters"] == [] and m.warned(said) and os.path.isfile(first)
+          and (bytes_of(first), classes_in(first)) == was, (repr(r), os.path.isfile(first), m.warnings))
+portal = fresh()
+portal.fires = [f0]
+r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=folder)     # (each check from a raster that is there)
+was = (bytes_of(first), classes_in(first))
+portal = fresh()
+portal.fires = [f0]
+held = open(first, "rb")                 # a program that has the raster open, as ArcGIS Pro has a raster that is in a map
+try:
+    r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=folder)
+finally:
+    held.close()
+check("a later run while the earlier raster is open in a program: the run goes on and says which raster it could not replace; "
+      "the raster is as it was, and the perimeters still name it",
+      isinstance(r, dict) and r["written"] == 1 and r["rasters"] == [] and (bytes_of(first), classes_in(first)) == was
+      and m.warned("1 raster of an earlier run could not be replaced, most likely because it is open in ArcGIS Pro or in "
+                   "another program: MTBS_WOODBURY_2019_severity.tif.")
+      and table(o)[0]["raster"] == first and m.has("Fetched 0 classified rasters into " + folder), (repr(r), m.warnings))
+portal = fresh()
+portal.fires = [f0]
+portal.wcs, portal.image = "none", "partial"
+r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=folder)
+now = classes_in(first) if os.path.isfile(first) else []
+check("a later run that fetches another raster for the fire: the earlier one is replaced, and nothing that described the "
+      "earlier cells is left beside it (the class table is the new raster's own)",
+      isinstance(r, dict) and r["rasters"] == [first] and bytes_of(first) != was[0]
+      and abs(sum(h for _v, _n, h in now) - part / 1e4) < 1e-6 * part / 1e4
+      and not [x for x in os.listdir(folder) if ".new" in x], (repr(r), now, os.listdir(folder)))
+check("nothing of a run is left in the scratch folder, whether the run fetched its rasters or not",
+      not [x for x in os.listdir(arcpy.env.scratchFolder) if x.startswith(("burn_cut_", "fire_raw_"))],
+      os.listdir(arcpy.env.scratchFolder))
+
+# =========================================================================================================
+#  6. one fire, one request; whose raster a name is; a raster that may hold another fire's cells
+#     (independent review, 2026-12-25, and Jeff's four decisions of that day)
+# =========================================================================================================
+def n_raster_requests():
+    return len(web.asked("/geoserver/wcs")) + len(web.asked("/images/"))
+
+
+def there(path):
+    return os.path.isfile(path) if path.lower().endswith(".tif") else bool(arcpy.Exists(path))
+
+
+def hectares(path):
+    """The hectares in a raster's class table; -1 for a raster that is not there."""
+    return round(sum(h for _v, _n, h in classes_in(path)), 6) if there(path) else -1.0
+
+
+def summary_of(path):
+    return (arcpy.metadata.Metadata(path).summary or "") if there(path) else ""
+
+
+def description_of(path):
+    return re.sub(r"<[^>]+>", " ", arcpy.metadata.Metadata(path).description or "") if there(path) else ""
+
+
+# ---- the names -----------------------------------------------------------------------------------------
+ID_W = "AZ3525811164320190721"
+check("names: the plain name is program_name_year_product, as it always was",
+      B.raster_name("MTBS", "WOODBURY", 2019, "severity") == "MTBS_WOODBURY_2019_severity"
+      and B.raster_name("MTBS", "O'NEIL EAST", 2020, "severity") == "MTBS_O_NEIL_EAST_2020_severity")
+check("names: with the fire ID it is program_name_year_fireID_product",
+      B.raster_name("MTBS", "WOODBURY", 2019, "severity", [ID_W]) == "MTBS_WOODBURY_2019_%s_severity" % ID_W
+      and B.raster_name("RAVG", "RAMSEY", 2012, "cbi4", [ID_W, 10016002]) == "RAVG_RAMSEY_2012_%s_10016002_cbi4" % ID_W)
+long_ = B.raster_name("MTBS", "A VERY LONG NAME OF A FIRE THAT GOES ON AND ON AND ON WITHOUT END", 2019, "severity", [ID_W])
+check("names: in a name with the ID only the fire's NAME is cut; the year, the ID and the product are whole",
+      long_.endswith("_2019_%s_severity" % ID_W) and long_.startswith("MTBS_A_VERY_LONG_NAME") and len(long_) <= 60 + len(ID_W) + 1,
+      long_)
+twins = [fire(1, name="CAMP", event="CA3982012144020190608"), fire(2, name="CAMP", event="OR4400012100020190608", cols=(CX + 100, CX + 120)),
+         fire(3, name="OTHER", event="NV4000011700020190608", cols=(CX + 200, CX + 220))]
+g_, shared_ = B.fire_groups("MTBS", twins + [fire(4, name="OTHER", event="NV4000011700020190608", asmt_type="Initial", cols=(CX + 200, CX + 220))])
+check("names: two FIRES of one name and year are told from one fire that the catalog lists twice",
+      [rows for _k, rows in g_] == [[0], [1], [2, 3]]
+      and shared_ == {("CA3982012144020190608", 2019), ("OR4400012100020190608", 2019)}, (g_, shared_))
+
+# two fires of one name and year in one run: BOTH get their fire ID (before: MTBS_CAMP_2019_severity and ..._2)
+names_gdb = arcpy.management.CreateFileGDB(work, "names.gdb")[0]
+portal = fresh()
+portal.fires = twins[:2]
+r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=names_gdb)
+camp_ca = os.path.join(names_gdb, "MTBS_CAMP_2019_CA3982012144020190608_severity")
+camp_or = os.path.join(names_gdb, "MTBS_CAMP_2019_OR4400012100020190608_severity")
+rows_ = dict((x["fire_id"], x) for x in table(o)) if isinstance(r, dict) else {}
+check("names: two fires of one name and year in one run BOTH have their fire ID in the raster's name, and none is numbered",
+      isinstance(r, dict) and r["rasters"] == [camp_ca, camp_or] and not arcpy.Exists(os.path.join(names_gdb, "MTBS_CAMP_2019_severity"))
+      and not arcpy.Exists(os.path.join(names_gdb, "MTBS_CAMP_2019_severity_2")), repr(r))
+check("names: the perimeters' raster field holds the name that was used, each fire its own",
+      rows_.get("CA3982012144020190608", {}).get("raster") == camp_ca and rows_.get("OR4400012100020190608", {}).get("raster") == camp_or,
+      [(k, v.get("raster")) for k, v in rows_.items()])
+check("names: the run says which rasters were named with the fire ID, and why",
+      m.has("2 rasters were named with the fire's ID, in the form MTBS_name_year_fireID_product")
+      and m.has("MTBS_CAMP_2019_CA3982012144020190608_severity (another fire of this run has the same name and year)"), m.lines)
+check("names: each raster's metadata gives its own fire ID, which is what a later run reads",
+      B.fire_id_in(camp_ca) == "CA3982012144020190608" and B.fire_id_in(camp_or) == "OR4400012100020190608"
+      and B.fire_id_in(os.path.join(names_gdb, "not_there")) == "", (B.fire_id_in(camp_ca), B.fire_id_in(camp_or)))
+# a later run that finds only ONE of them goes on using that fire's raster: it writes no second one
+was_or = hectares(camp_or)
+portal = fresh()
+portal.fires = twins[:1]
+r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=names_gdb)
+check("names: a later run that finds only one of the two goes on using the raster under its fire ID (a fire never ends "
+      "with two), says so, and leaves the other fire's raster alone",
+      isinstance(r, dict) and r["rasters"] == [camp_ca] and not arcpy.Exists(os.path.join(names_gdb, "MTBS_CAMP_2019_severity"))
+      and m.has("MTBS_CAMP_2019_CA3982012144020190608_severity (the fire already had a raster under this name, which was replaced)")
+      and hectares(camp_or) == was_or, (repr(r), m.lines))
+# a raster of the plain name that is ANOTHER fire's is left alone (before: the later run replaced it)
+other_gdb = arcpy.management.CreateFileGDB(work, "other_fire.gdb")[0]
+portal = fresh()
+portal.fires = twins[:1]
+r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=other_gdb)
+plain = os.path.join(other_gdb, "MTBS_CAMP_2019_severity")
+check("names: a fire alone in its run has the plain name, and the run says nothing of fire IDs",
+      isinstance(r, dict) and r["rasters"] == [plain] and not m.has("named with the fire's ID"), (repr(r), m.lines))
+was_plain = (hectares(plain), summary_of(plain))
+portal = fresh()
+portal.fires = twins[1:2]
+r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=other_gdb)
+or_named = os.path.join(other_gdb, "MTBS_CAMP_2019_OR4400012100020190608_severity")
+check("names: a later run of ANOTHER fire of that name and year does not replace the first fire's raster: its own is named "
+      "with its fire ID, and the run says why",
+      isinstance(r, dict) and r["rasters"] == [or_named] and (hectares(plain), summary_of(plain)) == was_plain
+      and "CA3982012144020190608" in summary_of(plain) and "OR4400012100020190608" in summary_of(or_named)
+      and m.has("1 raster was named with the fire's ID") and m.has("a raster of the plain name was already there, made for another fire"),
+      (repr(r), m.lines, summary_of(plain)))
+portal = fresh()
+portal.fires = twins[:1]
+r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=other_gdb)
+check("names: a later run of the SAME fire replaces its raster of the plain name, as before",
+      isinstance(r, dict) and r["rasters"] == [plain] and not m.has("named with the fire's ID")
+      and not arcpy.Exists(os.path.join(other_gdb, "MTBS_CAMP_2019_CA3982012144020190608_severity")), (repr(r), m.lines))
+# a raster of the plain name whose metadata gives no fire ID (the user's own, perhaps) is left alone too
+md_ = arcpy.metadata.Metadata(plain)
+md_.summary = "A raster of my own."
+md_.save()
+was_plain = hectares(plain)
+portal = fresh()
+portal.fires = twins[:1]
+r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=other_gdb)
+check("names: a raster of the plain name whose metadata gives no fire ID is left as it was, and the fire's raster is named "
+      "with its ID",
+      isinstance(r, dict) and r["rasters"] == [os.path.join(other_gdb, "MTBS_CAMP_2019_CA3982012144020190608_severity")]
+      and summary_of(plain) == "A raster of my own." and hectares(plain) == was_plain, (repr(r), summary_of(plain)))
+# ... and the same in a folder of GeoTIFFs
+names_dir = os.path.join(work, "names_as_files")
+os.makedirs(names_dir)
+portal = fresh()
+portal.fires = twins[:1]
+r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=names_dir)
+plain_tif = os.path.join(names_dir, "MTBS_CAMP_2019_severity.tif")
+was_tif = bytes_of(plain_tif) if os.path.isfile(plain_tif) else None
+portal = fresh()
+portal.fires = twins[1:2]
+r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=names_dir)
+check("names, in a folder: another fire's GeoTIFF of the plain name is left byte for byte, and this fire's is named with its ID",
+      isinstance(r, dict) and r["rasters"] == [os.path.join(names_dir, "MTBS_CAMP_2019_OR4400012100020190608_severity.tif")]
+      and was_tif is not None and bytes_of(plain_tif) == was_tif, (repr(r), os.listdir(names_dir)))
+
+# ---- one fire, one request -------------------------------------------------------------------------------
+# the catalog lists a fire once for each assessment; the service can be asked only for a rectangle and a year
+one_gdb = arcpy.management.CreateFileGDB(work, "one_request.gdb")[0]
+portal = fresh()
+portal.fires = [fire(1, asmt_type="Initial"), fire(2, asmt_type="Extended")]
+r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=one_gdb)
+both = os.path.join(one_gdb, "MTBS_WOODBURY_2019_severity")
+rows_ = table(o) if isinstance(r, dict) else []
+check("one fire, two assessments with one perimeter: the raster service is asked ONCE (before: once for each row)",
+      isinstance(r, dict) and n_raster_requests() == 1, (repr(r), n_raster_requests()))
+check("one fire, two assessments with one perimeter: ONE raster, which both rows of the perimeters name (before: the same "
+      "cells twice, the second as ..._2)",
+      isinstance(r, dict) and r["rasters"] == [both] and r["written"] == 2 and [x["raster"] for x in rows_] == [both, both]
+      and sorted(x["assessment"] for x in rows_) == ["Extended", "Initial"]
+      and not arcpy.Exists(both + "_2"), (repr(r), [x["raster"] for x in rows_]))
+check("one fire, two assessments: the run says that the service was asked once, that it holds one raster for the year and "
+      "does not say which assessment its cells show, and never calls that raster a map",
+      m.has("1 of these fires is in the catalog more than once, a row for each assessment (Initial and Extended, for example): "
+            "WOODBURY 2019 (2 assessments).")
+      and m.has("The image service was asked ONCE for each such fire and product, because it holds one raster for a fire's year, "
+                "a mosaic of the year's fires, and does not say which assessment its cells show.")
+      and m.has("their rows of the perimeters name the one raster (1 raster)")
+      and m.has("A fire's data bundle may hold each assessment's own raster.")
+      and not [t for t in m.lines + m.warnings if " map of " in t or "one map" in t], m.lines)
+check("one fire, two assessments: the raster's metadata says so, with the map IDs of the rows that name it",
+      "does not say which fire a cell was classified for, nor, for a fire the catalog lists more than once (Initial and Extended), "
+      "which assessment its cells show" in description_of(both)
+      and "the perimeters of 2 of its assessments (map IDs 10016001, 10016002) keep the same cells" in description_of(both),
+      description_of(both))
+check("one fire, two assessments: the one raster is the fire's whole raster", abs(hectares(both) - sum(want.values()) / 1e4) < 1e-6,
+      hectares(both))
+# two assessments whose perimeters differ: still one request, for the rectangle that holds both; each row its own cut
+diff_gdb = arcpy.management.CreateFileGDB(work, "two_perimeters.gdb")[0]
+portal = fresh()
+portal.fires = [fire(1, asmt_type="Initial"), fire(2, asmt_type="Extended", cols=(CX + 10, CX + 60))]
+r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=diff_gdb)
+first_cut = os.path.join(diff_gdb, "MTBS_WOODBURY_2019_severity")
+later_cut = os.path.join(diff_gdb, "MTBS_WOODBURY_2019_10016002_severity")
+rows_ = dict((x["assessment"], x) for x in table(o)) if isinstance(r, dict) else {}
+wide = sum(true_areas(range(CX + 10, CX + 61), ROWS).values())
+box_ = portal.boxes[0] if portal.boxes else (0, 0, 0, 0)
+check("one fire, two assessments with DIFFERENT perimeters: still one request, for the rectangle that holds both perimeters",
+      isinstance(r, dict) and n_raster_requests() == 1 and box_[0] <= (CX + 10) * CELL and box_[2] >= (CX + 61) * CELL,
+      (repr(r), n_raster_requests(), box_))
+check("one fire, two assessments with different perimeters: each row has its own raster, cut by its own perimeter, the "
+      "later one named with its map ID",
+      isinstance(r, dict) and r["rasters"] == [first_cut, later_cut]
+      and rows_.get("Initial", {}).get("raster") == first_cut and rows_.get("Extended", {}).get("raster") == later_cut
+      and abs(hectares(first_cut) - sum(want.values()) / 1e4) < 1e-6 and abs(hectares(later_cut) - wide / 1e4) < 1e-6,
+      (repr(r), [(k, v.get("raster")) for k, v in rows_.items()]))
+check("one fire, two assessments with different perimeters: the run names the raster that has the map ID in its name, and "
+      "each raster's metadata says whose perimeter cut it",
+      m.has("Where they keep different cells, each row has its own raster, cut by its own perimeter, and the later one has "
+            "its map ID in its name: MTBS_WOODBURY_2019_10016002_severity.")
+      and "the perimeter of the assessment with map ID 10016001" in description_of(first_cut)
+      and "the perimeter of the assessment with map ID 10016002" in description_of(later_cut), m.lines)
+# two products of one fire with two rows: one request for each product
+portal = fresh()
+portal.fires = [fire(1, asmt_type="Initial", map_prog="RAVG"), fire(2, asmt_type="Extended", map_prog="RAVG")]
+r, o, m = run(program="RAVG", year_from=2019, products=[B.PRODUCT_BA7, B.PRODUCT_CBI4], raster_workspace=one_gdb)
+check("one fire, two assessments, two products: one request for each PRODUCT, and one raster of each",
+      isinstance(r, dict) and n_raster_requests() == 2 and len(r["rasters"]) == 2
+      and all(len(str(x["raster"]).split("; ")) == 2 for x in table(o)), (repr(r), n_raster_requests()))
+
+# ---- a raster that covers a small part of its fire, and whose cells may be another fire's ----------------------
+near_gdb = arcpy.management.CreateFileGDB(work, "neighbours.gdb")[0]
+tunnel = fire(7, name="TUNNEL", event="AZ3525711155220190417", cols=(CX + 2, CX + 16), rows=(CY + 0, CY + 30))
+elsewhere = fire(8, name="ELSEWHERE", event="AZ3400011000020190501", cols=(CX + 12, CX + 30), rows=(CY + 0, CY + 30))
+portal = fresh()
+portal.fires = [f0]
+portal.near = [tunnel, elsewhere, fire(9, asmt_type="Initial")]       # (the last is the fire itself, in another row)
+portal.wcs, portal.image = "none", "partial"                             # cells in 4 of the fire's 31 columns only
+r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=near_gdb)
+small_ = os.path.join(near_gdb, "MTBS_WOODBURY_2019_severity")
+asked_near = [q for q in web.asked("/geoserver/wfs") if "BBOX(" in (q.one("cql_filter") or "")]
+check("a small part of its fire, every cell inside ANOTHER fire's perimeter: the warning names that fire, with its year and "
+      "fire ID, and says the cells may be that fire's",
+      isinstance(r, dict) and m.warned("WOODBURY 2019 (severity): %d of %d hectares, %d percent, every cell inside the perimeter of "
+                                       "the TUNNEL fire of 2019 (fire ID AZ3525711155220190417)" % (
+                                           round(part / 1e4), round(B.area_of(f0) / 1e4), round(100.0 * part / B.area_of(f0))))
+      and m.warned("they may be the cells of that fire: the image service holds one raster for a year, a mosaic of the year's "
+                   "fires, and does not say which fire a cell was classified for")
+      and m.warned("No cell was changed or left out."), (repr(r), m.warnings))
+check("a small part of its fire: a fire that holds only some of the cells is not named, nor is the fire's own other row",
+      not m.warned("ELSEWHERE") and not m.warned("the WOODBURY fire of 2019"), m.warnings)
+check("a small part of its fire: the warning no longer calls the raster 'a map of the whole fire'",
+      m.warned("so the raster does not cover the whole fire, and its percentages are of the part with classified cells alone.")
+      and not [t for t in m.warnings if "map of the whole" in t], m.warnings)
+check("a small part of its fire: the catalog is asked ONCE for the fires near it, for the fire's year and rectangle",
+      len(asked_near) == 1 and "ig_date >= '2019-01-01'" in asked_near[0].one("cql_filter")
+      and "ig_date <= '2019-12-31'" in asked_near[0].one("cql_filter"), [q.one("cql_filter") for q in asked_near])
+check("a small part of its fire: NO cell is changed or left out (the same cells as without a neighbour)",
+      isinstance(r, dict) and r["rasters"] == [small_] and abs(hectares(small_) - part / 1e4) < 1e-6, (repr(r), hectares(small_)))
+check("a small part of its fire: the raster's own metadata says the same",
+      "This raster covers only a small part of its fire" in description_of(small_)
+      and "Every one of its cells lies inside the perimeter of the TUNNEL fire of 2019 (fire ID AZ3525711155220190417), so these "
+          "may be the cells of that fire. No cell was changed or left out." in description_of(small_), description_of(small_))
+portal = fresh()
+portal.fires = [f0]
+portal.near = [elsewhere]
+portal.wcs, portal.image = "none", "partial"
+r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=near_gdb)
+check("a small part of its fire, no other fire holding all its cells: the general warning, with no fire named and no word "
+      "of another fire's cells",
+      isinstance(r, dict) and m.warned("1 of the rasters covers only a small part of its fire: WOODBURY 2019 (severity): %d of %d "
+                                       "hectares, %d percent. The image service holds classified cells for that part of the fire "
+                                       "only" % (round(part / 1e4), round(B.area_of(f0) / 1e4), round(100.0 * part / B.area_of(f0))))
+      and not m.warned("every cell inside") and not m.warned("may be the cells of that fire")
+      and "Every one of its cells" not in description_of(small_), (repr(r), m.warnings))
+portal = fresh()
+portal.fires = [f0]
+portal.near_fails = True
+portal.wcs, portal.image = "none", "partial"
+r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=near_gdb)
+check("a small part of its fire, and the catalog fails when asked for the fires near it: the run goes on with the general "
+      "warning", isinstance(r, dict) and r["rasters"] == [small_] and m.warned("1 of the rasters covers only a small part of its fire")
+      and not m.warned("every cell inside"), (repr(r), m.warnings))
+portal = fresh()
+portal.fires = [f0]
+portal.near = [tunnel]
+r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=near_gdb)
+check("a raster that covers its whole fire: the catalog is NOT asked for the fires near it",
+      isinstance(r, dict) and m.warnings == [] and not [q for q in web.asked("/geoserver/wfs") if "BBOX(" in (q.one("cql_filter") or "")],
+      (repr(r), m.warnings))
+
+# ---- the project's geoprocessing environments do not change the copied rasters
+#      (independent review, 2026-12-25: with an Extent, Cell Size or Output Coordinate System set, Copy Raster clipped,
+#      resampled or reprojected the cells, while the attribute table went on describing the original)
+env_gdb = arcpy.management.CreateFileGDB(work, "with_environments.gdb")[0]
+portal = fresh()
+portal.fires = [f0]
+x_mid, y_mid = (CX + 20) * CELL, (CY + 12) * CELL
+try:
+    arcpy.env.extent = arcpy.Extent(x_mid, y_mid, x_mid + 5 * CELL, y_mid + 5 * CELL)
+    arcpy.env.cellSize = 90
+    arcpy.env.outputCoordinateSystem = arcpy.SpatialReference(5070)
+    r, o, m = run(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=env_gdb)
+    kept = (arcpy.env.cellSize, arcpy.env.outputCoordinateSystem.factoryCode, arcpy.env.extent is not None)
+finally:
+    arcpy.env.extent = None
+    arcpy.env.cellSize = None
+    arcpy.env.outputCoordinateSystem = None
+ras_env = os.path.join(env_gdb, "MTBS_WOODBURY_2019_severity")
+d0, d1 = arcpy.Describe(ras1), arcpy.Describe(ras_env) if arcpy.Exists(ras_env) else None
+check("an Extent, a Cell Size and an Output Coordinate System set in the project: the raster is copied as it is, the same "
+      "cells in the same coordinate system as with none of them set, and they are as they were after the run",
+      isinstance(r, dict) and d1 is not None and (d1.width, d1.height, d1.meanCellWidth, d1.spatialReference.factoryCode)
+      == (d0.width, d0.height, 30.0, 3857) and kept == ("90", 5070, True),
+      (repr(r), d1 and (d1.width, d1.height, d1.meanCellWidth, d1.spatialReference.factoryCode), (d0.width, d0.height), kept))
+
+# ---- an assessment the catalog lists more than once is written once
+#      (independent review, 2026-12-25: a RAVG fire of 80,866 acres was written three times, 242,598 acres)
+portal = fresh()
+portal.fires = [fire(1), fire(7, map_id=10016001, comment="The same assessment, listed again"), fire(8, map_id=10016001),
+                fire(2, name="O'NEIL EAST", event="AZ3300011100020200601", year=2020)]
+r, o, m = run(year_from=2019)
+check("the catalog lists one assessment three times: it is written once, from the first of its rows, with its acres counted "
+      "once, and the run says how many rows it left out",
+      isinstance(r, dict) and r["written"] == 2 and sorted(x["fire_name"] for x in table(o)) == ["O'NEIL EAST", "WOODBURY"]
+      and [x["comment"] for x in table(o) if x["fire_name"] == "WOODBURY"] == [None]
+      and m.has("2 repeated rows were left out") and m.has("2,001 acres in all"), (repr(r), m.lines))
+portal = fresh()
+portal.fires = [fire(1), fire(2, asmt_type="Initial")]
+r, o, m = run(year_from=2019)
+check("two assessments of one fire are not repeats: both are written, and nothing is said of repeated rows",
+      isinstance(r, dict) and r["written"] == 2 and not m.has("repeated row"), (repr(r), m.lines))
+
+# ---- the analyst's comment is written whole
+#      (independent review, 2026-12-25: cut at 255 characters without a word; 1,006 of 1,789 RAVG comments are longer)
+long_comment = "Mapped with the Southwest model. " + "x" * 1800 + " THE END"
+portal = fresh()
+portal.fires = [fire(1, comment=long_comment)]
+r, o, m = run(year_from=2019)
+check("a comment of 1,841 characters is written whole, and nothing is said of cut text",
+      isinstance(r, dict) and table(o)[0]["comment"] == long_comment and not m.warned("was cut to fit"),
+      len(table(o)[0]["comment"] or "") if isinstance(r, dict) else repr(r))
+portal = fresh()
+portal.fires = [fire(1, comment="y" * 2300), fire(2, name="O'NEIL EAST", event="AZ3300011100020200601", year=2020, comment="z" * 2001)]
+r, o, m = run(year_from=2019)
+check("text longer than its field is cut to fit, and the run SAYS so, with the field and how many values",
+      isinstance(r, dict) and sorted(len(x["comment"]) for x in table(o)) == [2000, 2000]
+      and m.warned("Some text was longer than its field holds and was cut to fit: 2 values in comment (the field holds "
+                   "2,000 characters)."), m.warnings)
+
 # the bundles when the portal does not take the request
 portal = fresh()
 portal.fires = [f0]
@@ -669,15 +1050,187 @@ for name, kw, words in (
          'MTBS has no product named "Soil burn severity (4 classes)". Its products: Thematic burn severity (6 classes).'),
         ("rasters asked for with nowhere to put them", dict(year_from=2019, products=[B.PRODUCT_MTBS]), "Give a folder or a file geodatabase for the classified rasters."),
         ("a place for the rasters that is not there", dict(year_from=2019, products=[B.PRODUCT_MTBS], raster_workspace=os.path.join(work, "nowhere")), "does not exist."),
-        ("an email address that is not one", dict(year_from=2019, bundle_email="maria at home"), "That does not look like an email address: maria at home"),
+        ("an email address that is not one", dict(year_from=2019, bundle_email="maria at home"),
+         "The email address for the data bundles does not look like an email address (name@place.org)."),
         ("a first year before the programs began", dict(year_from=1970), "The first year must be between 1984 and this year."),
         ("years the wrong way round", dict(year_from=2020, year_to=2019), "The first year is after the last year.")):
     r, o, m = run(**kw)
     check("refused: %s" % name, isinstance(r, B.FireError) and words in str(r) and not arcpy.Exists(o), repr(r))
+r, o, m = run(year_from=2019, bundle_email="maria at home")
+check("refused: an address that is not one is not repeated in the refusal, which says the pane shows it as dots",
+      isinstance(r, B.FireError) and "maria at home" not in str(r) and "shows the address as dots" in str(r), repr(r))
+check("refused: the portal's own refusal of an address does not repeat it either",
+      "maria at home" not in str(error_of(lambda: B.request_bundles("maria at home", [f0], ["x"]))),
+      error_of(lambda: B.request_bundles("maria at home", [f0], ["x"])))
 r, o, m = run(year_from=2019, out=os.path.join(work, "fires.shp"))
 check("refused: an output outside a geodatabase, with an example named for the program",
       isinstance(r, B.FireError) and "MTBS_fires" in str(r) and "GBIF" not in str(r), repr(r))
 check("refused: none of those asked any service anything", web.requests == [], web.requests)
+
+# =========================================================================================================
+#  7. the minor faults of the independent review (25 December 2026)
+# =========================================================================================================
+# ---- fire IDs, and the names of rasters
+check("fire IDs: commas and spaces separate them as semicolons and line ends do, and a space beside the colon of a map "
+      "ID is allowed",
+      B.split_fire_ids("AZ1, az2 AZ3;AZ4 : 7\nAZ5,") == (["AZ1", "AZ2", "AZ3", "AZ4", "AZ5"], {"AZ4": {7}}),
+      B.split_fire_ids("AZ1, az2 AZ3;AZ4 : 7\nAZ5,"))
+long_fire = "CALKR COMPLEX OF THE NORTH FORK AND THE SOUTH FORK AND MORE"          # 59 characters
+long_name = B.raster_name("RAVG", long_fire, 2021, "cbi4")
+check("a raster's name: a long fire name is shortened, and the year and the product stay at the end",
+      len(long_name) <= 60 and long_name.endswith("_2021_cbi4") and long_name.startswith("RAVG_CALKR_COMPLEX"), long_name)
+check("... and a name that fits is as it always was",
+      B.raster_name("MTBS", "O'NEIL EAST", 2020, "severity") == "MTBS_O_NEIL_EAST_2020_severity"
+      and B.raster_name("MTBS", "X", None, "severity") == "MTBS_X_severity"
+      and B.raster_name("BAER", "2 MILE", 2019, "sbs") == "BAER_2_MILE_2019_sbs"
+      and B.raster_name("MTBS", None, 2019, "severity") == "MTBS_fire_2019_severity",
+      (B.raster_name("MTBS", "O'NEIL EAST", 2020, "severity"), B.raster_name("MTBS", "X", None, "severity"),
+       B.raster_name("BAER", "2 MILE", 2019, "sbs"), B.raster_name("MTBS", None, 2019, "severity")))
+
+# ---- a server that says no, or that asks for time
+portal = fresh()
+with pointed(B, PAUSE=0.0):
+    web.answer("/geoserver/limit", status=429, body="slow down", headers={"Retry-After": "120"})
+    e = error_of(lambda: B._read(web.url + "geoserver/limit"))
+    check("a server that says requests are limited (429) is not asked again, and the error gives the time it asks for",
+          isinstance(e, B.FireError) and e.status == 429 and "limiting requests" in str(e) and "2 minutes" in str(e)
+          and len(web.asked("/geoserver/limit")) == 1 and clock.slept == [],
+          (repr(e), len(web.asked("/geoserver/limit")), clock.slept))
+    web.forget()
+    del clock.slept[:]
+    web.answer("/geoserver/wait", status=503, body="busy", headers={"Retry-After": "30"}, times=1)
+    web.answer("/geoserver/wait", body="ok")
+    check("a busy server that asks for 30 seconds is given them before it is asked again",
+          B._read(web.url + "geoserver/wait")[0] == b"ok" and clock.slept == [30.0], clock.slept)
+    web.forget()
+    del clock.slept[:]
+    web.answer("/geoserver/hour", status=503, body="busy", headers={"Retry-After": "3600"})
+    e = error_of(lambda: B._read(web.url + "geoserver/hour"))
+    check("a busy server that asks for an hour is not waited for and not asked again: the error gives the time",
+          isinstance(e, B.FireError) and len(web.asked("/geoserver/hour")) == 1 and clock.slept == [] and "60 minutes" in str(e),
+          (repr(e), len(web.asked("/geoserver/hour")), clock.slept))
+with pointed(B, PAUSE=0.5):
+    web.forget()
+    del clock.slept[:]
+    B._last[0] = 0.0
+
+    def slow(q):
+        clock.now += 3.0                       # as if the answer took three seconds
+        return 200, {}, "pong"
+
+    web.answer("/geoserver/slow", handler=slow)
+    B._read(web.url + "geoserver/slow")
+    B._read(web.url + "geoserver/slow")
+    check("the half second between two requests is counted from the END of an answer: an answer that took three seconds "
+          "is still followed by the pause", len(clock.slept) == 1 and 0.45 <= clock.slept[0] <= 0.5, clock.slept)
+notes_w = []
+del clock.slept[:]
+state = getattr(B, "_RUN", None)
+if state is not None:
+    state.update(cancelled=lambda: len(clock.slept) >= 2, warn=notes_w.append)
+e = error_of(lambda: B._wait(30.0, "the.server"))
+check("a wait for a busy server during a run: said in a warning, taken a second at a time, and ended by Cancel",
+      isinstance(e, B.Cancelled) and clock.slept == [1.0, 1.0] and any("30 seconds" in n and "Cancel" in n for n in notes_w),
+      (repr(e), clock.slept, notes_w))
+if state is not None:
+    state.update(cancelled=None, warn=None)
+
+# ---- whole runs
+portal = fresh()
+portal.fires = [f0, other]
+r, o, m = run(fire_ids="AZ3525811164320190721, AZ3300011100020200601")
+check("a run with two fire IDs separated by a comma finds both fires", isinstance(r, dict) and r["written"] == 2,
+      (repr(r), m.warnings))
+portal = fresh()
+portal.fires = [f0, other]
+r, o, m = run(fire_ids="AZ3525811164320190721; AZ9999911100020200601")
+check("a fire ID that the catalog does not hold: the run goes on with the other, and a warning names the one that "
+      "brought no fire",
+      isinstance(r, dict) and r["written"] == 1
+      and any("AZ9999911100020200601" in w and "AZ3525811164320190721" not in w for w in m.warnings), m.warnings)
+portal = fresh()
+portal.fires = [f0]
+r, o, m = run(fire_ids="AZ9999911100020200601")
+check("no fire for the fire ID given: the warning speaks of the ID, not of the size of fires",
+      isinstance(r, dict) and r["written"] == 0 and m.warned("No MTBS fire matches, so the output is empty.")
+      and not m.warned("1,000 acres") and m.warned("AZ9999911100020200601"), m.warnings)
+check("after a run the engine keeps no hold on the run's Cancel or its messages, nor on what a server said",
+      getattr(B, "_RUN", None) == {"cancelled": None, "warn": None, "refused": None}, getattr(B, "_RUN", None))
+portal = fresh()
+r, o, m = run(year_from=this_year + 1, year_to=this_year + 1)
+check("a first year of next year: the run says that the catalog holds no fire of that year yet, and does not give the "
+      "years the wrong way round",
+      isinstance(r, dict) and r["written"] == 0 and m.warned("is later than this year")
+      and not any("%d to %d" % (this_year + 1, this_year) in s for s in m.lines + m.warnings), (m.lines, m.warnings))
+portal = fresh()
+portal.fires = [fire(7, name="HAYWIRE", event="AZ3530011150020220612", year=2022, map_prog="BAER", mod_t=999,
+                     incgreen_t=999, low_t=-999, high_t=110)]
+r, o, m = run(program="BAER", year_from=2022)
+h7 = table(o)[0] if isinstance(r, dict) and r["written"] else {}
+check("the catalog's other marks for 'no value' in a threshold (999 and -999) are left empty, as 9999 is, and a real "
+      "threshold stays",
+      [h7.get(k) for k in ("greenness_t", "low_t", "moderate_t", "high_t")] == [None, None, 110, None],
+      [h7.get(k) for k in ("greenness_t", "low_t", "moderate_t", "high_t")])
+portal = fresh()
+flames = "\U0001F525" * 40                      # 40 characters, and 80 of the units a geodatabase counts
+portal.fires = [fire(8, name="EMBER", event="AZ3530011150020230612", year=2023, irwinid=flames)]
+r, o, m = run(year_from=2023)
+t8 = table(o)[0] if isinstance(r, dict) and r["written"] else {}
+check("text that fits its field by characters and not by the units a geodatabase counts: cut to fit and said, not a "
+      "failed run", isinstance(r, dict) and t8.get("irwin_id") == "\U0001F525" * 30 and m.warned("1 value in irwin_id"),
+      (repr(r), t8.get("irwin_id"), m.warnings))
+
+# a study area across 180 degrees of longitude
+portal = fresh()
+portal.fires = [f0]
+r, o, m = run(extent=arcpy.Extent(170.0, 50.0, 190.0, 60.0, spatial_reference=arcpy.SpatialReference(4326)), year_from=2019)
+asked_b = sorted(re.search(r"BBOX\(geom,([-\d.]+),[-\d.]+,([-\d.]+),", a.one("cql_filter")).groups()
+                 for a in web.asked("/geoserver/wfs") if "BBOX(" in (a.one("cql_filter") or ""))
+check("a study area across 180 degrees of longitude: the catalog is asked for its two parts, not for the whole band of "
+      "latitude round the world",
+      isinstance(r, dict) and asked_b == [("-180.000000", "-170.000000"), ("170.000000", "180.000000")], (repr(r), asked_b))
+
+# the image service says that requests are limited
+web.forget()
+del clock.slept[:]
+B._last[0] = 0.0
+web.answer("/images/", status=429, body="slow down", headers={"Retry-After": "600"})
+portal = FakePortal(web)
+portal.fires = [fire(i, name="LIMIT %d" % i, event="CA%017d" % i, year=2020, map_prog="RAVG") for i in (21, 22, 23)]
+r, o, m = run(program="RAVG", year_from=2020, products=[list(B.PROGRAMS["RAVG"]["products"])[0]], raster_workspace=ras_gdb)
+asked_i = len(web.asked("/images/"))
+check("the image service says that requests are limited (429): it is asked ONCE in the run and not again for every "
+      "raster, and the perimeters are still written",
+      isinstance(r, dict) and r["written"] == 3 and r["rasters"] == [] and asked_i == 1, (repr(r), asked_i))
+check("... and the run says so, with the time the service asks for and how many rasters were not asked for",
+      m.warned("limiting requests") and m.warned("10 minutes") and m.warned("2 more rasters were not asked for"), m.warnings)
+web.forget()
+web.answer("/geoserver/wfs", status=429, body="slow down")
+portal = FakePortal(web)
+r, o, m = run(year_from=2019)
+check("the catalog says that requests are limited: the run stops in the words for a limit, after one request",
+      isinstance(r, B.FireError) and "limiting requests" in str(r) and len(web.asked("/geoserver/wfs")) == 1,
+      (repr(r), len(web.asked("/geoserver/wfs"))))
+
+# ---- the portal's own words, when they repeat the address
+portal = fresh()
+portal.fires = [f0]
+portal.queue = {"success": False, "message": "No mail can be sent to %s (given as %s)." % (
+    EMAIL.upper(), B.urllib.parse.quote(EMAIL, safe=""))}
+r, o, m = run(year_from=2019, bundle_email=EMAIL)
+said_all = " | ".join(m.lines + m.warnings).lower()
+check("the portal's refusal repeats the address, in capitals and URL-encoded: the warning gives its words without the "
+      "address", isinstance(r, dict) and m.warned("THE REQUEST FOR THE DATA BUNDLES WAS NOT MADE")
+      and m.warned("No mail can be sent to the address you gave (given as the address you gave).")
+      and "your_location" not in said_all and "your_address" not in said_all, m.warnings)
+portal = fresh()
+portal.fires = [f0]
+portal.queue = {"success": False, "message": "Rejected: your_address (at) your_location.com"}
+r, o, m = run(year_from=2019, bundle_email=EMAIL)
+said_all = " | ".join(m.lines + m.warnings).lower()
+check("... and when the address is there in a form the tool does not know, the portal's words are not shown at all",
+      isinstance(r, dict) and m.warned("THE REQUEST FOR THE DATA BUNDLES WAS NOT MADE") and m.warned("because they repeat the address")
+      and "your_location" not in said_all, m.warnings)
 
 check("at the end: every request found an answer prepared", web.unanswered == [], web.unanswered)
 check("at the end: nothing tried to reach another computer", guard.attempts == [], guard.attempts)

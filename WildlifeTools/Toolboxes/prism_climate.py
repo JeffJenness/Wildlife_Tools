@@ -49,8 +49,19 @@ What PRISM's web service gives, and what this engine does with it:
   * PRISM reissues a grid several times in its first six months (eight
     times for a daily grid, seven for a monthly one) as more station
     reports arrive. A kept file that was fetched inside that period is
-    checked against PRISM's release-date service and fetched again
-    when PRISM has reissued it.
+    checked on every later run and fetched again when PRISM has
+    reissued it. PRISM's release-date service says so for the daily
+    and monthly grids of the All networks dataset. It keeps no dates
+    for annual grids or for the Long-term networks dataset: for those
+    the engine reads the listing of PRISM's own folder of that
+    variable and year (one small page, which gives the day every file
+    in it was last written). A grid that neither can vouch for is
+    fetched once more when its six months are over.
+  * The netCDF file is written beside the file it is to replace
+    (<name>.nc.part) and takes the name only when it is whole, in one
+    step. A run that fails or is cancelled leaves an earlier file of
+    that name as it was. ArcGIS Pro holds a netCDF file open while a
+    layer shows it: see ``put_in_place``.
 
 The netCDF file is laid out for the analysis that follows it:
 
@@ -84,10 +95,14 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+import zlib
 
 import gbif_occurrences as G
 
 SERVICE = "https://services.nacse.org/prism/data/get/"
+# PRISM's own folders of grids, which a web browser can read: time_series/us/<an|lt>/<4km|800m>/<variable>/
+# monthly/<year>/ lists that year's monthly grids AND its annual grid, each with the day it was last written.
+LISTING = "https://data.prism.oregonstate.edu/time_series/us/"
 SITE = "https://prism.oregonstate.edu"
 TERMS = "https://prism.oregonstate.edu/terms/"
 DATASETS_DOC = "https://prism.oregonstate.edu/documents/PRISM_datasets.pdf"
@@ -96,6 +111,11 @@ PAUSE = 2.0                          # seconds between requests: what PRISM's ow
 FILL = -9999.0                       # PRISM's own no-data value
 STABLE_AFTER_DAYS = 200              # PRISM calls a grid stable after six months; a little more, to be sure
 DEFAULT_MAX_GB = 5.0
+# ArcGIS Pro holds a netCDF file open while a layer shows it, so a run that is to replace the file takes the
+# layers of it out of the map just before it does (and the tool adds the new file's layers). NOT YET SEEN IN
+# PRO whether Pro lets go of the file at once when a layer is removed (to be tried after the build of
+# 1.127.118): if it does not, the finished file is kept beside the earlier one, and this is the switch.
+RELEASE_LAYERS = True
 FOLDER_NAME = "PRISM_downloads"
 SETTINGS_NAME = "prism_settings.json"
 
@@ -296,6 +316,33 @@ def _months(months):
     return out or list(range(1, 13))
 
 
+_MONTH_WORDS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+                "November", "December")
+
+
+def months_problem(date_from, date_to, months):
+    """For daily data: the sentence that says no day from the first day to the last is in the months chosen,
+    or None. Until 2026-12-25 such a request passed the dialog and ended "None of the dates asked for has a
+    PRISM grid yet", which names another cause (independent review). The dialog asks this too."""
+    try:
+        d0, d1 = _as_date(date_from), _as_date(date_to)
+        keep = set(_months(months))
+    except (PrismError, TypeError, ValueError):
+        return None
+    if d0 is None or d1 is None or d0 > d1 or len(keep) == 12:
+        return None
+    in_span = set()
+    d = d0
+    while d <= d1 and len(in_span) < 12:
+        in_span.add(d.month)
+        d = datetime.date(d.year + (d.month == 12), d.month % 12 + 1, 1)
+    if in_span & keep:
+        return None
+    return ("No day from {} to {} is in the months chosen ({}). Choose other months, leave Months empty for "
+            "all of them, or give other days.".format(
+                d0.isoformat(), d1.isoformat(), ", ".join(_MONTH_WORDS[m - 1] for m in sorted(keep))))
+
+
 def plan_periods(time_step, year_from=None, year_to=None, months=None, date_from=None, date_to=None, today=None):
     """(periods, notes): the time steps to ask for, oldest first, and plain sentences about any that were
     asked for and left out because they are not complete yet."""
@@ -313,6 +360,9 @@ def plan_periods(time_step, year_from=None, year_to=None, months=None, date_from
         if d1 < FIRST_DAY:
             raise PrismError("PRISM's daily data begin on 1 January 1981. For earlier years choose Monthly or "
                              "Annual, which begin in 1895.")
+        why = months_problem(d0, d1, months)
+        if why:
+            raise PrismError(why)
         if d0 < FIRST_DAY:
             notes.append("PRISM's daily data begin on 1 January 1981: the days before it were left out.")
             d0 = FIRST_DAY
@@ -350,6 +400,12 @@ def plan_periods(time_step, year_from=None, year_to=None, months=None, date_from
         return periods, notes
     keep = _months(months)
     dropped = False
+    if y1 > today.year:
+        # No month of a later year is over. Until 2026-12-25 the years were walked to the last one given, and
+        # a year typed with a digit too many (20205 for 2025) ended the run with Python's "year 10000 is out
+        # of range" (independent review).
+        y1 = today.year
+        dropped = True
     for y in range(y0, y1 + 1):
         for m in keep:
             start = datetime.date(y, m, 1)
@@ -421,11 +477,26 @@ def window_for_box(resolution, box, margin=1):
     if (east < WEST or west > WEST + g["cols"] / float(n)
             or north < NORTH - g["rows"] / float(n) or south > NORTH):
         return None
+    cut = [side for side, is_cut in (("west", col0 < 0), ("north", row0 < 0), ("east", col1 > g["cols"]),
+                                     ("south", row1 > g["rows"])) if is_cut]
     col0, row0 = max(0, col0), max(0, row0)
     col1, row1 = min(g["cols"], col1), min(g["rows"], row1)
     if col1 <= col0 or row1 <= row0:
         return None
-    return Window(resolution, col0, row0, col1 - col0, row1 - row0)
+    window = Window(resolution, col0, row0, col1 - col0, row1 - row0)
+    window.cut = cut                 # the sides on which PRISM's grid ends before the window (and its margin) does
+    return window
+
+
+def cut_words(window):
+    """A sentence for the sides on which the window stops at the edge of PRISM's grid, or "". The run's line
+    about the window says "with one cell added on every side", which is not so on such a side."""
+    cut = list(getattr(window, "cut", None) or [])
+    if not cut:
+        return ""
+    sides = cut[0] if len(cut) == 1 else ", ".join(cut[:-1]) + " and " + cut[-1]
+    return (" The window stops at the {} edge{} of PRISM's grid, which has no cells beyond: nothing could be "
+            "added there.".format(sides, "" if len(cut) == 1 else "s"))
 
 
 def _zone_term(lat_degrees):
@@ -450,7 +521,7 @@ def cell_areas_km2(lat_edges, cell_degrees):
 
 def chunk_shape(times, rows, cols, target_values=131072, most_cells=2304, memory_values=48000000):
     """(dates, rows, cols) in one chunk of the file. A chunk is a block of dates of a block of cells, near
-    half a megabyte, so a map of one date and the series of one cell each read few chunks. ``memory_values``
+    half a megabyte, so the grid of one date and the series of one cell each read few chunks. ``memory_values``
     bounds the block of dates that is held in memory while the file is written."""
     side = max(1, int(math.sqrt(most_cells)))
     cy, cx = max(1, min(rows, side)), max(1, min(cols, side))
@@ -472,11 +543,13 @@ def kept_path(folder, set_code, resolution, code, token):
 
 
 def expected_mb(resolution, code, time_step):
-    """About how large one grid's zip file is, in megabytes (measured November 2026)."""
+    """About how large one grid's zip file is, in megabytes (measured November 2026). A month's
+    precipitation at 800 m was measured again in December 2026, on three grids of 2015 that the independent
+    reviewers had fetched: 66.2 to 66.4 million bytes, which is 63 of these megabytes, where 55 was assumed."""
     if resolution == RES_4KM:
         return 2.5
-    if code == "ppt" and time_step == STEP_DAILY:
-        return 25.0
+    if code == "ppt":
+        return 25.0 if time_step == STEP_DAILY else 64.0
     return 55.0
 
 
@@ -529,7 +602,8 @@ def read_window(zip_path, window):
     try:
         ds = gdal.Open(src)
     except RuntimeError as e:
-        raise PrismError("The grid in {} could not be opened ({}).".format(zip_path, e))
+        raise PrismError("The grid in {} could not be opened ({}). Delete it and run the tool again.".format(
+            zip_path, e))
     try:
         g = window.grid
         gt = ds.GetGeoTransform()
@@ -541,7 +615,16 @@ def read_window(zip_path, window):
                 "{:.6f}, {:.6f}). PRISM may have changed its grid: please report this.".format(
                     zip_path, window.resolution, ds.RasterXSize, ds.RasterYSize, gt[0], gt[3]))
         band = ds.GetRasterBand(1)
-        a = band.ReadAsArray(window.col0, window.row0, window.cols, window.rows)
+        # A zip whose list of contents is whole and whose contents are damaged opens, and fails here. Until
+        # 2026-12-25 that ended the run with a program error and no word on what to do (independent review).
+        try:
+            a = band.ReadAsArray(window.col0, window.row0, window.cols, window.rows)
+            why = "nothing could be read from it"
+        except RuntimeError as e:
+            a, why = None, " ".join(str(e).split())[:300]
+        if a is None:
+            raise PrismError("The grid in {} is damaged and could not be read ({}). Delete it and run the tool "
+                             "again.".format(zip_path, why))
         a = np.asarray(a, dtype="float32")
         nd = band.GetNoDataValue()
         if nd is not None and nd != FILL:
@@ -574,6 +657,13 @@ class Service(object):
             time.sleep(min(0.25, left))
         self._last = time.time()
 
+    def _answered(self):
+        """Called when an answer has been read to its end, or has failed: the pause before the next request
+        is counted from here. Until 2026-12-25 it was counted from the START of a request, so after any
+        download that took the pause or longer (every 800 m grid) the next request followed at once
+        (independent review)."""
+        self._last = time.time()
+
     def grid_url(self, set_code, resolution, code, token):
         return "{}us/{}/{}/{}{}".format(SERVICE, GRIDS[resolution]["path"], code, token,
                                         "/lt" if set_code == "lt" else "")
@@ -588,9 +678,11 @@ class Service(object):
                 detail = e.read(600).decode("utf-8", "replace").strip()
             except Exception:                                    # noqa: BLE001
                 detail = ""
+            self._answered()
             raise PrismError("PRISM's web service returned an error ({}) for {}.{}".format(
                 e.code, url, " It said: " + detail[:300] if detail else ""))
         except (urllib.error.URLError, OSError) as e:
+            self._answered()
             raise PrismError("PRISM's web service at {} could not be reached ({}). Check the internet "
                              "connection, or try again in a few minutes.".format(
                                  urllib.parse.urlsplit(url).netloc, getattr(e, "reason", e)))
@@ -605,34 +697,61 @@ class Service(object):
         # real name in one step when it is complete: nobody ever sees, or writes into, half a file.
         part = "{}.{}.part".format(dest, uuid.uuid4().hex[:8])
         folder = os.path.dirname(dest)
-        if folder:
-            os.makedirs(folder, exist_ok=True)       # another person's run may be making it this moment
+
+        def make_folder():
+            if folder:
+                try:
+                    os.makedirs(folder, exist_ok=True)
+                except OSError as e:
+                    raise PrismError(not_written_words(folder, url, e, asked=False))
+
+        make_folder()                                # another person's run may be making it this moment
         if folder not in self._swept:
             self._swept.add(folder)
             _sweep_parts(folder)
         last = None
         for attempt in range(2):
             try:
-                if folder:
-                    os.makedirs(folder, exist_ok=True)   # and may have removed it since, when it was empty
+                make_folder()                        # and may have removed it since, when it was empty
                 resp = self._open(url, cancelled)
                 promised = G.promised_length(resp)
+                # What goes wrong on THIS computer (a full drive, a folder that may not be written to) is told
+                # apart from what goes wrong on the way from PRISM. Until 2026-12-25 both were one error: the
+                # run said PRISM had stopped answering, asked PRISM for the same file a second time, of the two
+                # times a day PRISM allows, and advised trying again in a few minutes (independent review).
                 try:
                     head = b""
                     size = 0
-                    with open(part, "wb") as f:
+                    try:
+                        f = open(part, "wb")
+                    except OSError as e:
+                        raise PrismError(not_written_words(folder, url, e))
+                    try:
                         while True:
                             block = resp.read(1 << 20)
                             if not block:
                                 break
                             if len(head) < 2000:
                                 head += block[:2000 - len(head)]
-                            f.write(block)
+                            try:
+                                f.write(block)
+                            except OSError as e:
+                                raise PrismError(not_written_words(folder, url, e))
                             size += len(block)
                             if cancelled is not None and cancelled():
                                 raise Cancelled()
+                        try:
+                            f.flush()
+                        except OSError as e:
+                            raise PrismError(not_written_words(folder, url, e))
+                    finally:
+                        try:
+                            f.close()
+                        except OSError:
+                            pass
                 finally:
                     resp.close()
+                    self._answered()
             except (http.client.HTTPException, OSError) as e:    # the answer broke off part way
                 last = PrismError("PRISM's web service stopped answering part way through {} ({}). Try again "
                                   "in a few minutes.".format(url, e))
@@ -656,6 +775,23 @@ class Service(object):
                     raise NotIssued(" ".join(text.split()))
                 raise PrismError("PRISM's web service did not send a grid for {}. It said: {}".format(
                     url, " ".join(text.split())[:400] or "(nothing)"))
+            fault = _zip_fault(part)
+            if fault:
+                # A server that promises no length can break off and Python sees an ordinary end: only the
+                # file can say. A zip's list of contents is at its END, so half a zip does not open. Until
+                # 2026-12-25 such a file took the grid's name, and every later run stopped on it
+                # (independent review). A zip also carries a checksum of each file in it, and a grid that
+                # has just come is tested against them: GDAL does not test them when it reads a grid, and
+                # was seen to read other values, with no error, from a zip whose bytes were damaged.
+                last = PrismError(
+                    "What PRISM's web service sent for {} is not a whole zip file ({} bytes came): the download "
+                    "broke off on its way. Try again in a few minutes.".format(url, G.n0(size))
+                    if fault == "cut" else
+                    "What PRISM's web service sent for {} is a damaged zip file ({} bytes came, and its contents "
+                    "do not match their checksums): the download was damaged on its way. Try again in a few "
+                    "minutes.".format(url, G.n0(size)))
+                _remove(part)
+                continue
             for tries in range(REPLACE_TRIES):
                 try:
                     os.replace(part, dest)
@@ -675,7 +811,10 @@ class Service(object):
 
     def release_dates(self, resolution, code, token0, token1, cancelled=None):
         """{token: the date PRISM last issued that grid} for the grids from ``token0`` to ``token1``. Empty
-        when the service has nothing to say (it keeps no dates for annual grids, nor before April 2014)."""
+        when the service has nothing to say (it keeps no dates for annual grids, nor before April 2014).
+        None when the service did not answer, or answered with something that is no list of dates: the
+        caller then says that the kept grids could not be checked (until 2026-12-25 that was silent, and an
+        answer that was not a list ended the run with a program error; independent review)."""
         url = "{}releaseDate/us/{}/{}/{}{}?json=true".format(
             SERVICE, GRIDS[resolution]["path"], code, token0, "" if token1 == token0 else "/" + token1)
         try:
@@ -684,9 +823,12 @@ class Service(object):
                 body = resp.read(4 << 20).decode("utf-8", "replace")
             finally:
                 resp.close()
+                self._answered()
             rows = json.loads(body)
         except (PrismError, ValueError, http.client.HTTPException, OSError):
-            return {}
+            return None
+        if not isinstance(rows, list):
+            return None
         if rows and not isinstance(rows[0], list):
             rows = [rows]
         out = {}
@@ -695,10 +837,79 @@ class Service(object):
             try:
                 data_day = datetime.datetime.strptime(str(r[0]), "%Y-%m-%d").date()
                 issued = datetime.datetime.strptime(str(r[1]), "%Y-%m-%d").date()
-            except (ValueError, IndexError, TypeError):
+            except (ValueError, IndexError, TypeError, KeyError):
                 continue
             out[data_day.strftime("%Y%m%d")[:n]] = issued
         return out
+
+    def listing_url(self, set_code, resolution, code, year):
+        return "{}{}/{}/{}/monthly/{}/".format(LISTING, set_code, GRIDS[resolution]["path"], code, int(year))
+
+    def folder_dates(self, set_code, resolution, code, year, cancelled=None):
+        """{a grid's file name, in lower case: the day PRISM last wrote that file} for one variable and year,
+        read from the listing of PRISM's own folder (one small page: a year's monthly grids and its annual
+        grid). None when the page cannot be read or lists no grid. This is how a kept annual grid, or a grid
+        of the Long-term networks dataset, is checked: the release-date service keeps no dates for them."""
+        url = self.listing_url(set_code, resolution, code, year)
+        try:
+            resp = self._open(url, cancelled, timeout=120)
+            try:
+                body = resp.read(4 << 20).decode("utf-8", "replace")
+            finally:
+                resp.close()
+                self._answered()
+        except (PrismError, http.client.HTTPException, OSError):
+            return None
+        return listing_dates(body) or None
+
+
+def _zip_fault(path):
+    """What is wrong with a zip file that has just come: "cut" when its list of contents cannot be read (the
+    file is not whole), "damaged" when a file in it does not match its checksum, None when it is sound. The
+    test reads the whole file once: 0.4 second for a grid at 800 m (measured 25 December 2026)."""
+    try:
+        z = zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return "cut"
+    try:
+        with z:
+            return None if z.testzip() is None else "damaged"
+    except (zipfile.BadZipFile, zlib.error, EOFError, OSError, ValueError):
+        return "damaged"
+
+
+def not_written_words(folder, url, error, asked=True):
+    """The error for a grid that could not be written into the folder of downloaded files."""
+    return ("{} could not be written to ({}), so the grid from {} is not there. That is a fault of the folder "
+            "or of its drive (a full drive, or no permission to write there) and not of PRISM, {}. Free some "
+            "space, or choose another folder for the downloaded files, and run the tool again.".format(
+                folder or "The folder for the downloaded files", " ".join(str(error).split())[:300], url,
+                "so the tool did not ask PRISM for the grid again" if asked
+                else "which was not asked for the grid"))
+
+
+_MONTHS = {m: i + 1 for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split())}
+_LISTED = re.compile(
+    r'href="([^"/?]+\.zip)"[^>]*>[^<]*</a>(?:\s|&nbsp;|</?t[dh][^>]*>)*'
+    r'(?:(\d{4})-(\d{2})-(\d{2})|(\d{1,2})-([A-Za-z]{3})-(\d{4}))', re.I)
+
+
+def listing_dates(text):
+    """{file name, in lower case: the day beside it} from the page a web server writes for a folder. PRISM's
+    is the plain index of the Apache web server: one row for each file, with its name, the day and time it
+    was last written (2026-02-06 12:36) and its size. The older form of the day (06-Feb-2026) is read too.
+    The time is left out: the page does not say what clock it is on."""
+    out = {}
+    for m in _LISTED.finditer(text or ""):
+        try:
+            if m.group(2):
+                day = datetime.date(int(m.group(2)), int(m.group(3)), int(m.group(4)))
+            else:
+                day = datetime.date(int(m.group(7)), _MONTHS[m.group(6).lower()], int(m.group(5)))
+        except (ValueError, KeyError):
+            continue
+        out[m.group(1).lower()] = day
+    return out
 
 
 def _remove(path):
@@ -867,6 +1078,196 @@ def check_output(path):
 
 
 # ---------------------------------------------------------------------------
+#  the output file: written beside the earlier one, and put in its place when it is whole
+# ---------------------------------------------------------------------------
+# Until 2026-12-25 the output was an OUTPUT parameter of the tool, and ArcGIS deletes an existing output
+# dataset before a tool's own code starts: a run that then failed, was refused or was cancelled had already
+# destroyed the earlier run's file (independent review; the help promised otherwise twice). The path is now
+# an input of the tool, the file is written beside the earlier one, and it takes the name in one step when it
+# is whole. These helpers are shared with ERA5 Climate Data (era5_climate.py), whose output is the same.
+def in_use(path):
+    """True when ``path`` is a file that some program has open, so that it cannot be replaced now. A file
+    is renamed to its own name, which changes nothing and which Windows refuses while the file is open."""
+    if not os.path.isfile(path):
+        return False
+    try:
+        os.rename(path, path)
+        return False
+    except OSError:
+        return True
+
+
+def next_free_name(path):
+    """name_2.nc beside name.nc, or the first of name_3.nc, name_4.nc ... that nothing has."""
+    stem, ext = os.path.splitext(path)
+    i = 2
+    while os.path.exists("{}_{}{}".format(stem, i, ext)):
+        i += 1
+    return "{}_{}{}".format(stem, i, ext)
+
+
+def put_in_place(part, out_path, release=None):
+    """Gives a finished file its name, in place of an earlier file of that name. Returns (the path the file
+    has now, the layers that were taken out of the map for it). The earlier file is replaced in one step:
+    there is no moment at which neither is there. When the earlier file is open in a program, ``release``
+    (if given) is called first; it takes the layers that show the file out of the map and returns their
+    names. If the earlier file still cannot be replaced, the finished file is kept BESIDE it under the next
+    free name: a finished file is never thrown away, and the earlier one is never touched."""
+    removed = []
+    if release is not None and in_use(out_path):
+        removed = list(release() or [])
+    for tries in range(REPLACE_TRIES):
+        try:
+            os.replace(part, out_path)
+            return out_path, removed
+        except OSError:
+            if tries + 1 < REPLACE_TRIES:
+                time.sleep(REPLACE_WAIT)                 # a program that has just let go may need a moment
+    other = next_free_name(out_path)
+    os.replace(part, other)
+    return other, removed
+
+
+def held_words(path, layers, what="downloaded"):
+    """What a run says when it stops because the file it is to replace is open in a program."""
+    if layers:
+        return ("{} is in use, so this run could not replace it, and nothing was {}. It is shown by {}: {}. "
+                "Remove {} from the map and run the tool again, or give the output file another name.".format(
+                    path, what, "one layer" if len(layers) == 1 else "{} layers".format(n0(len(layers))),
+                    "; ".join(layers), "it" if len(layers) == 1 else "them"))
+    return ("{} is open in another program, so this run could not replace it, and nothing was {}. Close the "
+            "program that has the file open, or give the output file another name. (ArcGIS Pro keeps a netCDF "
+            "file open while any layer shows it, in any map of any project that is open. In a Python script a "
+            "layer made from the file keeps it open in the same way, until arcpy.management.Delete removes the "
+            "layer.)".format(path, what))
+
+
+def project_maps():
+    """The maps of the project that is open in ArcGIS Pro, the active map first. [] outside ArcGIS Pro."""
+    try:
+        import arcpy
+
+        aprx = arcpy.mp.ArcGISProject("CURRENT")
+    except Exception:                                            # noqa: BLE001
+        return []
+    maps = []
+    try:
+        if aprx.activeMap is not None:
+            maps.append(aprx.activeMap)
+    except Exception:                                            # noqa: BLE001
+        pass
+    try:
+        for m in aprx.listMaps():
+            if not any(m.name == x.name for x in maps):
+                maps.append(m)
+    except Exception:                                            # noqa: BLE001
+        pass
+    return maps
+
+
+def layers_showing(path, maps=None):
+    """[(map, layer)] for every layer and table, in the maps of the open project, that shows the netCDF file
+    ``path``. Never raises; [] outside ArcGIS Pro."""
+    try:
+        import prism_summary                     # where the reading of a layer's file lives (layer_netcdf)
+    except Exception:                                            # noqa: BLE001
+        return []
+    want = os.path.normcase(os.path.abspath(path))
+    found = []
+    for m in (project_maps() if maps is None else maps):
+        items = []
+        for lister in ("listLayers", "listTables"):
+            try:
+                items.extend(getattr(m, lister)())
+            except Exception:                                    # noqa: BLE001
+                pass
+        for item in items:
+            try:
+                shown = prism_summary.layer_netcdf(item)
+            except Exception:                                    # noqa: BLE001
+                shown = None
+            if shown and os.path.normcase(os.path.abspath(shown)) == want:
+                found.append((m, item))
+    return found
+
+
+def layer_words(pairs):
+    """['PRISM_climate_ppt (in the map Map)', ...] for what ``layers_showing`` found."""
+    out = []
+    for m, item in pairs:
+        try:
+            out.append("{} (in the map {})".format(item.name, m.name))
+        except Exception:                                        # noqa: BLE001
+            out.append("a layer")
+    return out
+
+
+def remove_layers(pairs):
+    """Takes layers and tables out of their maps; returns the words for the ones that went. Never raises."""
+    import gc
+
+    gone = []
+    for (m, item), words in zip(pairs, layer_words(pairs)):
+        for remover in ("removeLayer", "removeTable"):
+            try:
+                getattr(m, remover)(item)
+                gone.append(words)
+                break
+            except Exception:                                    # noqa: BLE001
+                continue
+    del pairs
+    gc.collect()                                 # anything of the layers still held here would hold the file
+    return gone
+
+
+# Outside ArcGIS Pro there is no map, and the layers a run of the tool makes are layers of the Python session.
+# Measured on 25 December 2026 (arcpy of Pro 3.8, in a script): such a layer keeps the netCDF file open exactly
+# as a layer of a map does; dropping the Python objects does not let go of it; arcpy.management.Delete of the
+# LAYER'S NAME removes the layer, leaves the file, and lets go of it at once; and every layer of the file must
+# go before the file is free. arcpy.Describe of such a layer names a temporary .afr file, so a layer cannot be
+# asked which file it shows: the tool keeps the names of the layers it made itself (in the toolbox, which is
+# not loaded again between runs) and hands them in as ``own``.
+def session_layers(own):
+    """The names among ``own`` that are raster LAYERS of this Python session now. A name that has become a
+    dataset of the workspace, or anything else, is never among them: only a layer is ever removed."""
+    found = []
+    try:
+        import arcpy
+    except Exception:                                            # noqa: BLE001
+        return found
+    for name in own or []:
+        try:
+            if arcpy.Exists(name) and arcpy.Describe(name).dataType == "RasterLayer":
+                found.append(name)
+        except Exception:                                        # noqa: BLE001
+            pass
+    return found
+
+
+def session_words(names):
+    return ["{} (a layer of this Python session)".format(n) for n in names]
+
+
+def delete_session_layers(names):
+    """Removes layers of the Python session by name; returns the words for the ones that went. Never raises."""
+    import gc
+
+    gone = []
+    try:
+        import arcpy
+    except Exception:                                            # noqa: BLE001
+        return gone
+    for name in session_layers(names):           # asked again: only what is a layer at this moment
+        try:
+            arcpy.management.Delete(name)
+            gone.extend(session_words([name]))
+        except Exception:                                        # noqa: BLE001
+            pass
+    gc.collect()
+    return gone
+
+
+# ---------------------------------------------------------------------------
 #  the folder of downloaded files, remembered from one project to the next
 # ---------------------------------------------------------------------------
 # PRISM's files are whole-country grids, as useful to the next project as to this one, so the folder that
@@ -967,7 +1368,13 @@ def folder_to_offer():
     """The folder a dialog shows before the user has named one: the folder a run would use, when it is
     there already. None when it is not (a dialog cannot show a folder that does not exist)."""
     try:
-        folder, _how, _lost = choose_folder(None)
+        folder, how, _lost = choose_folder(None)
+        # A remembered folder that cannot be found (a drive that is not connected) offers NOTHING. Until
+        # 2026-12-25 the default folder was offered in its place when it was there: the box filled, the
+        # dialog's warning never showed (it shows for an empty box), and the run, taking the default folder as
+        # one the user had given, remembered it in place of the folder that was lost (independent review).
+        if how == HOW_LOST:
+            return None
         return folder if os.path.isdir(folder) else None
     except Exception:                                            # noqa: BLE001
         return None
@@ -1024,13 +1431,22 @@ def folder_notes(how, folder, lost=None):
 def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, year_to=None, months=None,
           date_from=None, date_to=None, resolution=RES_4KM, dataset=SET_AN, download_folder=None,
           keep_downloads=True, margin_cells=1, max_download_gb=DEFAULT_MAX_GB, service=None, say=None,
-          warn=None, step=None, cancelled=None, today=None, area_words=None, remember=True):
+          warn=None, step=None, cancelled=None, today=None, area_words=None, remember=True, holders=None,
+          release=None):
     """Fetches the grids and writes the netCDF file. ``box`` is the study area's rectangle (west, south,
     east, north) in degrees on NAD 83. ``download_folder`` is where PRISM's files are kept; None uses the
     folder remembered from an earlier run, or the default one (see ``choose_folder``). A folder that is
-    given is remembered for later runs when ``remember`` and ``keep_downloads`` are both true. Returns a
-    dict: path, variables, periods, rows, cols, bytes, downloaded, reused, refreshed, missing, provisional,
-    folder, folder_how, remembered."""
+    given is remembered for later runs when ``remember`` and ``keep_downloads`` are both true.
+
+    An earlier file at ``out_nc`` is replaced only when the new file is whole (see ``put_in_place``).
+    ``holders`` answers with the names of the layers that show that file now, and ``release`` takes them
+    out of the map and answers with the names of the ones that went; both are for a run inside ArcGIS Pro.
+    A file that is open and has no such layer, or no ``release``, stops the run before anything is asked
+    of PRISM.
+
+    Returns a dict: path (the file written, which is not ``out_nc`` when that could not be replaced), asked
+    (``out_nc``), removed_layers, variables, periods, rows, cols, bytes, downloaded, reused, refreshed,
+    once_more, settled, unchecked, missing, provisional, folder, folder_how, remembered."""
     import numpy as np
 
     say = say or (lambda text: None)
@@ -1081,34 +1497,44 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
     if window is None:
         raise PrismError("The study area lies outside PRISM's grids, which cover the conterminous United "
                          "States only (the lower 48 states).")
+    # An earlier file of this name that a program has open cannot be replaced. That is found out here, before
+    # anything is asked of PRISM, and not after an hour of downloading.
+    showing = []
+    if in_use(out_nc):
+        showing = list(holders() or []) if holders is not None else []
+        if not showing or release is None:
+            raise PrismError(held_words(out_nc, showing))
     folder, folder_how, lost = choose_folder(download_folder)
     why = check_folder(folder)
     if why:
         raise PrismError(why)
-    if not os.path.isdir(folder):
-        try:
-            os.makedirs(folder)
-        except OSError as e:
-            raise PrismError("The folder for the downloaded files could not be made: {} ({}).".format(folder, e))
-    # the folder a run is given is the one every later run looks in, in this project or any other
-    is_remembered = folder_how in (HOW_REMEMBERED, HOW_REMADE)
-    not_remembered = None
-    if folder_how == HOW_GIVEN and remember and keep_downloads:
-        if same_folder(folder, remembered_folder()):
-            is_remembered = True
-        else:
-            not_remembered = remember_folder(folder)
-            is_remembered = not_remembered is None
+    # The folder is made, and remembered for later runs, only when the run is past its last refusal (the
+    # largest download allowed, below). Until 2026-12-25 a run that was refused there had already made the
+    # folder and made it the remembered one (independent review).
+    folder_was_there = os.path.isdir(folder)
 
     # ---- which grids are already here, which have been reissued, which must be fetched --------------
     T, V = len(periods), len(wanted)
     paths = [[kept_path(folder, set_code, resolution, v.code, p.token) for p in periods] for v in wanted]
+    # The folders this run may make for its grids, deepest first: the ones a run that does not keep its
+    # downloads may remove again when they are empty. A folder that was there before the run is not among them.
+    grid_dirs = sorted(set(os.path.dirname(row[0]) for row in paths if row))
+    made_dirs = ([d for d in grid_dirs if not os.path.isdir(d)]
+                 + [d for d in sorted(set(os.path.dirname(g) for g in grid_dirs)) if not os.path.isdir(d)]
+                 + ([] if folder_was_there else [folder]))
     have = [[os.path.isfile(paths[i][k]) for k in range(T)] for i in range(V)]
     stale = [[False] * T for _ in range(V)]
     stale_stamp = {}                                         # (i, k): when the kept file was written
+    once_more = set()            # (i, k): nothing could say whether PRISM has reissued it, and its six months are over
+    settled = set()              # (i, k): fetched in its first six months, and shown since to hold PRISM's last values
+    unchecked = []               # (code, period): fetched in its first six months, and could not be checked now
+    no_answer = []               # what could not be asked, for the warnings
+    # PRISM's release-date service covers the daily and monthly grids of the All networks dataset. For annual
+    # grids and for the Long-term networks dataset it keeps no dates, and until 2026-12-25 a kept grid of
+    # those kinds was never looked at again, while the run said to run the tool again to bring it up to date
+    # (independent review). Those are checked against the listing of PRISM's own folder.
+    by_listing = set_code != "an" or time_step == STEP_ANNUAL
     for i, v in enumerate(wanted):
-        if set_code != "an" or time_step == STEP_ANNUAL:
-            continue                                         # PRISM's release-date service covers neither
         doubt = []
         for k, p in enumerate(periods):
             if have[i][k]:
@@ -1117,17 +1543,51 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
                     doubt.append(k)
         if not doubt:
             continue
-        step(0, "Asking PRISM which kept grids of {} it has reissued...".format(v.code))
-        issued = service.release_dates(resolution, v.code, periods[doubt[0]].token, periods[doubt[-1]].token,
-                                       cancelled)
+        issued = {}                                          # k: the day PRISM last issued (or wrote) the grid
+        if by_listing:
+            read = getattr(service, "folder_dates", None)
+            for year in sorted(set(periods[k].start.year for k in doubt)):   # a page only for a year in doubt
+                step(0, "Reading the dates of PRISM's {} files of {}...".format(v.code, year))
+                listed = read(set_code, resolution, v.code, year, cancelled) if read is not None else None
+                if listed is None:
+                    no_answer.append("{} of {}".format(v.code, year))
+                    continue
+                for k in doubt:
+                    if periods[k].start.year == year:
+                        when = listed.get(os.path.basename(paths[i][k]).lower())
+                        if when is not None:
+                            issued[k] = when
+        else:
+            step(0, "Asking PRISM which kept grids of {} it has reissued...".format(v.code))
+            answer = service.release_dates(resolution, v.code, periods[doubt[0]].token, periods[doubt[-1]].token,
+                                           cancelled)
+            if answer is None:
+                no_answer.append(v.code)
+            for k in doubt:
+                when = (answer or {}).get(periods[k].token)
+                if when is not None:
+                    issued[k] = when
         for k in doubt:
-            when = issued.get(periods[k].token)
+            p = periods[k]
             got = datetime.date.fromtimestamp(os.path.getmtime(paths[i][k]))
-            if when is not None and when > got:
+            over = today >= p.end + datetime.timedelta(days=STABLE_AFTER_DAYS)
+            when = issued.get(k)
+            # A folder's page gives the day a file was written and the kept file has the day it was fetched:
+            # when the two are the same day, which came first cannot be told, so the grid is fetched again.
+            if when is not None and (when > got or (by_listing and when == got)):
                 stale[i][k] = True
                 stale_stamp[(i, k)] = os.path.getmtime(paths[i][k])
+            elif when is not None and when < got and over:
+                settled.add((i, k))              # PRISM has not touched it since it was fetched: these are its last values
+            elif when is None and by_listing and over:
+                stale[i][k] = True               # stable now, and nothing can say whether the kept file is the last
+                stale_stamp[(i, k)] = os.path.getmtime(paths[i][k])
+                once_more.add((i, k))
+            elif when is None and (by_listing or answer is None):
+                unchecked.append((v.code, p.words()))
     to_fetch = sum(1 for i in range(V) for k in range(T) if not have[i][k] or stale[i][k])
-    n_stale = sum(1 for i in range(V) for k in range(T) if stale[i][k])
+    n_once = len(once_more)
+    n_stale = sum(1 for i in range(V) for k in range(T) if stale[i][k]) - n_once
     reuse = T * V - to_fetch
     mb = sum(expected_mb(resolution, wanted[i].code, time_step)
              for i in range(V) for k in range(T) if not have[i][k] or stale[i][k])
@@ -1139,21 +1599,48 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
         if T != 1 else "one " + {STEP_MONTHLY: "month", STEP_DAILY: "day", STEP_ANNUAL: "year"}[time_step],
         periods[0].words(), periods[-1].words()))
     say("The study area{} takes {} by {} cells of PRISM's grid ({} cells), from {:.4f} to {:.4f} degrees of "
-        "longitude and {:.4f} to {:.4f} of latitude, with {} added on every side.".format(
+        "longitude and {:.4f} to {:.4f} of latitude, with {} added on every side.{}".format(
             " (" + area_words + ")" if area_words else "", n0(window.cols), n0(window.rows),
             n0(window.cols * window.rows), window.west, window.east, window.south, window.north,
-            "one cell" if margin == 1 else "{} cells".format(n0(margin))))
+            "one cell" if margin == 1 else "{} cells".format(n0(margin)), cut_words(window)))
     note, serious = folder_notes(folder_how, folder, lost)
     if note:
         (warn if serious else say)(note)
-    if not_remembered:
-        warn("The folder could not be remembered for later runs ({}). Give it again next time.".format(
-            not_remembered))
+    there = []
+    if n_stale:
+        there.append("{} more {} there, but PRISM has reissued {} since".format(
+            n0(n_stale), "is" if n_stale == 1 else "are", "it" if n_stale == 1 else "them"))
+    if n_once:
+        there.append("{} more {} there and {} fetched once more, to be sure of PRISM's last values".format(
+            n0(n_once), "is" if n_once == 1 else "are", "is" if n_once == 1 else "are"))
     say("{} in all. {} already in {}{}.".format(
         "One grid" if T * V == 1 else "{} grids".format(n0(T * V)),
         "None is" if reuse == 0 else "One is" if reuse == 1 else "{} are".format(n0(reuse)), folder,
-        "" if not n_stale else " ({} more {} there, but PRISM has reissued {} since)".format(
-            n0(n_stale), "is" if n_stale == 1 else "are", "it" if n_stale == 1 else "them")))
+        "" if not there else " ({})".format("; ".join(there))))
+    if n_once:
+        say("{} fetched in {} first six months, while PRISM was still reissuing {}, and PRISM's folder of "
+            "grids could not be read to say whether {} since ({}). The six months are over, so {} fetched once "
+            "more: the file then holds PRISM's last values.".format(
+                "One kept grid was" if n_once == 1 else "{} kept grids were".format(n0(n_once)),
+                "its" if n_once == 1 else "their", "it" if n_once == 1 else "them",
+                "it has been reissued" if n_once == 1 else "they have been reissued", "; ".join(no_answer),
+                "it is" if n_once == 1 else "they are"))
+    if unchecked:
+        n_un = len(unchecked)
+        warn("{} could not be checked for a newer issue: {} did not answer for {}. {} used as {}, and {} "
+             "marked as provisional in the file. Run the tool again later.".format(
+                 "One kept grid that was fetched in its first six months" if n_un == 1
+                 else "{} kept grids that were fetched in their first six months".format(n0(n_un)),
+                 "PRISM's folder of grids" if by_listing else "PRISM's release-date service",
+                 "; ".join(no_answer) or "them",
+                 "It is" if n_un == 1 else "They are", "it is" if n_un == 1 else "they are",
+                 "stays" if n_un == 1 else "stay"))
+    if showing:
+        say("{} is shown by {} ({}). When the new file is whole, the run removes {}, puts the new file in "
+            "the earlier one's place and adds the new file's layers. Until then the earlier file and its "
+            "layers are as they were.".format(
+                out_nc, "one layer" if len(showing) == 1 else "{} layers".format(n0(len(showing))),
+                "; ".join(showing), "it" if len(showing) == 1 else "them"))
     if to_fetch:
         say("{} to download, about {}: every grid PRISM sends is the whole conterminous United States, whatever "
             "the study area. It takes at least {}, because PRISM asks for a pause of {:.0f} seconds between "
@@ -1166,6 +1653,22 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
             "Ask for fewer variables or dates, choose 4 km in place of 800 m, or raise the largest download "
             "allowed. PRISM's own words on downloads: \"Repeated excessive download activity may result in IP "
             "address blocking.\"".format(size_words(mb * 1024 * 1024), max_gb))
+    if not folder_was_there:
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError as e:
+            raise PrismError("The folder for the downloaded files could not be made: {} ({}).".format(folder, e))
+    # the folder a run is given is the one every later run looks in, in this project or any other
+    is_remembered = folder_how in (HOW_REMEMBERED, HOW_REMADE)
+    if folder_how == HOW_GIVEN and remember and keep_downloads:
+        if same_folder(folder, remembered_folder()):
+            is_remembered = True
+        else:
+            not_remembered = remember_folder(folder)
+            is_remembered = not_remembered is None
+            if not_remembered:
+                warn("The folder could not be remembered for later runs ({}). Give it again next time.".format(
+                    not_remembered))
 
     # ---- the file -------------------------------------------------------------------------------------
     chunks = chunk_shape(T, window.rows, window.cols)
@@ -1197,12 +1700,13 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
     tmp = out_nc + ".part"
     _remove(tmp)
     ds = _create(tmp, window, wanted, time_step, dataset, chunks, attributes)
-    fetched = refreshed = reused = arrived = deleted = 0
+    fetched = refreshed = again = reused = arrived = deleted = 0
     fetched_bytes = 0
     issued_count = [0] * V
     missing = []
     made_here = set()
     provisional = np.zeros(T, dtype="int8")
+    young_days = []              # the days on which the grids less than six months old were fetched
     # each variable's values over ALL its time steps, for the file (actual_range) and for the stretch of the
     # layers: ArcGIS Pro takes a netCDF layer's stretch from the first time step alone
     seen = [{"min": float("inf"), "max": float("-inf"), "sum": 0.0, "sum2": 0.0, "n": 0} for _ in range(V)]
@@ -1223,10 +1727,11 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
                     if cancelled():
                         raise Cancelled()
                     p = periods[k]
-                    left_to_fetch = to_fetch - fetched - refreshed
+                    n_got = fetched + refreshed + again
+                    left_to_fetch = to_fetch - n_got
                     eta = ""
-                    if fetched + refreshed >= 2 and left_to_fetch > 0:
-                        eta = " (about {} left)".format(span(fetch_seconds / (fetched + refreshed) * left_to_fetch))
+                    if n_got >= 2 and left_to_fetch > 0:
+                        eta = " (about {} left)".format(span(fetch_seconds / n_got * left_to_fetch))
                     step(100.0 * done / (T * V), "Grid {} of {}: {}, {}{}".format(
                         n0(done + 1), n0(T * V), v.code, p.words(), eta))
                     path = paths[i][k]
@@ -1250,14 +1755,16 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
                             later = T - k - 1
                             warn("PRISM has not issued {} for {} yet.{}".format(
                                 v.code, p.words(),
-                                "" if not later else " The {} after it {} not asked for.".format(
+                                "" if not later else " The {} after it {} left out of the file.".format(
                                     "date" if later == 1 else "{} dates".format(n0(later)),
                                     "was" if later == 1 else "were")))
                             stop = True
                             break
                         fetch_seconds += time.time() - t0
                         fetched_bytes += size
-                        if stale[i][k]:
+                        if (i, k) in once_more:
+                            again += 1
+                        elif stale[i][k]:
                             refreshed += 1
                         else:
                             fetched += 1
@@ -1274,8 +1781,9 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
                     buf[k - k0] = read_window(path, window)
                     made[k - k0] = created_day(info)
                     when = datetime.date.fromtimestamp(os.path.getmtime(path))
-                    if when < p.end + datetime.timedelta(days=183):
+                    if when < p.end + datetime.timedelta(days=183) and (i, k) not in settled:
                         provisional[k] = 1
+                        young_days.append(when)
                     got += 1
                     done += 1
                     # A run NEVER deletes a file that was in the folder before it began, whatever
@@ -1315,9 +1823,8 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
         ds.setncattr("time_coverage_end", (periods[used - 1].end - datetime.timedelta(days=1)).isoformat())
         ds.close()
         ds = None
-        _remove(out_nc)
-        os.replace(tmp, out_nc)
-        write_statistics(out_nc, ranges)
+        written, removed_layers = put_in_place(tmp, out_nc, release)
+        write_statistics(written, ranges)
     except BaseException:
         try:
             if ds is not None:
@@ -1328,7 +1835,7 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
         raise
     finally:
         if not keep_downloads:
-            _prune(folder)
+            _prune(made_dirs)
     step(100, "Done.")
 
     if arrived:
@@ -1341,16 +1848,21 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
              "there.".format(" and ".join(short)))
     n_prov = int(provisional[:used].sum())
     if n_prov:
-        warn("{} of the {} time steps {} less than six months old. PRISM reissues such grids as more station "
-             "reports arrive, and calls them stable after six months: run the tool again later to bring them up "
-             "to date. They are marked 1 in the file's \"provisional\" variable.".format(
-                 n0(n_prov), n0(used), "was" if n_prov == 1 else "were"))
+        warn("{}. PRISM reissues such grids "
+             "as more station reports arrive, and calls them stable after six months. Run the tool again later "
+             "to bring them up to date: it asks PRISM whether each has been reissued and fetches again the ones "
+             "that have. They are marked 1 in the file's \"provisional\" variable.".format(
+                 young_words(n_prov, used)))
     return {
-        "path": out_nc, "variables": [v.code for v in wanted], "periods": used, "rows": window.rows,
-        "cols": window.cols, "bytes": os.path.getsize(out_nc), "downloaded": fetched, "refreshed": refreshed,
+        "path": written, "asked": out_nc, "removed_layers": removed_layers,
+        "variables": [v.code for v in wanted], "periods": used, "rows": window.rows,
+        "cols": window.cols, "bytes": os.path.getsize(written), "downloaded": fetched, "refreshed": refreshed,
+        "once_more": again, "settled": len(settled), "unchecked": len(unchecked),
         "reused": reused, "arrived": arrived, "deleted": deleted, "downloaded_bytes": fetched_bytes,
         "missing": missing,
         "provisional": n_prov,
+        "provisional_fetched": ([min(young_days).isoformat(), max(young_days).isoformat()]
+                                if n_prov and young_days else None),
         "folder": folder, "folder_how": folder_how, "remembered": bool(is_remembered and keep_downloads),
         "kept": bool(keep_downloads), "citation": cite, "window": window,
         "first": periods[0].words(), "last": periods[used - 1].words(), "seconds": time.time() - t_start,
@@ -1431,7 +1943,7 @@ def not_kept_notes(out):
     """What a run that did not keep its downloads says about the files: which it deleted, and that the ones
     that were in the folder before it began are still there."""
     n = out.get("deleted", 0)
-    others = out.get("reused", 0) + out.get("refreshed", 0)      # grids this run read and did not add
+    others = out.get("reused", 0) + out.get("refreshed", 0) + out.get("once_more", 0)    # read, and not added
     if n:
         first = "{} this run downloaded {} deleted when {} cells had been read.".format(
             "The one grid" if n == 1 else "The {} grids".format(n0(n)), "was" if n == 1 else "were",
@@ -1444,14 +1956,17 @@ def not_kept_notes(out):
             "in the folder before it began. To delete them, use Windows File Explorer.".format(out["folder"])]
 
 
-def _prune(folder):
-    """Removes the folders of the kept files that are now empty, and the folder itself if it is."""
-    try:
-        for root, _dirs, _files in os.walk(folder, topdown=False):
-            if not os.listdir(root):
-                os.rmdir(root)
-    except OSError:
-        pass
+def _prune(made):
+    """Removes the folders THIS RUN made for its grids (``made``, deepest first) that are empty now. Until
+    2026-12-25 every empty folder anywhere under the folder of downloads was removed, the user's own
+    included, while the run said "This run deleted no files" (independent review). A folder that was there
+    before the run began is never removed, as no file that was there is."""
+    for d in made:
+        try:
+            if os.path.isdir(d) and not os.listdir(d):
+                os.rmdir(d)
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -1490,6 +2005,16 @@ def study_area_box(layer=None, extent=None):
     xs, ys = [], []
     for g in geoms:
         sr = g.spatialReference
+        if sr is None or getattr(sr, "name", "") in ("", "Unknown"):
+            # Shapes with no coordinate system are read as degrees, as a rectangle is. Until 2026-12-25 a
+            # layer's shapes were not looked at, so a layer in meters with no coordinate system was said to
+            # lie outside the United States (independent review).
+            e = g.extent
+            if not (-180 <= e.XMin <= 180 and -180 <= e.XMax <= 180 and -90 <= e.YMin <= 90 and -90 <= e.YMax <= 90):
+                raise PrismError("The study area layer has no coordinate system, and its coordinates are not "
+                                 "degrees of longitude and latitude ({:,.1f} to {:,.1f} east, {:,.1f} to {:,.1f} "
+                                 "north). Give the layer its coordinate system (the Define Projection tool) and "
+                                 "run the tool again.".format(e.XMin, e.XMax, e.YMin, e.YMax))
         try:
             # straighten true curves, and add vertices along long straight edges so that they stay in
             # place when the shape is unprojected
@@ -1497,7 +2022,10 @@ def study_area_box(layer=None, extent=None):
                 ext = g.extent
                 size = max(ext.width, ext.height) / 200.0
                 projected = sr is not None and getattr(sr, "type", "") == "Projected"
-                if size > 0 and (getattr(g, "hasCurves", False) or (projected and g.pointCount < 400)):
+                # EVERY projected shape, whatever its number of vertices. Until 2026-12-25 one with 400 vertices or more was
+                # taken to have short sides and left as it was: a polygon 400 km wide in UTM with 603 vertices and one
+                # straight north side lost a strip of 0.007 degrees along that side (independent review).
+                if size > 0 and (getattr(g, "hasCurves", False) or projected):
                     import wildlife_geom as _wg
                     g = _wg.densify_curves(g, size)
         except Exception:                                        # noqa: BLE001
@@ -1534,7 +2062,73 @@ def run(out_nc, **kwargs):
                 pass
 
 
-def _run(out_nc, study_area=None, extent=None, messages=None, area_words=None, **choices):
+def may_replace(path):
+    """None when a run may write ``path``; else why not. A file that is there is replaced only where ArcGIS
+    is set to let geoprocessing tools replace existing datasets. ArcGIS itself applied that rule while the
+    path was an output parameter of the tool; now that it is an input, the tool applies it."""
+    if not os.path.isfile(path):
+        return None
+    try:
+        import arcpy
+
+        allowed = bool(arcpy.env.overwriteOutput)
+    except Exception:                                            # noqa: BLE001
+        allowed = True
+    if allowed:
+        return None
+    return ("{} already exists, and ArcGIS is set not to let geoprocessing tools replace existing datasets. Give "
+            "the output file another name, or allow it: in ArcGIS Pro, Project, Options, Geoprocessing, \"Allow "
+            "geoprocessing tools to overwrite existing datasets\"; in Python, arcpy.env.overwriteOutput = "
+            "True.".format(path))
+
+
+def replaced_notes(out):
+    """What a run says about the earlier file of its name: the layers it took out of the map, and where the
+    new file is when the earlier one could not be replaced. ([], []) = (messages, warnings)."""
+    said, warned = [], []
+    gone = out.get("removed_layers") or []
+    same = os.path.normcase(os.path.abspath(out["path"])) == os.path.normcase(os.path.abspath(out.get("asked")
+                                                                                             or out["path"]))
+    if not same:
+        warned.append(
+            "{} COULD NOT BE REPLACED: a program has it open{}. The new file was written beside it as {}, and "
+            "the earlier file is as it was. To have the new file under the name you gave, close whatever shows "
+            "the earlier file, delete it and rename the new one (with its .aux.xml and .nc.xml files) in "
+            "Windows File Explorer or the Catalog pane.".format(
+                out["asked"],
+                "" if not gone else ", also after {} removed ({})".format(
+                    "its layer was" if len(gone) == 1 else "its {} layers were".format(n0(len(gone))),
+                    "; ".join(gone)),
+                out["path"]))
+    elif gone:
+        said.append("{} of the earlier file {} removed so that the file could be replaced: {}. The new file's "
+                    "layers take their place.".format(
+                        "One layer" if len(gone) == 1 else "{} layers".format(n0(len(gone))),
+                        "was" if len(gone) == 1 else "were", "; ".join(gone)))
+    return said, warned
+
+
+def layer_callers(out_nc, maps=None, own_layers=None):
+    """(holders, release) for ``build``: what names the layers that show ``out_nc`` now, and what removes
+    them. Inside ArcGIS Pro they are the layers of the project's maps. In a script they are the layers of
+    the Python session that the tool made itself in earlier runs (``own_layers``, their names)."""
+    in_pro = maps is not None or bool(project_maps())
+
+    def holders():
+        if in_pro:
+            return layer_words(layers_showing(out_nc, maps))
+        return session_words(session_layers(own_layers))
+
+    def release():
+        if in_pro:
+            return remove_layers(layers_showing(out_nc, maps))
+        return delete_session_layers(own_layers)
+
+    return holders, (release if RELEASE_LAYERS else None)
+
+
+def _run(out_nc, study_area=None, extent=None, messages=None, area_words=None, maps=None, own_layers=None,
+         **choices):
     import arcpy
 
     def say(text):
@@ -1558,23 +2152,33 @@ def _run(out_nc, study_area=None, extent=None, messages=None, area_words=None, *
         except Exception:                                        # noqa: BLE001
             return False
 
-    why = check_output(out_nc)
+    why = check_output(out_nc) or may_replace(out_nc)
     if why:
         raise PrismError(why)
     box = study_area_box(study_area, extent)
+    holders, release = layer_callers(out_nc, maps, own_layers)
+    choices.setdefault("holders", holders)
+    choices.setdefault("release", release)
     out = build(out_nc, box, say=say, warn=warn, step=step, cancelled=cancelled, area_words=area_words,
                 **choices)
 
+    notes, cautions = replaced_notes(out)
+    for line in cautions:
+        warn(line)
+    for line in notes:
+        say(line)
     say("Wrote {}: {} for {} {} ({} to {}) on {} by {} cells, {}.".format(
         out["path"], "; ".join(out["variables"]), n0(out["periods"]),
         "time step" if out["periods"] == 1 else "time steps", out["first"], out["last"],
         n0(out["cols"]), n0(out["rows"]), size_words(out["bytes"])))
-    got = out["downloaded"] + out["refreshed"]
+    got = out["downloaded"] + out["refreshed"] + out.get("once_more", 0)
     if got:
-        say("Downloaded {} ({}){}; {} already there.".format(
+        say("Downloaded {} ({}){}{}; {} already there.".format(
             "one grid" if got == 1 else "{} grids".format(n0(got)), size_words(out["downloaded_bytes"]),
             "" if not out["refreshed"] else ", {} of them to replace a grid PRISM had reissued".format(
                 n0(out["refreshed"])),
+            "" if not out.get("once_more") else ", {} of them fetched once more to be sure of PRISM's last "
+            "values".format(n0(out["once_more"])),
             "none was" if out["reused"] == 0 else "one was" if out["reused"] == 1
             else "{} were".format(n0(out["reused"]))))
     else:
@@ -1642,6 +2246,16 @@ def viewing_notes(out):
     return notes
 
 
+def young_words(n_young, steps):
+    """'One of the 6 time steps was less than six months old when its grid was fetched', with no period."""
+    if n_young == 1 and steps == 1:
+        return "The one time step was less than six months old when its grid was fetched"
+    if n_young == 1:
+        return "One of the {} time steps was less than six months old when its grid was fetched".format(n0(steps))
+    return "{} of the {} time steps were less than six months old when their grids were fetched".format(
+        n0(n_young), n0(steps))
+
+
 def metadata_parts(out):
     """The metadata that goes with the file, as a dict: title, tags, summary, description, credits and
     accessConstraints (use limitations). The description holds EVERY note that is in the file itself (what a
@@ -1679,13 +2293,11 @@ def metadata_parts(out):
                 r["min"], r["max"]))))
     n_prov = out.get("provisional") or 0
     if n_prov:
-        young = ("{} of the {} was less than six months old when its grid was fetched{}. ".format(
-            "One" if n_prov == 1 else n0(n_prov),
-            "time step" if T == 1 else "{} time steps".format(n0(T)),
-            " (" + out["run_date"] + ")" if out.get("run_date") else "")
-            if n_prov == 1 else
-            "{} of the {} time steps were less than six months old when their grids were fetched{}. ".format(
-                n0(n_prov), n0(T), " (" + out["run_date"] + ")" if out.get("run_date") else ""))
+        # The day is the day the GRIDS were fetched, which the kept files carry. Until 2026-12-25 the day of
+        # the RUN stood here, also for grids fetched long before it (independent review).
+        days = out.get("provisional_fetched") or None
+        young = young_words(n_prov, T) + ("" if not days else ", on {}".format(days[0]) if days[0] == days[1]
+                                          else ", from {} to {}".format(days[0], days[1])) + ". "
         young += ("PRISM reissues a grid several times in its first six months, as more station reports arrive, "
                   "and calls it stable after that. The variable named provisional marks those time steps "
                   "with 1. Run the tool again later, with the same settings, to bring them up to date.")

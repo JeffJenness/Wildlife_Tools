@@ -29,7 +29,11 @@ files in the forms Copernicus's files were SEEN to have on 4 and 5 December 2026
   - ERA5-Land's monthly means: a request that mixes snow_depth or snow_cover with other variables comes back
     without them; the amounts of September 2022 to February 2024 are WRONG in the plain product and right in the
     product by hour of day, which stamps its value the 2nd of the month at 00:00;
-  - the ocean waves of ERA5 are on cells of half a degree.
+  - the ocean waves of ERA5 are on cells of half a degree;
+  - a rectangle across the 180th meridian is asked for with its west edge GREATER than its east edge (179 and
+    -179), and the file's longitudes run on past 180 (179.0 ... 181.0): SEEN on 25 December 2026, for hours of
+    ERA5. ``wrap_lons`` writes such a file the other way, with longitudes between -180 and 180 in rising
+    order, which was NOT seen: the engine reads either.
 
 Nothing here touches Copernicus, and no key is read.
 
@@ -177,7 +181,10 @@ def write_nc(path, hours, lats, lons, variables, units="seconds since 1970-01-01
 class Fake(object):
     pause = 0
     waits = (0,)
+    wrap_lons = False                                            # see the top of this file
     dois = {}                                                    # {dataset: the DOI its record gives}; else a made-up one
+    licence_ids = ("cc-by",)                                     # the licences the catalogue's record names
+    late = {}                                                    # {kind of variable ("accum", ...): its first hour}
 
     def __init__(self, ends="2025-12-31", licences=("cc-by", "terms-of-use-cds"), limit=121000.0, statuses=None,
                  drop_hours=(), cost_known=True, prelim_from=None, drop_names=(), never_names=(), units=None):
@@ -193,7 +200,7 @@ class Fake(object):
     def collection(self, dataset_id):
         end = self.ends if "monthly" not in dataset_id else self.ends[:8] + "01"
         return {"title": "Made-up " + dataset_id, "sci:doi": self.dois.get(dataset_id, "10.0000/made.up"),
-                "links": [{"rel": "license", "id": "cc-by"}, {"rel": "self", "href": "x"}],
+                "links": [{"rel": "license", "id": i} for i in self.licence_ids] + [{"rel": "self", "href": "x"}],
                 "extent": {"temporal": {"interval": [["1940-01-01T00:00:00+00:00", end + "T00:00:00+00:00"]]}}}
 
     def inputs_of(self, dataset_id):
@@ -254,6 +261,8 @@ class Fake(object):
             names = [n for n in names if n not in E.LAND_MONTHLY_ALONE]
 
         north, west, south, east = inputs["area"]
+        if east < west:
+            east += 360.0                                        # across the 180th meridian
         per = 2 if all(waves) else (10 if land else 4)
         lats = [north - i / float(per) for i in range(int(round((north - south) * per)) + 1)]
         lons = [west + i / float(per) for i in range(int(round((east - west) * per)) + 1)]
@@ -292,13 +301,21 @@ class Fake(object):
             else:
                 key = "one" if land else ("accum" if param in AMOUNTS else "max" if param in HIGHEST else "instant")
                 stamps = hours
-                values = (running_total if (land and param in AMOUNTS) else truth)(param, hours, lats, lons)
+                if self.late.get(key) is not None:               # a kind of variable that begins later than the others
+                    stamps = [h for h in hours if h >= self.late[key]]
+                values = (running_total if (land and param in AMOUNTS) else truth)(param, stamps, lats, lons)
             streams.setdefault(key, (stamps, []))[1].append((short, param, values))
 
         def one_file(target, stamps, variables):
             # A file of one month carries a single mark and a file of hours one for every time (both SEEN). A
             # file of several months was not seen: here it gets one for every time, and the engine reads either.
-            write_nc(target, stamps, lats, lons, variables, prelim_from=self.prelim_from,
+            file_lons, file_vars = lons, variables
+            if self.wrap_lons:
+                wrapped = [((v + 180.0) % 360.0) - 180.0 for v in lons]
+                order = sorted(range(len(lons)), key=lambda i: wrapped[i])
+                file_lons = [wrapped[i] for i in order]
+                file_vars = [(n, q, np.asarray(a)[:, :, order]) for n, q, a in variables]
+            write_nc(target, stamps, lats, file_lons, file_vars, prelim_from=self.prelim_from,
                      expver_per_time=not monthly or len(stamps) != 1)
             if self.units:
                 ds = netCDF4.Dataset(target, "a")

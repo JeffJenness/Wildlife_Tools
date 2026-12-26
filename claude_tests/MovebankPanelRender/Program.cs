@@ -24,6 +24,12 @@
 //
 //   dotnet build WildlifeTools -c Release        (ArcGIS Pro closed)
 //   dotnet run --project claude_tests/MovebankPanelRender -- <output folder>
+//
+// With --offline NOTHING is asked of Movebank: only the checks that need no
+// answer from it are run (how a record's DOI is read). Use this by default;
+// the live run is for a change to the window itself, and only at Jeff's word.
+//
+//   dotnet run --project claude_tests/MovebankPanelRender -- --offline
 
 using System;
 using System.IO;
@@ -46,6 +52,7 @@ internal static class Program
 
     private static int Main(string[] args)
     {
+        if (args.Contains("--offline")) return Offline();
         string outDir = args.Length > 0 ? args[0] : Directory.GetCurrentDirectory();
         Directory.CreateDirectory(outDir);
         int rc = 1;
@@ -58,6 +65,45 @@ internal static class Program
         t.Start();
         t.Join();
         return rc;
+    }
+
+    /// <summary>The checks that ask nothing of Movebank.</summary>
+    private static int Offline()
+    {
+        string dll = FindDll();
+        if (dll == null || !File.Exists(dll))
+        {
+            Console.WriteLine("Built add-in DLL not found: " + dll);
+            return 1;
+        }
+        AssemblyLoadContext.Default.Resolving += (ctx, name) =>
+        {
+            string hit = Directory.EnumerateFiles(ProBin, name.Name + ".dll", SearchOption.AllDirectories).FirstOrDefault();
+            return hit == null ? null : ctx.LoadFromAssemblyPath(hit);
+        };
+        Assembly asm = Assembly.LoadFrom(dll);
+        MethodInfo bare = asm.GetType("WildlifeTools.OnlineData.Movebank.MovebankClient", true).GetMethod("BareDoi", Any);
+        if (bare == null)
+        {
+            Console.WriteLine("FAIL  MovebankClient.BareDoi is not in the built add-in (build it first)");
+            return 1;
+        }
+        const string doi = "10.5441/001/1.abc123";
+        var cases = new (string given, string want)[]
+        {
+            ("doi:" + doi, doi), ("https://doi.org/" + doi, doi), ("http://dx.doi.org/" + doi + ".", doi), (doi, doi),
+            ("", ""), (null, ""),
+        };
+        int failed = 0;
+        foreach (var (given, want) in cases)
+        {
+            string got = (string)bare.Invoke(null, new object[] { given });
+            bool ok = got == want;
+            if (!ok) failed++;
+            Console.WriteLine((ok ? "ok    " : "FAIL  ") + "a record's DOI written as \"" + given + "\" is read as \"" + got + "\"");
+        }
+        Console.WriteLine(failed == 0 ? "ALL OK (offline: nothing was asked of Movebank)" : failed + " FAILED");
+        return failed == 0 ? 0 : 1;
     }
 
     private static string FindDll()

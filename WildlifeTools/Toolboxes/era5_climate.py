@@ -114,8 +114,10 @@ import os
 import shutil
 import socket
 import tempfile
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -132,6 +134,15 @@ FILL = -9999.0
 DEFAULT_MAX_GB = 5.0
 DEFAULT_WAIT_MINUTES = 120           # the longest one request is waited for
 LONG_WAIT_MINUTES = 15               # a run expected to wait longer than this is warned of (Jeff, 5 December 2026)
+# A failure that may pass (Copernicus busy or out of service, a dropped connection, no answer in time) no longer
+# ends a run whose request is already with Copernicus (Jeff, 25 December 2026; independent review). The QUESTIONS
+# about such a request go on being asked; the SENDING of a request is never repeated; nothing goes on after
+# Copernicus says it is limiting requests (429).
+QUESTION_TIMEOUT = 20                # seconds a question about a request may take before it counts as unanswered
+GIVE_UP_AFTER = 600.0                # seconds of unanswered questions after which the run stops (Jeff: ten minutes)
+TROUBLE_WAITS = (5, 10, 15, 20, 30)  # seconds before an unanswered question is asked again; the last is repeated
+FETCH_TRIES = 3                      # times the file of a finished request is downloaded before the run gives up
+FETCH_WAITS = (5, 15)                # seconds before the second and the third download
 MADE_WITH = "Wildlife and Forestry Tools for ArcGIS Pro: ERA5 Climate Data"
 
 WGS84_A = 6378137.0
@@ -146,11 +157,15 @@ Cancelled = G.Cancelled
 
 
 class Era5Error(Exception):
-    """A failure the user can act on; shown without a traceback."""
+    """A failure the user can act on; shown without a traceback. ``passing`` marks a failure that may be over
+    in a moment (Copernicus busy or out of service, a dropped connection, no answer in time); ``cause`` is the
+    failure in a few words, without advice, for a message that says what the tool does about it."""
 
-    def __init__(self, message, status=0):
+    def __init__(self, message, status=0, passing=False, cause=None):
         Exception.__init__(self, message)
         self.status = status
+        self.passing = bool(passing)
+        self.cause = cause or str(message)
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +243,30 @@ def accessed_words(day):
     """A date of access as Copernicus's own examples write one: 05-Dec-2026. (Not strftime: its month names
     follow the locale of the machine.)"""
     return "{:02d}-{}-{}".format(day.day, _MONTH_3[day.month - 1], day.year)
+
+
+# The licence this tool has wording for, by the id Copernicus's catalogue gives it (seen for all six datasets on
+# 4 December 2026). While the catalogue names this licence and no other, the file, the citation line and the
+# metadata say CC-BY 4.0; when it names another, or none, they name the dataset's page instead and the run says
+# so. Until 2026-12-25 the words were fixed whatever the catalogue said (independent review).
+LICENCE_ID = "cc-by"
+LICENCE_NAME = "CC-BY 4.0"
+LICENCE_LINK = "https://creativecommons.org/licenses/by/4.0/"
+
+
+def licence_of(facts):
+    """(known, pages, odd) for the datasets of a run (``facts`` is the run's {kind: {"id", "title", "licences"}}).
+    ``known`` is True when the catalogue names the licence cc-by, and nothing else, for every one of them;
+    ``pages`` are the datasets' pages; ``odd`` is [(title, the ids the catalogue gave)] for the others."""
+    pages, odd = [], []
+    for f in facts.values():
+        page = "{}/datasets/{}".format(SITE, f.get("id"))
+        if page not in pages:
+            pages.append(page)
+        ids = [str(i) for i in (f.get("licences") or [])]
+        if ids != [LICENCE_ID]:
+            odd.append((f.get("title") or f.get("id"), ids))
+    return not odd, pages, odd
 
 
 def citation_lines(facts, day):
@@ -1268,16 +1307,215 @@ class Window(object):
     def south(self):
         return self.lat_edges()[-1]
 
+    def crosses_180(self):
+        """True when the cells run on past the 180th meridian: the east end is at a longitude of 180 or more."""
+        return self.k_west + self.cols - 1 >= 180 * self.per or self.k_west < -180 * self.per
+
     def area(self):
-        """The rectangle to ask Copernicus for: the outermost cell centers, as north, west, south, east."""
+        """The rectangle to ask Copernicus for: the outermost cell centers, as north, west, south, east. Each
+        longitude is given between -180 and 180. Cells that run on past the 180th meridian are therefore asked
+        for with a west edge GREATER than the east edge (179 and -179): the form in which Copernicus was seen
+        to take such a rectangle on 25 December 2026, answering with one file whose longitudes run on past 180
+        (179.0, 179.25 ... 181.0)."""
         lat, lon = self.lat_centers(), self.lon_centers()
-        return [lat[0], lon[0], lat[-1], lon[-1]]
+        return [lat[0], _in_range(lon[0]), lat[-1], _in_range(lon[-1])]
+
+    def columns_of(self, lats, lons, tolerance=1e-4):
+        """For each column of these cells, the column of a file (its ``lats`` and ``lons``) that lies on the
+        same meridian: the same longitude, or 360 degrees from it. None when the file is not on these cells. A
+        file read by ``read_fields`` has its longitudes between -180 and 180 and in rising order, so the
+        columns of cells that run on past the 180th meridian are found in another order than the cells'."""
+        mine_lat = self.lat_centers()
+        if len(lats) != len(mine_lat) or len(lons) != self.cols:
+            return None
+        if not all(abs(float(a) - b) <= tolerance for a, b in zip(lats, mine_lat)):
+            return None
+        whole, where = 360 * self.per, {}
+        for i, lon in enumerate(lons):
+            k = float(lon) * self.per
+            if abs(k - round(k)) > tolerance * self.per:
+                return None                                  # not on a cell center at all
+            where.setdefault(int(round(k)) % whole, []).append(i)
+        order = []
+        for i in range(self.cols):
+            hit = where.get((self.k_west + i) % whole)
+            if not hit or len(hit) != 1:
+                return None
+            order.append(hit[0])
+        return order
 
     def same_cells(self, lats, lons, tolerance=1e-4):
-        mine_lat, mine_lon = self.lat_centers(), self.lon_centers()
-        return (len(lats) == len(mine_lat) and len(lons) == len(mine_lon)
-                and all(abs(float(a) - b) <= tolerance for a, b in zip(lats, mine_lat))
-                and all(abs(float(a) - b) <= tolerance for a, b in zip(lons, mine_lon)))
+        """True when a file's cells are these cells, in this order (a longitude may be 360 degrees off)."""
+        return self.columns_of(lats, lons, tolerance) == list(range(self.cols))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """For the requests that carry the key. Python follows a redirect by itself and sends the same headers
+    to the new address, so an answer that pointed elsewhere would have carried the key to another computer
+    (independent review, 2026-12-25; Copernicus was never seen to answer so). With this, such an answer is
+    an error, and the key goes to the address the tool was given and to no other."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_KEYED = urllib.request.build_opener(_NoRedirect)
+
+
+def _wrap(lon):
+    """A longitude brought between -180 (included) and 180 (not included)."""
+    return ((float(lon) + 180.0) % 360.0) - 180.0
+
+
+def _in_range(lon):
+    """A cell center as it is put in a request: itself when it lies between -180 and 180, else wrapped."""
+    return lon if -180.0 <= lon < 180.0 else round(_wrap(lon), 9)
+
+
+def _placed(west, east):
+    """A stretch of longitude with numbers past 180 degrees, as the tool writes it: its west edge between -180
+    and 180 and its east edge running on past 180 (170 to 190, also when it was given as -190 to -170). A
+    stretch that would then end past 360 (it begins east of Greenwich and ends east of Greenwich again, as
+    160 to 460) is written a whole turn lower, from below -180 (-200 to 100), so that no longitude of a file
+    is past 360 degrees either way."""
+    west, east = float(west), float(east)
+    if not -180.0 <= west < 180.0:
+        turn = math.floor((west + 180.0) / 360.0) * 360.0
+        west, east = west - turn, east - turn
+    if east > 360.0:
+        west, east = west - 360.0, east - 360.0
+    return west, east
+
+
+BAD_BOX = ("The study area's rectangle needs a west edge that is not greater than its east edge, longitudes from "
+           "-360 to 360, a width of no more than 360 degrees, and a south edge that is not greater than its north "
+           "edge, both from -90 to 90. A rectangle across the 180th meridian is given with an east edge past 180 "
+           "(170 and 190) or a west edge below -180 (-190 and -170).")
+
+
+# A coordinate this close past 180 degrees of longitude, or 90 of latitude, is the edge itself, moved by the
+# rounding of a feature class: a polygon drawn from 178 to 180 comes from ArcGIS with the extent
+# 180.0000000000001, and was refused as crossing the meridian (and, once such areas were taken across it, said to
+# lie on both sides of it) until 2026-12-25 (independent review). A millionth of a degree is 0.1 m at most.
+EDGE_SNAP = 1e-6
+
+
+def _snapped(value, limit):
+    """A coordinate that lies past ``limit`` or -``limit`` by EDGE_SNAP at most, brought back onto it."""
+    value = float(value)
+    if limit < value <= limit + EDGE_SNAP:
+        return float(limit)
+    if -limit - EDGE_SNAP <= value < -limit:
+        return -float(limit)
+    return value
+
+
+def _wrapped_spans(spans):
+    """Stretches of longitude brought between -180 and 180. One that runs on past 180 degrees (or begins below
+    -180) becomes two, one on each side of the 180th meridian; one that is 360 degrees wide or more is the
+    whole circle."""
+    out = []
+    for a, b in spans:
+        a, b = min(float(a), float(b)), max(float(a), float(b))
+        if b - a >= 360.0:
+            return [(-180.0, 180.0)]
+        if not -180.0 <= a <= 180.0:
+            turn = math.floor((a + 180.0) / 360.0) * 360.0
+            a, b = a - turn, b - turn
+        if b <= 180.0:
+            out.append((a, b))
+        else:
+            out += [(a, 180.0), (-180.0, b - 360.0)]
+    return out
+
+
+def longitude_band(spans, any_width=False):
+    """The band of longitude that holds stretches of longitude (west, east): (west, east, across, plain, other).
+
+    ``plain`` is the band from the least longitude to the greatest, between -180 and 180. The stretches lie
+    ACROSS the 180th meridian when the widest empty gap between them is not the one at 180 degrees: the band
+    that leaves that gap out is narrower than the plain one, and runs on past 180 (west 179.6, east 181.2 for
+    two points at 179.6 E and 178.8 W, whose plain band, 178.8 W to 179.6 E, goes round the whole globe). That
+    band is taken (``across`` True) when the gap is 180 degrees wide or more, so that everything fits in half
+    the globe only across the meridian; with ``any_width`` (ONE connected shape, such as a rectangle drawn on a
+    map of the Pacific) whenever it is the narrower. Otherwise the plain band is taken and ``other`` is the
+    narrower band across the meridian, if there is one, for a message that offers it."""
+    merged = []
+    for a, b in sorted(_wrapped_spans(spans)):
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    plain = (merged[0][0], merged[-1][1])
+    if len(merged) < 2:
+        return plain[0], plain[1], False, plain, None
+    usual = merged[0][0] + 360.0 - merged[-1][1]             # the gap across 180 degrees
+    k = max(range(1, len(merged)), key=lambda i: merged[i][0] - merged[i - 1][1])
+    widest = merged[k][0] - merged[k - 1][1]
+    band = (merged[k][0], merged[k - 1][1] + 360.0)
+    if widest > usual and (any_width or widest >= 180.0):
+        return band[0], band[1], True, plain, None
+    return plain[0], plain[1], False, plain, (band if widest > usual else None)
+
+
+def lies_across_180(spans):
+    """True when stretches of longitude (west, east) lie on both sides of the 180th meridian and fit within
+    half the globe only when taken across it (``longitude_band``). Two points at 179.6 E and 178.8 W are 1.6
+    degrees apart across the meridian; their plain rectangle, from 178.8 W to 179.6 E, is a band round the
+    whole globe, which the tool asked Copernicus for without a word until 2026-12-25 (independent review).
+    Features spread round the globe (no gap of 180 degrees) are not across it: their rectangle is the plain
+    one, as before."""
+    return longitude_band(spans)[2]
+
+
+def _num(value):
+    """A number of degrees for a message: three decimals at most, no zeros at its end (181.2, -170, 0)."""
+    text = "{:.3f}".format(float(value)).rstrip("0").rstrip(".")
+    return "0" if text in ("-0", "") else text
+
+
+def _lon_words(lon):
+    """181.2 -> '181.2 (178.8 W)': a longitude past 180 degrees, and the meridian it is."""
+    lon = float(lon)
+    if -180.0 <= lon <= 180.0:
+        return _num(lon)
+    w = _wrap(lon)
+    return "{} ({} {})".format(_num(lon), _num(abs(w)), "W" if w < 0 else "E")
+
+
+def _lon_spans(g, projected=False):
+    """The stretches of longitude (west, east) of a geometry on WGS 84: of each point, and of each part of a
+    polyline or polygon. A shape drawn on a projected map of the Pacific comes from ArcGIS as one part whose
+    vertices jump from one side of 180 degrees to the other, or with longitudes past 180 (``projected``): each
+    of its short sides then covers the shorter way between its two ends. A shape drawn in degrees is taken as
+    ArcGIS takes it, from its least longitude to its greatest. (The rule of weather_stations._lon_spans.)"""
+    def wrap(x):
+        return x if -180.0 <= x <= 180.0 else ((x + 180.0) % 360.0) - 180.0
+
+    try:
+        if g.type == "point":
+            p = g.firstPoint
+            return [(wrap(p.X), wrap(p.X))]
+        if g.type == "multipoint":
+            return [(wrap(p.X), wrap(p.X)) for p in g if p is not None]
+        out = []
+        for part in g:
+            xs = [p.X for p in part if p is not None]
+            if not xs:
+                continue
+            if projected and (max(xs) - min(xs) > 180.0 or min(xs) < -180.0 or max(xs) > 180.0):
+                ws = [wrap(x) for x in xs]
+                for x1, x2 in zip(ws, ws[1:] or ws):
+                    lo, hi = min(x1, x2), max(x1, x2)
+                    out += [(lo, hi)] if hi - lo <= 180.0 else [(hi, 180.0), (-180.0, lo)]
+            else:
+                out.append((min(xs), max(xs)))
+        if out:
+            return out
+    except Exception:                                            # noqa: BLE001
+        pass
+    e = g.extent
+    return [(e.XMin, e.XMax)]
 
 
 def window_for_box(dataset, box, margin=1, per=None):
@@ -1287,22 +1525,51 @@ def window_for_box(dataset, box, margin=1, per=None):
         raise Era5Error("The dataset must be one of: {}.".format(", ".join(DATASETS)))
     per = int(per or SETS[dataset]["per_degree"])
     west, south, east, north = [float(v) for v in box]
-    if not (-180.0 <= west <= east <= 180.0 and -90.0 <= south <= north <= 90.0):
-        raise Era5Error("The study area must lie between 180 degrees west and 180 degrees east. A study area "
-                        "that crosses the 180th meridian cannot be asked for in one run yet: run the part on "
-                        "each side of it separately.")
+    if not (-360.0 <= west <= east <= 360.0 and east - west <= 360.0 and -90.0 <= south <= north <= 90.0):
+        raise Era5Error(BAD_BOX)
+    # A rectangle may run across the 180th meridian (Jeff, 25 December 2026): its east edge is then past 180
+    # (170 to 190), or its west edge below -180 (-190 to -170, the same rectangle). The west edge is brought
+    # between -180 and 180, and the cells run on past 180 to the east, as the longitudes of Copernicus's own
+    # file do (_placed, which also keeps every longitude within 360 degrees).
+    west, east = _placed(west, east)
     tiny = 1e-9                                              # a box that ends ON a cell edge takes no cell beyond it
     k0 = int(math.floor(west * per + 0.5 + tiny)) - margin
     k1 = int(math.ceil(east * per + 0.5 - tiny)) - 1 + margin
     j0 = int(math.floor(south * per + 0.5 + tiny)) - margin
     j1 = int(math.ceil(north * per + 0.5 - tiny)) - 1 + margin
-    k0, k1 = max(k0, -180 * per), min(k1, 180 * per - 1)
+    own_east = k1 - margin                                   # the east-most column that holds a part of the box
+    within = west >= -180.0 and east <= 180.0
+    if within:
+        k0, k1 = max(k0, -180 * per), min(k1, 180 * per - 1)    # a rectangle that ends at the meridian stops there
+    elif k1 - k0 + 1 >= 360 * per:
+        k0, k1 = -180 * per, 180 * per - 1                   # the whole circle: every cell once, from 180 W
     j0, j1 = max(j0, -90 * per), min(j1, 90 * per)
     if k1 < k0:
         k1 = k0
     if j1 < j0:
         j1 = j0
-    return Window(dataset, k0, j1, k1 - k0 + 1, j1 - j0 + 1, per)
+    window = Window(dataset, k0, j1, k1 - k0 + 1, j1 - j0 + 1, per)
+    # The cells centered ON the meridian hold the last half cell before it (179.875 to 180 for cells of a
+    # quarter degree) and are the west-most column of the grid, at 180 W. A rectangle that reaches into that
+    # half cell from the west therefore has a strip that no cell of its window holds: ``cut_east`` is where the
+    # window's cells end, and the run says so (``meridian_cut_words``). Until 2026-12-25 it did not (independent
+    # review).
+    window.cut_east = (180 * per - 0.5) / per if (within and own_east > k1) else None
+    return window
+
+
+def meridian_cut_words(window, box, what="cells"):
+    """The warning for a study area that reaches into the last half cell before the 180th meridian from the
+    west, or None: the cells that hold that strip are centered on the meridian and are not in the file."""
+    edge = getattr(window, "cut_east", None)
+    if edge is None:
+        return None
+    west, east = float(box[0]), float(box[2])
+    return ("The study area reaches to {} degrees east, into the last half cell before the 180th meridian. The "
+            "{} that hold the strip from {} to 180 degrees are centered on the meridian itself; the file stops "
+            "at the meridian and does not hold them. To have them, give a rectangle as the study area with an "
+            "east edge past 180 (west {}, east {}, say): the longitudes of the file then run on past 180.".format(
+                _num(east), what, _num(edge), _num(west), _num(180.0 + 2.0 * window.cell)))
 
 
 def _zone_term(lat_degrees):
@@ -1436,6 +1703,8 @@ def offset_for(box):
     """The whole hours that the local standard time of the study area's middle is ahead of UTC, from its
     longitude alone (15 degrees to the hour): no country's clock, no daylight saving."""
     middle = (float(box[0]) + float(box[2])) / 2.0
+    if not -180.0 <= middle <= 180.0:
+        middle = _wrap(middle)                               # a study area across the 180th meridian
     return int(max(-12, min(14, math.floor(middle / 15.0 + 0.5))))
 
 
@@ -1461,9 +1730,34 @@ def stored_key():
     except Exception:                                            # noqa: BLE001
         got = None
     if got and (got[1] or "").strip():
-        return got[1].strip()
-    key = (os.environ.get(KEY_ENV) or "").strip()
-    return key or None
+        key, where = got[1].strip(), None
+    else:
+        key, where = (os.environ.get(KEY_ENV) or "").strip(), KEY_ENV
+    if not key:
+        return None
+    if not could_be_key(key):
+        raise Era5Error(bad_key_words(where))
+    return key
+
+
+def could_be_key(text):
+    """False for text that cannot be a key at all: shorter than 8 or longer than 200 characters, or with a
+    space, a line break or a character outside printable ASCII in it. The rule of the window's
+    CopernicusAccount.CouldBeKey. Such text is never put into a request: a line break in it made Python's own
+    HTTP code refuse the header with an error that QUOTED THE WHOLE TEXT, which then went into the tool's
+    messages and into the error report that asks to be e-mailed (independent review, 2026-12-25)."""
+    t = text if isinstance(text, str) else ""
+    return 8 <= len(t) <= 200 and all(32 < ord(c) < 127 for c in t)
+
+
+def bad_key_words(where=None):
+    """What is said of a saved key that cannot be a key. It names where the key is kept and no part of it."""
+    return ("The Copernicus key saved on this computer ({}) cannot be a key: it is shorter than 8 or longer than "
+            "200 characters, or it holds a space, a line break or another character that a key cannot hold. "
+            "Nothing was sent to Copernicus. Save the key again in the ERA5 Climate Data window, on the tab "
+            "Copernicus account{}.".format(
+                "in the environment variable " + where if where else "in Windows Credential Manager",
+                ", or correct the environment variable" if where else ""))
 
 
 NO_KEY = ("No Copernicus key is saved on this computer. ERA5 needs a free account of the Copernicus Climate "
@@ -1513,6 +1807,11 @@ class Service(object):
     pause = 1.0                          # seconds between two requests of a run
     retry_pause = 2.0                    # seconds before a question that failed is asked again (then longer)
     waits = (3, 5, 8, 10, 15, 20, 30)    # seconds between questions about a job; the last is repeated
+    question_timeout = QUESTION_TIMEOUT  # what a question about a request in the queue may take
+    give_up_after = GIVE_UP_AFTER        # how long such questions go on being asked while none is answered
+    trouble_waits = TROUBLE_WAITS
+    fetch_tries = FETCH_TRIES
+    fetch_waits = FETCH_WAITS
 
     def __init__(self, key=None, base=API, timeout=100):
         self.key, self.base, self.timeout = key, base.rstrip("/"), timeout
@@ -1521,9 +1820,13 @@ class Service(object):
     def _scrub(self, text):
         return str(text).replace(self.key, "<key>") if self.key else str(text)
 
-    def _call(self, method, path, body=None, with_key=True, dataset_id=None, tries=3):
+    def _call(self, method, path, body=None, with_key=True, dataset_id=None, tries=3, timeout=None):
         if with_key and not self.key:
             raise Era5Error(NO_KEY)
+        if with_key and not could_be_key(self.key):
+            raise Era5Error("The Copernicus key given cannot be a key: it is shorter than 8 or longer than 200 "
+                            "characters, or it holds a space, a line break or another character that a key "
+                            "cannot hold. Nothing was sent to Copernicus.")
         headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
         data = None
         if body is not None:
@@ -1537,13 +1840,25 @@ class Service(object):
         for attempt in range(n):
             req = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                opened = (_KEYED.open if with_key else urllib.request.urlopen)(req, timeout=timeout or self.timeout)
+                with opened as resp:
                     text = resp.read().decode("utf-8", "replace")
                 try:
                     return json.loads(text or "null")
                 except ValueError:
-                    last = Era5Error("Copernicus returned something that is not the expected data.")
+                    last = Era5Error("Copernicus returned something that is not the expected data.", 0, True,
+                                     "it sent something that is not the expected data")
             except urllib.error.HTTPError as e:
+                if with_key and 300 <= e.code < 400:
+                    try:
+                        where = urllib.parse.urlsplit(str(e.headers.get("Location") or "")).netloc
+                    except Exception:                            # noqa: BLE001
+                        where = ""
+                    raise Era5Error(self._scrub(
+                        "Copernicus answered a request that carries your key by pointing to another address{}. "
+                        "The tool sends the key to Copernicus's own address only, so it did not follow, and "
+                        "nothing was sent there. Try again later; if it goes on, please report it.".format(
+                            " ({})".format(where) if where else "")), e.code)
                 try:
                     text = e.read().decode("utf-8", "replace")
                 except Exception:                                # noqa: BLE001
@@ -1552,19 +1867,23 @@ class Service(object):
                     answer = json.loads(text)
                 except ValueError:
                     answer = text
-                last = Era5Error(self._scrub(explain(e.code, answer, dataset_id)), e.code)
+                last = Era5Error(self._scrub(explain(e.code, answer, dataset_id)), e.code, e.code >= 500,
+                                 "it answered with an error of its own, number {}".format(e.code))
                 if e.code < 500:
                     raise last
             except urllib.error.URLError as e:
                 if isinstance(getattr(e, "reason", None), (TimeoutError, socket.timeout)):
-                    last = Era5Error("Copernicus did not answer in time. Try again.")
+                    last = Era5Error("Copernicus did not answer in time. Try again.", 0, True,
+                                     "it did not answer in time")
                 else:
                     last = Era5Error(self._scrub(
                         "The Copernicus Climate Data Store could not be reached ({}). Check the internet "
                         "connection; in an office, the proxy settings are a question for the IT staff.".format(
-                            getattr(e, "reason", e))))
+                            getattr(e, "reason", e))), 0, True,
+                        self._scrub("it could not be reached: {}".format(getattr(e, "reason", e))))
             except (TimeoutError, OSError, http.client.HTTPException) as e:
-                last = Era5Error(self._scrub("Copernicus did not answer in time ({}). Try again.".format(e)))
+                last = Era5Error(self._scrub("Copernicus did not answer in time ({}). Try again.".format(e)), 0, True,
+                                 self._scrub("it did not answer: {}".format(e)))
             if attempt + 1 < n:
                 time.sleep(self.retry_pause * (1 + 1.5 * attempt))
         raise last
@@ -1613,14 +1932,16 @@ class Service(object):
         return str(job)
 
     def status(self, job):
-        """(status, what Copernicus says of it). Statuses: accepted, running, successful, failed, dismissed."""
-        got = self._call("GET", "/retrieve/v1/jobs/" + job) or {}
+        """(status, what Copernicus says of it). Statuses: accepted, running, successful, failed, dismissed.
+        Asked once, with a short time-out: the run asks again by itself (``_through_trouble``)."""
+        got = self._call("GET", "/retrieve/v1/jobs/" + job, tries=1, timeout=self.question_timeout) or {}
         said = " ".join(str(got.get(k)) for k in ("title", "detail", "message") if got.get(k))
         return str(got.get("status") or ""), said
 
     def results(self, job):
-        """(address of the file, its size in bytes or None)."""
-        got = self._call("GET", "/retrieve/v1/jobs/{}/results".format(job)) or {}
+        """(address of the file, its size in bytes or None). Asked once, as ``status`` is."""
+        got = self._call("GET", "/retrieve/v1/jobs/{}/results".format(job), tries=1,
+                         timeout=self.question_timeout) or {}
         asset = ((got.get("asset") or {}).get("value") or {}) if isinstance(got, dict) else {}
         href = asset.get("href")
         if not href:
@@ -1632,11 +1953,15 @@ class Service(object):
         return str(href), size
 
     def dismiss(self, job):
-        """Takes a request out of Copernicus's queue. Never raises."""
+        """Takes a request out of Copernicus's queue. Never raises. False when Copernicus could not be told (it
+        is out of reach or out of service), so that the request may still be there; else True."""
         try:
-            self._call("DELETE", "/retrieve/v1/jobs/" + job, tries=1)
+            self._call("DELETE", "/retrieve/v1/jobs/" + job, tries=1, timeout=self.question_timeout)
+        except Era5Error as e:
+            return not e.passing
         except Exception:                                        # noqa: BLE001
-            pass
+            return False
+        return True
 
     def fetch(self, href, path, size=None, cancelled=None, progress=None):
         """Downloads the file of a finished request to ``path``. The key is NOT sent: the address is on
@@ -1647,34 +1972,54 @@ class Service(object):
         try:
             resp = urllib.request.urlopen(req, timeout=self.timeout)
         except urllib.error.HTTPError as e:
-            raise Era5Error(self._scrub(explain(e.code, "")), e.code)
+            raise Era5Error(self._scrub(explain(e.code, "")), e.code, e.code >= 500,
+                            "Copernicus's file store answered with an error of its own, number {}".format(e.code))
         except (urllib.error.URLError, TimeoutError, OSError) as e:
-            raise Era5Error(self._scrub("The file Copernicus made could not be downloaded ({}).".format(
-                getattr(e, "reason", e))))
+            why = self._scrub(str(getattr(e, "reason", e)))
+            raise Era5Error("The file Copernicus made could not be downloaded ({}).".format(why), 0, True,
+                            "its file store could not be reached: {}".format(why))
+
+        def local(e):
+            # the computer's own trouble (a full or locked drive) is not Copernicus's, and is not tried again
+            return Era5Error("The file Copernicus sent could not be written to the folder of temporary files, "
+                             "{} ({}). Check the free space on that drive.".format(os.path.dirname(part), e))
+
         got = 0
         try:
             promised = G.promised_length(resp)
-            with open(part, "wb") as f:
+            try:
+                f = open(part, "wb")
+            except OSError as e:
+                raise local(e)
+            with f:
                 while True:
                     if cancelled is not None and cancelled():
                         raise Cancelled()
-                    piece = resp.read(262144)
+                    try:
+                        piece = resp.read(262144)
+                    except (TimeoutError, OSError, http.client.HTTPException) as e:
+                        why = self._scrub(str(e))
+                        raise Era5Error("The download from Copernicus stopped part way ({}). Run again.".format(
+                            why), 0, True, "the download stopped part way: {}".format(why))
                     if not piece:
                         break
-                    f.write(piece)
+                    try:
+                        f.write(piece)
+                    except OSError as e:
+                        raise local(e)
                     got += len(piece)
                     if progress is not None:
                         progress(got, promised or size)
             for want in (promised, size):
                 if want is not None and got != want:
                     raise Era5Error("The download from Copernicus was cut short: {} of {} bytes came. Run "
-                                    "again.".format(n0(got), n0(want)))
-            os.replace(part, path)
+                                    "again.".format(n0(got), n0(want)), 0, True,
+                                    "it was cut short: {} of {} bytes came".format(n0(got), n0(want)))
+            try:
+                os.replace(part, path)
+            except OSError as e:
+                raise local(e)
             return got
-        except (TimeoutError, OSError, http.client.HTTPException) as e:
-            if isinstance(e, Era5Error):
-                raise
-            raise Era5Error(self._scrub("The download from Copernicus stopped part way ({}). Run again.".format(e)))
         finally:
             try:
                 resp.close()
@@ -1742,6 +2087,13 @@ class Ask(object):
         """Two requests that together ask for the same, or None when this one cannot be cut."""
         for name in ("years", "months") + (("days",) if self.kind == KIND_HOURLY else ()):
             seq = getattr(self, name)
+            if name == "days":
+                # Days are cut only when one year and one month are left, and then only the days that the
+                # month HAS are shared out. Until 2026-12-25 the list 01 to 31 was halved as it stood: a
+                # February on a large study area came down to a request for the days 30 and 31, and the run
+                # crashed ("day is out of range for month") after its first download (independent review).
+                last = min(calendar.monthrange(y, m)[1] for y in self.years for m in self.months)
+                seq = [d for d in seq if int(d) <= last]
             if len(seq) > 1:
                 mid = len(seq) // 2
                 return [self.copy(**{name: seq[:mid]}), self.copy(**{name: seq[mid:]})]
@@ -1888,7 +2240,8 @@ def plan_asks(dataset_id, kind, names, months, area, service, allowed=None, days
             raise Era5Error("One day of these values on this study area is more than can be asked for in one "
                             "request. Use a smaller study area, or fewer choices.")
         for p in parts:
-            fit(p)
+            if p.fields() > 0:                                   # never a request for days its month lacks
+                fit(p)
 
     for month_set, years in groups.items():
         # a run of years with a gap in it is asked run by run, so that the requests stay in the order of time
@@ -2055,6 +2408,7 @@ class HourStore(object):
 
         self.t = np.empty(0, dtype="int64")
         self.a = {}
+        self.gaps = {}               # variable number: [its name in the file, the hours it came without]
 
     def feed(self, fields):
         import numpy as np
@@ -2062,11 +2416,31 @@ class HourStore(object):
         if not fields:
             return
         hours = fields[0].hours
-        new = {}
+        ragged = False
         for f in fields:
-            if f.param is None or len(f.hours) != len(hours) or not np.array_equal(f.hours, hours):
+            if f.param is None:
                 raise Era5Error("The variables of a file from Copernicus do not share one set of hours.")
-            new[f.param] = f.data
+            if len(f.hours) != len(hours) or not np.array_equal(f.hours, hours):
+                ragged = True
+        new = {}
+        if not ragged:
+            for f in fields:
+                new[f.param] = f.data
+        else:
+            # Copernicus sends each kind of variable in a file of its own, and the files of one answer need
+            # not hold the same hours. Each variable is laid on all the hours of the answer, with no value
+            # where it has none, so that only the time steps that draw on those hours are empty, and only for
+            # that variable. Until 2026-12-25 the whole run stopped here (independent review, which inferred
+            # from ECMWF's documentation that the amounts of ERA5's first day, 1 January 1940, begin at 07 UTC;
+            # no such file was seen).
+            hours = np.unique(np.concatenate([np.asarray(f.hours, dtype="int64") for f in fields]))
+            for f in fields:
+                a = np.full((len(hours),) + f.data.shape[1:], np.nan, dtype=f.data.dtype)
+                a[np.searchsorted(hours, f.hours)] = f.data
+                new[f.param] = a
+                lacks = np.setdiff1d(hours, f.hours)
+                if len(lacks):
+                    self.gaps.setdefault(f.param, [f.name, set()])[1].update(int(h) for h in lacks)
         if self.a and set(new) != set(self.a):
             raise Era5Error("Two files from Copernicus hold different variables.")
         t = np.concatenate([self.t, hours])
@@ -2074,10 +2448,35 @@ class HourStore(object):
         t = t[order]
         keep = np.ones(len(t), dtype=bool)
         keep[1:] = t[1:] != t[:-1]                               # an hour sent twice is taken once
+        twice = np.nonzero(~keep)[0] if self.gaps else ()
         for p in new:
-            a = new[p] if p not in self.a else np.concatenate([self.a[p], new[p]], axis=0)
-            self.a[p] = a[order][keep]
+            a = (new[p] if p not in self.a else np.concatenate([self.a[p], new[p]], axis=0))[order]
+            for i in twice:                  # ... and where its first copy has no value, the later copy's is taken
+                first = i - 1
+                while not keep[first]:
+                    first -= 1
+                hole = np.isnan(a[first])
+                if hole.any():
+                    a[first] = np.where(hole, a[i], a[first])
+                if p in self.gaps and not np.isnan(a[first]).all():
+                    self.gaps[p][1].discard(int(t[i]))           # it came after all
+            self.a[p] = a[keep]
         self.t = t[keep]
+
+    def gap_words(self):
+        """One sentence for each variable that came without some of the hours the others came with."""
+        out = []
+        for _param, (name, hours) in sorted(self.gaps.items()):
+            if not hours:
+                continue
+            first, last = hour_time(min(hours)), hour_time(max(hours))
+            out.append("Copernicus sent the variable {} without {} that it sent other variables for ({}). The "
+                       "time steps that draw on {} hold no value for what is worked out from it.".format(
+                           name, "one hour" if len(hours) == 1 else "{} hours".format(n0(len(hours))),
+                           "{:%Y-%m-%d %H}:00 UTC".format(first) if len(hours) == 1
+                           else "between {:%Y-%m-%d %H}:00 and {:%Y-%m-%d %H}:00 UTC".format(first, last),
+                           "that hour" if len(hours) == 1 else "those hours"))
+        return out
 
     def last(self):
         return int(self.t[-1]) if len(self.t) else None
@@ -2140,6 +2539,28 @@ def time_note(time_step, offset, by_longitude=False, of_days=False):
             "{}. The variable time_bnds holds the span of each step.".format(clock))
 
 
+def bounds_note(time_step, offset, of_days=False):
+    """What the pairs of time_bnds are. They are on the same clock as the variable time, which for a daily
+    file is the days' clock and not UTC; and in an hourly file they are the hour of the stamp, which is not
+    the hour an amount fell in. Until 2026-12-25 the file did not say either (independent review)."""
+    if time_step == STEP_HOURLY:
+        return ("Each pair is the hour of the time step and the hour after it, in UTC. A value AT the hour "
+                "belongs to the first of the two. An amount (precipitation, say) and a highest or lowest value "
+                "are those of the hour that ENDS at the first of the two, as in Copernicus's own files: for them "
+                "the step covers the hour BEFORE the pair.")
+    if time_step == STEP_MONTHLY:
+        return ("Each pair is the first day of the month and the first day of the next month, in UTC."
+                + (" The days of the mean of the days' highest and lowest temperature run on the clock {}: see "
+                   "the comment of the variable time.".format(offset_words(offset)) if of_days and offset else ""))
+    if not offset:
+        return "Each pair is midnight of the day's date and midnight of the next date, in UTC."
+    return ("Each pair is midnight of the day's date and midnight of the next date ON THE CLOCK OF THE DAYS ({0}), "
+            "as the variable time is: the numbers are dates of that clock, not moments of UTC. In UTC every day "
+            "begins and ends {1} {2} than its pair says.".format(
+                offset_words(offset), "one hour" if abs(int(offset)) == 1 else "{} hours".format(abs(int(offset))),
+                "later" if offset < 0 else "earlier"))
+
+
 def _time_value(time_step, when):
     if time_step == STEP_HOURLY:
         return float(hour_number(when))
@@ -2174,6 +2595,7 @@ def _create(path, window, variables, time_step, chunks, attributes, offset, note
     tb.units = units
     tb.calendar = "standard"
     tb.long_name = "start of each time step, and start of the next"
+    tb.comment = bounds_note(time_step, offset, of_days)
 
     lat_e, lon_e = window.lat_edges(), window.lon_edges()
     la = ds.createVariable("lat", "f8", ("lat",))
@@ -2248,13 +2670,89 @@ def _sleep(seconds, cancelled):
         time.sleep(min(0.5, left))
 
 
-def _wait(service, job, ask, cancelled, tell, max_wait_minutes):
-    """Follows a request until Copernicus has finished it. ``tell(status, seconds)`` is called at each look."""
+def _in_thread(work, cancelled):
+    """Runs ``work()`` on a thread of its own and waits for it, looking for a cancel four times a second. A
+    cancel does not wait for the answer: the thread is left to end by itself (a question to Copernicus has a
+    time-out, and the thread touches nothing of ArcGIS). Only QUESTIONS are asked this way, never the sending
+    of a request: a question left unanswered changes nothing at Copernicus."""
+    box = {}
+
+    def run():
+        try:
+            box["value"] = work()
+        except BaseException as e:                               # noqa: BLE001
+            box["error"] = e
+
+    worker = threading.Thread(target=run, name="era5-question")
+    worker.daemon = True
+    worker.start()
+    while True:
+        worker.join(0.25)
+        if not worker.is_alive():
+            break
+        if cancelled():
+            raise Cancelled()
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+def _through_trouble(question, service, cancelled, what, failing=None, back=None):
+    """Asks Copernicus a QUESTION about a request that it already has (how the request stands, where its file
+    is) and returns the answer. A failure that may pass (``Era5Error.passing``: Copernicus busy or out of
+    service, a dropped connection, no answer in time) does not end the run: the question is asked again, at
+    growing intervals, for as long as ``service.give_up_after`` seconds counted from the first question that
+    failed, and a cancel is seen within a second all the while. Any other failure is raised at once; so is a
+    429, which says Copernicus is limiting requests, and after which nothing more is asked. ``failing(error,
+    count, seconds to the next question, seconds left, new)`` is called twice a second while a question waits
+    to be asked again (``new`` on the first call for each failure); ``back(seconds, count)`` when Copernicus
+    answers again. ``what`` names the request for the message of a run that gives up."""
+    limit = float(getattr(service, "give_up_after", GIVE_UP_AFTER))
+    pauses = list(getattr(service, "trouble_waits", TROUBLE_WAITS)) or [5]
+    first, count = None, 0
+    while True:
+        try:
+            got = _in_thread(question, cancelled)
+        except Era5Error as e:
+            if not getattr(e, "passing", False):
+                raise
+            now = time.time()
+            if first is None:
+                first = now
+            count += 1
+            if now - first >= limit:
+                raise Era5Error(
+                    "The questions to Copernicus about {} have failed for {} (the last time: {}), so the run "
+                    "stops here.".format(
+                        what, span(now - first), getattr(e, "cause", e)), getattr(e, "status", 0), True,
+                    getattr(e, "cause", None))
+            end = now + max(0.0, min(pauses[min(count - 1, len(pauses) - 1)], limit - (now - first)))
+            new = True
+            while True:
+                if cancelled():
+                    raise Cancelled()
+                at = time.time()
+                if failing is not None:
+                    failing(e, count, max(0.0, end - at), max(0.0, first + limit - at), new)
+                new = False
+                if at >= end:
+                    break
+                time.sleep(min(0.5, end - at))
+            continue
+        if first is not None and back is not None:
+            back(time.time() - first, count)
+        return got
+
+
+def _wait(service, job, ask, cancelled, tell, max_wait_minutes, failing=None, back=None):
+    """Follows a request until Copernicus has finished it. ``tell(status, seconds)`` is called at each look.
+    A question that Copernicus does not answer is asked again (``_through_trouble``)."""
     began = time.time()
     waits = list(getattr(service, "waits", (3, 5, 8, 10, 15, 20, 30)))
     k = 0
     while True:
-        status, said = service.status(job)
+        status, said = _through_trouble(lambda: service.status(job), service, cancelled,
+                                        "the request for " + ask.words(), failing, back)
         waited = time.time() - began
         tell(status, waited)
         if status == "successful":
@@ -2264,10 +2762,15 @@ def _wait(service, job, ask, cancelled, tell, max_wait_minutes):
                 ask.words(), status, " " + said if said else ""))
         if waited > max_wait_minutes * 60.0:
             raise Era5Error("Copernicus had not finished the request for {} after {}. Its queue is long right "
-                            "now: run again later. The request was taken out of the queue.".format(
-                                ask.words(), span(waited)))
+                            "now: run again later.".format(ask.words(), span(waited)))
         _sleep(waits[min(k, len(waits) - 1)], cancelled)
         k += 1
+
+
+NOT_REMOVED = ("The request could not be taken out of Copernicus's queue, because Copernicus could not be "
+               "reached. It may still be waiting there, or be made with nobody to collect it. To remove it, sign "
+               "in at " + SITE + " and delete it from the list of your requests.")
+REMOVED = "The request was taken out of Copernicus's queue."
 
 
 def output_bytes(steps, window, variables):
@@ -2340,7 +2843,8 @@ class Piece(object):
         for a in self.asks[self.asked:]:
             if a.kind == KIND_HOURLY:
                 y, m, d = a.first()
-                if hour_number(datetime.datetime(y, m, int(d))) <= s.last_hour + self.tail:
+                d = min(int(d), calendar.monthrange(y, m)[1])    # (a day the month lacks cannot stop the run)
+                if hour_number(datetime.datetime(y, m, d)) <= s.last_hour + self.tail:
                     return True
             elif (a.years[0], a.months[0]) <= (s.start.year, s.start.month):
                 return True
@@ -2419,7 +2923,7 @@ class Piece(object):
 def build(out_nc, box, dataset=SET_ERA5, time_step=STEP_DAILY, elements=None, date_from=None, date_to=None,
           day_offset=None, max_gb=DEFAULT_MAX_GB, max_wait_minutes=DEFAULT_WAIT_MINUTES, service=None,
           say=None, warn=None, step=None, cancelled=None, area_words=None, today=None, work_folder=None,
-          plan_only=False, units=None, overwrite=True):
+          plan_only=False, units=None, overwrite=True, layer_callers=None):
     """Fetches the values and writes the netCDF file. ``box`` is the study area's rectangle (west, south,
     east, north, in degrees). Returns a dict that describes what was written.
 
@@ -2430,7 +2934,11 @@ def build(out_nc, box, dataset=SET_ERA5, time_step=STEP_DAILY, elements=None, da
 
     With ``plan_only`` nothing is downloaded and nothing is written: the run stops when it knows what it
     would ask of Copernicus, and returns that (time steps, cells, requests, size, expected wait). A plan
-    needs no key and no output file."""
+    needs no key and no output file.
+
+    A file of the output's name that is already there is replaced only when the new file is whole
+    (``prism_climate.put_in_place``); until then nothing is done to it. ``layer_callers(path)`` gives what
+    names the layers that show a file and what removes them (``prism_climate.layer_callers``)."""
     import numpy as np
 
     say = say or (lambda text: None)
@@ -2478,6 +2986,21 @@ def build(out_nc, box, dataset=SET_ERA5, time_step=STEP_DAILY, elements=None, da
         if not plan_only and os.path.exists(p.path) and not overwrite:
             raise Era5Error("The ocean waves are written to a file of their own, {}, and that file exists. Give "
                             "the output file another name, or move that file away.".format(p.path))
+    if not plan_only:
+        # A file that is to be replaced and is open in a program is said BEFORE anything is asked of Copernicus.
+        # Layers that the run can take out of the map at its end do not stop it; anything else does.
+        for p in pieces:
+            if not (p.path and P.in_use(p.path)):
+                continue
+            holders, release = layer_callers(p.path) if layer_callers else ((lambda: []), None)
+            showing = holders()
+            if not showing or release is None:
+                raise Era5Error(P.held_words(p.path, showing, "asked of Copernicus"))
+            say("{} is shown by {} ({}). When the new file is whole, the run removes {}, puts the new file in "
+                "the earlier one's place and adds the new file's layers. Until then the earlier file and its "
+                "layers are as they were.".format(
+                    p.path, "one layer" if len(showing) == 1 else "{} layers".format(n0(len(showing))),
+                    "; ".join(showing), "it" if len(showing) == 1 else "them"))
     offset = offset_for(box) if day_offset is None else int(day_offset)
     if not -12 <= offset <= 14:
         raise Era5Error("The days' clock must be between 12 hours behind UTC and 14 hours ahead of it.")
@@ -2623,6 +3146,10 @@ def build(out_nc, box, dataset=SET_ERA5, time_step=STEP_DAILY, elements=None, da
              "area would shorten it{}.".format(
                  wait_words(expected), "the one request" if len(asks) == 1 else "the {} requests".format(n0(len(asks))),
                  "" if plan_only else "; the run can be cancelled at any time, and nothing is then written"))
+    for p in pieces:
+        cut = meridian_cut_words(p.window, box, "cells" if p.grid == GRID_MAIN else "cells of the ocean waves")
+        if cut:
+            warn(cut)
     if time_step == STEP_DAILY:
         say("The days run from midnight to midnight of the clock {}.".format(offset_words(offset)))
     elif time_step == STEP_MONTHLY:
@@ -2684,15 +3211,25 @@ def build(out_nc, box, dataset=SET_ERA5, time_step=STEP_DAILY, elements=None, da
     # The two closing sentences are the ones Copernicus asks for where its data have been changed (its page
     # "How to acknowledge and cite a Climate Data Store (CDS) catalogue entry and the data published as part
     # of it", read 4 December 2026).
-    citation = ("Copernicus Climate Change Service, Climate Data Store: {}. Downloaded {}. Licence: CC-BY 4.0. "
+    licence_known, licence_pages, licence_odd = licence_of(facts)
+    for title, ids in licence_odd:
+        warn("Copernicus's catalogue names {} for {}, and this tool has wording only for the licence {}. The file "
+             "and its metadata therefore name the dataset's page for the licence: read it there before you pass "
+             "the data on.".format(
+                 "no licence" if not ids else "the licence {}".format(", ".join(ids)) if len(ids) == 1
+                 else "the licences {}".format(", ".join(ids)), title, LICENCE_NAME))
+    licence_words = LICENCE_NAME if licence_known else "see the dataset's page at Copernicus ({})".format(
+        "; ".join(licence_pages))
+    citation = ("Copernicus Climate Change Service, Climate Data Store: {}. Downloaded {}. Licence: {}. "
                 "The values were changed by this tool: time steps were worked out from the hourly or monthly "
                 "values of the source{}. Contains modified Copernicus Climate Change Service information {}. "
                 "Neither the European Commission nor ECMWF is responsible for any use that may be made of the "
                 "Copernicus information or data it contains.".format(
-                    source, run_date, ", and units were changed to common ones"
+                    source, run_date, licence_words, ", and units were changed to common ones"
                     if unit_choice == UNITS_COMMON and any(v.common for v in variables) else "", today.year))
     cite_lines = citation_lines(facts, today)
-    common.update({"citation": citation, "run_date": run_date, "facts": facts, "cite_lines": cite_lines})
+    common.update({"citation": citation, "run_date": run_date, "facts": facts, "cite_lines": cite_lines,
+                   "licence_known": licence_known, "licence_pages": licence_pages})
     totals = {"downloaded_bytes": 0, "waited": 0.0, "requests": 0, "expected_done": 0.0, "waited_done": 0.0}
     job = [None]
     told_units = set()
@@ -2713,22 +3250,70 @@ def build(out_nc, box, dataset=SET_ERA5, time_step=STEP_DAILY, elements=None, da
         step(base, lead_words + ": sending...")
         if totals["requests"]:
             _sleep(getattr(service, "pause", 0), cancelled)
-        job[0] = service.submit(ask.dataset_id, ask.inputs())
+        try:
+            job[0] = service.submit(ask.dataset_id, ask.inputs())
+        except Era5Error as e:
+            if not getattr(e, "passing", False):
+                raise
+            # The sending of a request is NEVER repeated: a second one would wait in the queue beside the first.
+            raise Era5Error(
+                "{} This happened while the request for {} was being sent, so it is not known whether Copernicus "
+                "took it. The tool never sends a request a second time. Before you run again, sign in at {} and "
+                "look at the list of your requests: if this one is there, delete it or let it finish.".format(
+                    e, ask.words(), SITE), e.status, True, e.cause)
         totals["requests"] += 1
+        at = [base]                                              # where the progress bar stands
 
         def tell(status, waited):
             words = {"accepted": "waiting in Copernicus's queue", "running": "Copernicus is making the file",
                      "successful": "ready"}.get(status, status or "waiting")
             # the bar creeps toward four fifths of the request's share and never claims more than it knows
-            step(base + share * 0.8 * (1.0 - math.exp(-1.6 * waited / max(20.0, waits[i]))),
-                 "{}: {} ({}); {} left in all".format(lead_words, words, span(waited), left_words(i, waited)))
+            at[0] = base + share * 0.8 * (1.0 - math.exp(-1.6 * waited / max(20.0, waits[i])))
+            step(at[0], "{}: {} ({}); {} left in all".format(lead_words, words, span(waited), left_words(i, waited)))
 
-        waited = _wait(service, job[0], ask, cancelled, tell, max_wait_minutes)
+        def failing(e, count, next_in, left, new):
+            # Copernicus did not answer a question about a request it already has: said once in the messages,
+            # and on the progress line twice a second, with the time left before the run gives up
+            if new and count == 1:
+                warn("A question to Copernicus about the request for {} failed: {}. The request itself is "
+                     "still with Copernicus, and it is not sent a second time. The tool goes on asking, every few "
+                     "seconds, for up to {}; the progress line shows how much of that time is left. If "
+                     "Copernicus has not answered by then, the run stops. You can cancel the run at any "
+                     "time.".format(ask.words(), getattr(e, "cause", e),
+                                    span(getattr(service, "give_up_after", GIVE_UP_AFTER))))
+            step(at[0], "{}: Copernicus is not answering; asking again in {}; the run stops in {} unless it "
+                        "answers".format(lead_words, clock_words(next_in), clock_words(left)))
+
+        def back(seconds, count):
+            say("Copernicus is answering again, {} after the first question that failed. The run goes "
+                "on.".format(span(seconds)))
+
+        waited = _wait(service, job[0], ask, cancelled, tell, max_wait_minutes, failing, back)
         totals["waited"] += waited
-        href, size_said = service.results(job[0])
+        href, size_said = _through_trouble(lambda: service.results(job[0]), service, cancelled,
+                                           "the request for " + ask.words(), failing, back)
         path = os.path.join(work, "request_{:04d}".format(totals["requests"]))
         step(base + share * 0.85, lead_words + ": downloading...")
-        totals["downloaded_bytes"] += service.fetch(href, path, size_said, cancelled)
+        # A download that is cut short, or that the file store does not answer, is made again: the file of a
+        # finished request stays where it is, so this asks nothing new of Copernicus's queue.
+        tries = max(1, int(getattr(service, "fetch_tries", FETCH_TRIES)))
+        pauses = list(getattr(service, "fetch_waits", FETCH_WAITS)) or [5]
+        for attempt in range(1, tries + 1):
+            try:
+                totals["downloaded_bytes"] += service.fetch(href, path, size_said, cancelled)
+                break
+            except Era5Error as e:
+                if not getattr(e, "passing", False):
+                    raise
+                if attempt == tries:
+                    raise Era5Error("The file Copernicus made for {} could not be downloaded in {}: {}. Run again "
+                                    "later.".format(ask.words(), "one try" if tries == 1 else "{} tries".format(tries),
+                                                    e.cause), e.status, True, e.cause)
+                warn("The download of Copernicus's file for {} failed: {}. It is downloaded again (try {} of "
+                     "{}).".format(ask.words(), e.cause, attempt + 1, tries))
+                step(base + share * 0.85, "{}: downloading again (try {} of {})...".format(
+                    lead_words, attempt + 1, tries))
+                _sleep(pauses[min(attempt - 1, len(pauses) - 1)], cancelled)
         job[0] = None
         try:
             fields = read_fields(path)
@@ -2741,9 +3326,15 @@ def build(out_nc, box, dataset=SET_ERA5, time_step=STEP_DAILY, elements=None, da
         fields = [f for f in fields if f.param in ask.params]
         p = ask.piece
         for f in fields:
-            if not p.window.same_cells(f.lats, f.lons):
+            order = p.window.columns_of(f.lats, f.lons)
+            if order is None:
                 raise Era5Error("The file Copernicus sent for {} is not on the cells that were asked "
                                 "for.".format(ask.words()))
+            if order != list(range(len(order))):
+                # cells that run on past the 180th meridian: the file's columns, read from 180 W eastward, are
+                # put in the cells' order, west to east across the meridian
+                f.data = np.ascontiguousarray(f.data[:, :, order])
+            f.lons = np.array(p.window.lon_centers())
             known = SEEN_UNITS.get(f.param)
             if known and f.units and str(f.units) != known and f.param not in told_units:
                 told_units.add(f.param)
@@ -2770,7 +3361,8 @@ def build(out_nc, box, dataset=SET_ERA5, time_step=STEP_DAILY, elements=None, da
                 # the citations Copernicus asks for, in its own wording (one line of text: some readers of
                 # netCDF attributes stop at a line break), then its site
                 "references": " ".join(cite_lines + [SITE]),
-                "license": "CC-BY 4.0 (https://creativecommons.org/licenses/by/4.0/)",
+                "license": "{} ({})".format(LICENCE_NAME, LICENCE_LINK) if licence_known else
+                           "See the dataset's page at Copernicus: {}".format("; ".join(licence_pages)),
                 "history": "{}: written by the ERA5 Climate Data tool of Wildlife and Forestry Tools for ArcGIS "
                            "Pro".format(run_date),
                 "made_with": MADE_WITH,
@@ -2836,9 +3428,13 @@ def build(out_nc, box, dataset=SET_ERA5, time_step=STEP_DAILY, elements=None, da
                 p.ds.setncattr("preliminary_values", preliminary_words(f["preliminary"], len(steps)))
             files.append(f)
             p.close()
-        for p in pieces:                                         # only now, when every file is whole
-            os.replace(p.part, p.path)
-    except BaseException:
+        for p, f in zip(pieces, files):                          # only now, when every file is whole
+            # the earlier file of the name is replaced in one step; layers that show it are taken out of the
+            # map first; if it still cannot be replaced, the new file is kept beside it (prism_climate)
+            release = layer_callers(p.path)[1] if layer_callers else None
+            f["asked"] = p.path
+            f["path"], f["removed_layers"] = P.put_in_place(p.part, p.path, release)
+    except BaseException as e:
         for p in pieces:
             try:
                 p.close()
@@ -2846,7 +3442,11 @@ def build(out_nc, box, dataset=SET_ERA5, time_step=STEP_DAILY, elements=None, da
                 pass
             _remove(p.part)
         if job[0] is not None:
-            service.dismiss(job[0])                              # a request nobody will collect leaves the queue
+            # a request nobody will collect leaves the queue; when Copernicus cannot be told, the run says so
+            gone = service.dismiss(job[0]) is not False
+            if isinstance(e, Era5Error):
+                raise Era5Error("{} {}".format(e, REMOVED if gone else NOT_REMOVED), e.status, e.passing, e.cause)
+            (say if gone else warn)(REMOVED if gone else NOT_REMOVED)
         raise
     finally:
         if own_work:
@@ -2858,8 +3458,8 @@ def build(out_nc, box, dataset=SET_ERA5, time_step=STEP_DAILY, elements=None, da
             r = P.value_range(p.seen[v.code])
             if r:
                 f["ranges"][v.code] = r
-        P.write_statistics(p.path, f["ranges"])
-        f["bytes"] = os.path.getsize(p.path)
+        P.write_statistics(f["path"], f["ranges"])
+        f["bytes"] = os.path.getsize(f["path"])
         f["requests"] = totals["requests"]
         f["downloaded_bytes"], f["waited"] = totals["downloaded_bytes"], totals["waited"]
     out = whole(files)
@@ -2867,6 +3467,9 @@ def build(out_nc, box, dataset=SET_ERA5, time_step=STEP_DAILY, elements=None, da
     out["ranges"] = dict((c, r) for f in files for c, r in f["ranges"].items())
     out["missing"] = [s.label for s in steps if any(s.label in f["missing"] for f in files)]
     out["preliminary"] = [s.label for s in steps if any(s.label in f["preliminary"] for f in files)]
+    out["hours_lacking"] = [w for p in pieces for w in p.store.gap_words()]
+    for w in out["hours_lacking"]:
+        warn(w)
     if out["missing"]:
         m = out["missing"]
         warn("{} of the {} time steps {} no values, because Copernicus sent no values for a part of {}: {}{}.".format(
@@ -2888,12 +3491,62 @@ def build(out_nc, box, dataset=SET_ERA5, time_step=STEP_DAILY, elements=None, da
 # ---------------------------------------------------------------------------
 #  the run, in ArcGIS Pro
 # ---------------------------------------------------------------------------
-def study_area_box(layer=None, extent=None):
-    """The rectangle (west, south, east, north) on WGS 84 that holds a layer's features (points, polylines or
-    polygons; its selection and definition query are honored) or an extent."""
+def clock_words(seconds):
+    """A wait still to come, for the progress line: '45 s', '8 min 40 s'."""
+    s = int(math.ceil(max(0.0, float(seconds))))
+    return "{} s".format(s) if s < 60 else "{} min {:02d} s".format(s // 60, s % 60)
+
+
+def _degrees_box(extent, sr, notes):
+    """The rectangle of an extent whose numbers are degrees (no coordinate system, or a geographic one). Its
+    longitudes may run across the 180th meridian: an east edge past 180, or a west edge below -180. The
+    rectangle is given back with its west edge between -180 and 180 and its east edge past 180 where it
+    crosses. Where the coordinate system is not WGS 84, its corners are projected (clip_tools.project_geometry,
+    as every datum change here is)."""
     import arcpy
     import clip_tools
 
+    wgs84 = arcpy.SpatialReference(4326)
+    x0, y0, x1, y1 = float(extent.XMin), float(extent.YMin), float(extent.XMax), float(extent.YMax)
+    a0, a1 = (x0, x1) if (x0 == 180.0 and x1 == 180.0) else _placed(x0, x1)
+    turn = x0 - a0
+    west, south, east, north = a0, y0, a1, y1
+    if sr is not None and sr.factoryCode != 4326:
+        # the four corners, each projected as a point: a point cannot be torn in two at the 180th meridian, as
+        # the side of a polygon that lies ON it can. A corner's new longitude is the one nearest its old one.
+        def moved(lon, lat):
+            p = clip_tools.project_geometry(arcpy.PointGeometry(arcpy.Point(_wrap(lon), lat), sr), wgs84).firstPoint
+            return lon + _wrap(p.X - _wrap(lon)), p.Y
+
+        try:
+            corners = [moved(a0, y0), moved(a0, y1), moved(a1, y0), moved(a1, y1)]
+            west, east = min(corners[0][0], corners[1][0]), max(corners[2][0], corners[3][0])
+            south, north = min(c[1] for c in corners), max(c[1] for c in corners)
+        except Exception:                                        # noqa: BLE001
+            pass                                                 # the numbers as they are
+    if east > 180.0 or west < -180.0:
+        notes.append("The rectangle lies across the 180th meridian: it runs from {} to {} degrees of longitude{}. "
+                     "The longitudes of the file run on past 180 in the same way, as those of Copernicus's own "
+                     "files do.".format(_lon_words(west), _lon_words(east),
+                                        "" if turn == 0.0 else " (it was given as {} to {})".format(
+                                            _num(x0), _num(x1))))
+    return (west, south, east, north)
+
+
+def study_area_box(layer=None, extent=None, notes=None):
+    """The rectangle (west, south, east, north) on WGS 84 that holds a layer's features (points, polylines or
+    polygons; its selection and definition query are honored) or an extent.
+
+    A study area on both sides of the 180th meridian is taken ACROSS it (Jeff, 25 December 2026): the west
+    edge is then between -180 and 180 and the east edge is past 180 (179.6 and 181.2). A layer whose features
+    fit in half the globe only that way gets that rectangle by itself, and the run says so, with the numbers
+    for the band the other way round (``notes``, a list, receives what the run is to say). A rectangle typed in
+    degrees is taken as typed: 170 to 190, or -190 to -170, is across the meridian; -170 to 170 is the band
+    through the Greenwich meridian."""
+    import arcpy
+    import clip_tools
+
+    notes = notes if notes is not None else []
     wgs84 = arcpy.SpatialReference(4326)
     geoms = []
     if layer is not None:
@@ -2905,12 +3558,15 @@ def study_area_box(layer=None, extent=None):
             raise Era5Error("The study area has no features to use.")
     elif extent is not None:
         sr = getattr(extent, "spatialReference", None)
-        if sr is None or getattr(sr, "name", "") in ("", "Unknown"):
-            if not (-180 <= extent.XMin <= 180 and -180 <= extent.XMax <= 180
-                    and -90 <= extent.YMin <= 90 and -90 <= extent.YMax <= 90):
-                raise Era5Error("The rectangle has no coordinate system and its numbers are not degrees of "
-                                "longitude and latitude.")
-            sr = wgs84
+        known = sr is not None and getattr(sr, "name", "") not in ("", "Unknown")
+        if not known or getattr(sr, "type", "") != "Projected":
+            # numbers that are degrees: the rectangle is what was given, also across the 180th meridian
+            if not (-360 <= extent.XMin <= extent.XMax <= 360 and extent.XMax - extent.XMin <= 360
+                    and -90 <= extent.YMin <= extent.YMax <= 90):
+                raise Era5Error(BAD_BOX if known else
+                                "The rectangle has no coordinate system and its numbers are not degrees of "
+                                "longitude and latitude. " + BAD_BOX)
+            return _degrees_box(extent, sr if known else None, notes)
         geoms.append(arcpy.Polygon(arcpy.Array([
             arcpy.Point(extent.XMin, extent.YMin), arcpy.Point(extent.XMin, extent.YMax),
             arcpy.Point(extent.XMax, extent.YMax), arcpy.Point(extent.XMax, extent.YMin),
@@ -2918,17 +3574,20 @@ def study_area_box(layer=None, extent=None):
     else:
         raise Era5Error("Give a study area: a layer, or a rectangle.")
 
-    xs, ys = [], []
+    xs, ys, spans = [], [], []
     for g in geoms:
         sr = g.spatialReference
+        projected = sr is not None and getattr(sr, "type", "") == "Projected"
         try:
             # straighten true curves, and add vertices along long straight edges so that they stay in
             # place when the shape is unprojected
             if g.type in ("polygon", "polyline"):
                 ext = g.extent
                 size = max(ext.width, ext.height) / 200.0
-                projected = sr is not None and getattr(sr, "type", "") == "Projected"
-                if size > 0 and (getattr(g, "hasCurves", False) or (projected and g.pointCount < 400)):
+                # EVERY projected shape, whatever its number of vertices. Until 2026-12-25 one with 400 vertices or more was
+                # taken to have short sides and left as it was: a polygon 400 km wide in UTM with 603 vertices and one
+                # straight north side lost a strip of 0.007 degrees along that side (independent review).
+                if size > 0 and (getattr(g, "hasCurves", False) or projected):
                     import wildlife_geom as _wg
                     g = _wg.densify_curves(g, size)
         except Exception:                                        # noqa: BLE001
@@ -2938,10 +3597,32 @@ def study_area_box(layer=None, extent=None):
         if g is None or g.pointCount == 0:
             continue
         e = g.extent
-        xs += [e.XMin, e.XMax]
-        ys += [e.YMin, e.YMax]
+        xs += [_snapped(e.XMin, 180.0), _snapped(e.XMax, 180.0)]
+        ys += [_snapped(e.YMin, 90.0), _snapped(e.YMax, 90.0)]
+        spans += [(_snapped(a, 180.0), _snapped(b, 180.0)) for a, b in _lon_spans(g, projected)]
     if not xs:
         raise Era5Error("The study area has no features to use.")
+    # one rectangle drawn on a projected map is one connected shape: it is across the meridian whenever that is
+    # its narrower band. The features of a layer are, when they fit in half the globe only that way.
+    west, east, across, plain, other = longitude_band(spans, any_width=layer is None)
+    if across:
+        west, east = _placed(west, east)
+        notes.append(
+            "The study area lies on both sides of the 180th meridian, so its rectangle is taken across that "
+            "meridian: from {} to {} degrees of longitude, {} degrees wide. The longitudes of the file run on "
+            "past 180 in the same way, as those of Copernicus's own files do. For the band the other way round, "
+            "through the Greenwich meridian ({} degrees wide), give a rectangle as the study area instead: west "
+            "{}, east {}.".format(_lon_words(west), _lon_words(east), _num(east - west),
+                                  _num(plain[1] - plain[0]), _num(plain[0]), _num(plain[1])))
+        return (west, min(ys), east, max(ys))
+    if other is not None:
+        notes.append(
+            "The study area lies on both sides of the 180th meridian and is spread over more than half the "
+            "globe. Its rectangle runs from {} to {} degrees of longitude, through the Greenwich meridian ({} "
+            "degrees wide). A band across the 180th meridian would hold it in {} degrees: to ask for that band, "
+            "give a rectangle as the study area instead: west {}, east {}.".format(
+                _num(min(xs)), _num(max(xs)), _num(max(xs) - min(xs)),
+                _num(other[1] - other[0]), _num(other[0]), _num(other[1])))
     return (min(xs), min(ys), max(xs), max(ys))
 
 
@@ -2965,7 +3646,9 @@ def run(out_nc, **kwargs):
                 pass
 
 
-def _run(out_nc, study_area=None, extent=None, messages=None, **choices):
+def _run(out_nc, study_area=None, extent=None, messages=None, maps=None, own_layers=None, **choices):
+    """``own_layers(path)`` gives the names of the layers that this session's earlier runs made from a file
+    (the toolbox keeps them): in a script they are what holds a file open that the run is to replace."""
     import arcpy
 
     def say(text):
@@ -2990,10 +3673,19 @@ def _run(out_nc, study_area=None, extent=None, messages=None, **choices):
             return False
 
     if out_nc or not choices.get("plan_only"):
-        why = P.check_output(out_nc)
+        why = P.check_output(out_nc) or P.may_replace(out_nc)
         if why:
             raise Era5Error(why)
-    box = study_area_box(study_area, extent)
+    notes = []
+    box = study_area_box(study_area, extent, notes)
+    for text in notes:
+        say(text)
+
+    def callers(path):
+        names = own_layers(path) if callable(own_layers) else own_layers
+        return P.layer_callers(path, maps, names)
+
+    choices.setdefault("layer_callers", callers)
     if "overwrite" not in choices:
         # the waves' file of a run is one of its outputs: it is replaced only where ArcGIS may replace outputs
         try:
@@ -3008,6 +3700,12 @@ def _run(out_nc, study_area=None, extent=None, messages=None, **choices):
                 size_words(out["bytes_before_compression"])))
         return out
     for f in out["files"]:
+        said, warned = P.replaced_notes(f)
+        for text in said:
+            say(text)
+        for text in warned:
+            warn(text)
+    for f in out["files"]:
         say("Wrote {}: {} for {} ({} to {}) on {} by {} cells, {}.".format(
             f["path"], ", ".join(f["variables"]),
             "one time step" if f["periods"] == 1 else "{} time steps".format(n0(f["periods"])),
@@ -3021,6 +3719,24 @@ def _run(out_nc, study_area=None, extent=None, messages=None, **choices):
     for f in out["files"]:
         stamp_metadata(f, messages)
     return out
+
+
+def range_number(value):
+    """A number for the sentence on a variable's range: two decimals, as before, for a number of 1 or more;
+    three significant digits for a smaller one. Until 2026-12-25 every number had two decimals, so the range
+    of a small quantity in the units of the source (precipitation in meters, say) read "0.00 to 0.00"
+    (independent review)."""
+    x = float(value)
+    if x != x or x in (float("inf"), float("-inf")):
+        return str(x)
+    a = abs(x)
+    if a >= 1.0:
+        return "{:,.2f}".format(x)
+    if a == 0.0:
+        return "0"
+    digits = min(15, 2 - int(math.floor(math.log10(a))))
+    text = "{:.{}f}".format(x, digits).rstrip("0").rstrip(".")
+    return "0" if text in ("-0", "") else text
 
 
 def metadata_parts(out):
@@ -3053,8 +3769,8 @@ def metadata_parts(out):
             G.html_text("no units (a ratio)" if v.units_in(unit_choice) == "1" else v.units_in(unit_choice)),
             G.html_text(changed + " " if changed else ""),
             G.html_text((out.get("notes") or {}).get(code, v.note)),
-            "" if not r else G.html_text(" In this file its values run from {:,.2f} to {:,.2f}.".format(
-                r["min"], r["max"]))))
+            "" if not r else G.html_text(" In this file its values run from {} to {}.".format(
+                range_number(r["min"]), range_number(r["max"])))))
     description = (
         "<p>" + G.html_text(
             "Values of the {} reanalysis of the European Centre for Medium-Range Weather Forecasts, fetched "
@@ -3098,10 +3814,15 @@ def metadata_parts(out):
         "summary": summary,
         "description": description,
         "credits": " ".join([out["citation"]] + cites),
-        "accessConstraints": "<p>" + G.html_text(
-            "The data are given out under the licence CC-BY 4.0: they may be used for any purpose when the "
-            "source is credited and changes are indicated. ")
-        + G.html_link("https://creativecommons.org/licenses/by/4.0/") + "</p>",
+        "accessConstraints": ("<p>" + G.html_text(
+            "The data are given out under the licence {}: they may be used for any purpose when the "
+            "source is credited and changes are indicated. ".format(LICENCE_NAME))
+            + G.html_link(LICENCE_LINK) + "</p>") if out.get("licence_known", True) else (
+            "<p>" + G.html_text(
+                "The licence of these data is the one named on the dataset's page at Copernicus. When this file "
+                "was made, Copernicus's catalogue did not name the licence {}, the one this tool has wording "
+                "for: read the licence there before you pass the data on. ".format(LICENCE_NAME))
+            + " ".join(G.html_link(p) for p in (out.get("licence_pages") or [SITE])) + "</p>"),
     }
 
 

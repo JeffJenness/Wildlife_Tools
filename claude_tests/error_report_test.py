@@ -108,6 +108,26 @@ except KeyError:
     none_text = E.build_report("A tool")
 check("report: a tool without parameters says so", "    (none)" in none_text.splitlines(), none_text)
 
+# a hidden parameter (an email address, a password) is one the user did not want shown: the report is printed in
+# the messages and may be mailed (independent review of the burn severity tools, 2026-12-25)
+real_hidden = arcpy.Parameter(displayName="Email", name="bundle_email", datatype="GPStringHidden",
+                              parameterType="Optional", direction="Input")
+real_hidden.value = "maria@example.org"
+real_empty = arcpy.Parameter(displayName="Email", name="other_email", datatype="GPStringHidden",
+                             parameterType="Optional", direction="Input")
+real_plain = arcpy.Parameter(displayName="Name", name="fire_name", datatype="GPString",
+                             parameterType="Optional", direction="Input")
+real_plain.value = "Woodbury"
+try:
+    raise KeyError("x")
+except KeyError:
+    hidden_text = E.build_report("A tool", [real_hidden, real_empty, real_plain])
+check("report: a hidden parameter's value is NOT written: only that it had one",
+      "maria@example.org" not in hidden_text and "    bundle_email = (hidden)" in hidden_text.splitlines(), hidden_text)
+check("report: a hidden parameter with no value, and a plain one, are listed as before",
+      "    other_email = None" in hidden_text.splitlines() and "    fire_name = Woodbury" in hidden_text.splitlines(),
+      hidden_text)
+
 # an error that ArcGIS's own tools reported is quoted as well
 try:
     arcpy.management.GetCount(r"C:\no_such_folder_for_the_test\nothing.shp")

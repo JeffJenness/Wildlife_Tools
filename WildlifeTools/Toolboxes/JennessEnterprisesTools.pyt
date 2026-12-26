@@ -153,6 +153,23 @@ def _extent_arg(param):
         or param.valueAsText
 
 
+def _wide_rectangle_warning(param):
+    """Warn, on a rectangle parameter of an online-data tool, that it is
+    more than 180 degrees of longitude wide. ArcGIS puts a rectangle's
+    lesser longitude first, so one typed across 180 degrees (170 to
+    -170) arrives as -170 to 170: see
+    gbif_occurrences.wide_rectangle_words. An error on the parameter is
+    left as it is."""
+    try:
+        if not param.valueAsText or param.hasError():
+            return
+        words = gbif_occurrences.wide_rectangle_words(_extent_arg(param))
+        if words:
+            param.setWarningMessage(words)
+    except Exception:
+        pass
+
+
 def _scripting_hint(messages, tool_name):
     """Print the exact lines needed to run this tool from a script or the Python
     window. An add-in Python toolbox is not on arcpy's path automatically, and
@@ -1127,6 +1144,75 @@ def _writeback_saved_output(P, name):
         pass
 
 
+# ---- an output named as another dataset in its folder (every tool) -------------
+# A dBASE table NAME.dbf is also the attribute file of a shapefile NAME.shp. An
+# output TABLE named as a shapefile that is in the folder makes ArcGIS delete
+# the whole shapefile before the tool's code starts; an output SHAPEFILE named
+# as a table that stands on its own in the folder makes ArcGIS delete the table
+# and then fail. Jeff's rule (25 December 2026): EVERY tool that writes a table
+# or a shapefile to a folder refuses such a name, in its dialog and again at
+# the start of the run. Done here once, for every tool of the toolbox, so that
+# a new tool has it without a line of its own: Toolbox.__init__ wraps each
+# tool's updateMessages and execute (_guard_output_names).
+#   - the DIALOG's error is what saves the shapefile: it stops the run before
+#     ArcGIS deletes an output that is there;
+#   - only parameters the user fills in are asked (an output whose name a tool
+#     works out itself is asked by that tool's engine);
+#   - a path with a model's variable in it is left to the running tool.
+def _output_name_clashes(parameters, running=False):
+    """[(parameter, sentence)] for the output tables and feature classes whose
+    names would destroy a dataset in their folder."""
+    found = []
+    for p in parameters or []:
+        try:
+            if p.direction != "Output" or p.parameterType == "Derived":
+                continue
+            given = p.valueAsText
+            if not given or ";" in given:
+                continue
+            if not running and mahalanobis.has_model_variable(given):
+                continue
+            why = mahalanobis.output_name_clash(given, p.datatype)
+            if why:
+                found.append((p, why))
+        except Exception:
+            continue
+    return found
+
+
+def _guard_output_names(tool):
+    """Wraps one tool class's updateMessages and execute with the check of
+    ``_output_name_clashes``. Asked once of each class."""
+    if tool.__dict__.get("_names_guarded"):
+        return tool
+    own_messages = getattr(tool, "updateMessages", None)
+    own_execute = getattr(tool, "execute", None)
+
+    def updateMessages(self, parameters):
+        got = own_messages(self, parameters) if own_messages else None
+        for p, why in _output_name_clashes(parameters):
+            try:
+                if not p.hasError():
+                    p.setErrorMessage(why)
+            except Exception:
+                pass
+        return got
+
+    def execute(self, parameters, messages):
+        clashes = _output_name_clashes(parameters, running=True)
+        if clashes:
+            for _p, why in clashes:
+                messages.addErrorMessage(why)
+            raise arcpy.ExecuteError
+        return own_execute(self, parameters, messages)
+
+    tool.updateMessages = updateMessages
+    if own_execute is not None:
+        tool.execute = execute
+    tool._names_guarded = True
+    return tool
+
+
 class Toolbox(object):
     def __init__(self):
         self.label = "Jenness Enterprises Tools"
@@ -1177,6 +1263,9 @@ class Toolbox(object):
                       SummarizePRISMData, NAIPImagery,
                       ERA5ClimateData, SummarizeERA5Data,
                       WeatherStationData, SummarizeWeatherStationData]
+        # every tool refuses an output named as another dataset in its folder
+        for _tool in self.tools:
+            _guard_output_names(_tool)
 
 
 class LoCoHStandard(object):
@@ -19053,6 +19142,7 @@ class GBIFSpeciesOccurrences(object):
         if P["study_area"].valueAsText and P["extent"].valueAsText:
             P["extent"].setErrorMessage(
                 "Give a study area layer or a rectangle, not both.")
+        _wide_rectangle_warning(P["extent"])
         if m != G.METHOD_LOAD and not (
                 (P["taxa"].valueAsText or "").strip()
                 or P["study_area"].valueAsText or P["extent"].valueAsText
@@ -19234,10 +19324,18 @@ class MovebankAnimalTracks(object):
             parameterType="Optional", direction="Input")
         accept.value = False
         accept.category = "A study read with a Movebank account"
+        # the newest input, so the last of the inputs (see above)
+        other = arcpy.Parameter(
+            displayName="Also fetch the dataset's other files (zipped "
+                        "data with no locations, documents, scripts)",
+            name="fetch_other", datatype="GPBoolean",
+            parameterType="Optional", direction="Input")
+        other.value = False
+        other.category = "A published dataset's other files"
         for p in (animals, date_from, date_to, flagged):
             p.category = "Which fixes"
         return [dataset, output, out_points, out_lines, animals, date_from,
-                date_to, flagged, accept, out_doi, out_folder]
+                date_to, flagged, accept, other, out_doi, out_folder]
 
     def isLicensed(self):
         return True
@@ -19253,6 +19351,16 @@ class MovebankAnimalTracks(object):
         for nm in ("out_points", "out_lines"):
             if not P[nm].enabled and P[nm].valueAsText:
                 P[nm].value = None
+        # The acceptance belongs to ONE study's license terms. Left
+        # checked, the box would accept the terms of the next study named,
+        # which nothing has shown (independent review, 2026-12-25). So it
+        # is cleared when the dataset changes -- but only a box that was
+        # set on an earlier pass: a script, or a run opened from the
+        # history, gives the dataset and the acceptance together, and
+        # keeps its acceptance.
+        d, a = P["dataset"], P["accept_terms"]
+        if not d.hasBeenValidated and a.hasBeenValidated and a.value:
+            a.value = False
         try:
             ws = arcpy.env.workspace
             if ws and mahalanobis.is_gdb_workspace(ws) \
@@ -19311,13 +19419,15 @@ class MovebankAnimalTracks(object):
                 date_to=P["date_to"].value,
                 include_flagged=bool(P["include_flagged"].value),
                 accept_terms=bool(P["accept_terms"].value),
+                fetch_other=bool(P["fetch_other"].value),
                 messages=messages)
             P["dataset_doi"].value = r.get("doi") or ""
             P["download_folder"].value = r.get("folder") or ""
         except movebank_tracks.Cancelled:
+            # worded by the kind of dataset: a study is fetched anew at
+            # every run, and files on disk are not fetched at all
             messages.addWarningMessage(
-                "Cancelled. Files already fetched stay in the download "
-                "folder and are not fetched again next time.")
+                movebank_tracks.cancel_words(P["dataset"].valueAsText))
             for o in outs:
                 try:
                     if o and arcpy.Exists(o):
@@ -19486,6 +19596,7 @@ class INaturalistObservations(object):
         if P["study_area"].valueAsText and P["extent"].valueAsText:
             P["extent"].setErrorMessage(
                 "Give a study area layer or a rectangle, not both.")
+        _wide_rectangle_warning(P["extent"])
         if not ((P["taxa"].valueAsText or "").strip()
                 or P["study_area"].valueAsText or P["extent"].valueAsText
                 or (P["place"].valueAsText or "").strip()
@@ -19499,9 +19610,9 @@ class INaturalistObservations(object):
         if gv and N.GRADE_RESEARCH not in gv or len(gv) > 1:
             P["quality_grades"].setWarningMessage(
                 "Observations that are not research grade have an "
-                "identification nobody has confirmed, or lack what is "
-                "needed to check it. The output's qualityGrade field "
-                "tells them apart.")
+                "identification the community has not yet agreed on, or "
+                "lack what is needed to check it. The output's "
+                "qualityGrade field tells them apart.")
         d0, d1 = P["date_from"].value, P["date_to"].value
         if d0 and d1 and d0 > d1:
             P["date_to"].setErrorMessage(
@@ -19641,10 +19752,15 @@ class _BurnSeverityTool(object):
             name="raster_workspace", datatype="DEWorkspace",
             parameterType="Optional", direction="Input")
         raster_ws.category = "Classified rasters"
+        # A HIDDEN string (Jeff, 2026-12-25: "Remove it."): ArcGIS writes a run's
+        # parameters into the outputs' metadata and the geoprocessing history,
+        # and a plain string's value went there in full. A hidden string is
+        # shown as dots in the pane and written as asterisks; execute() still
+        # gets the address, and a script still passes it as plain text.
         email = arcpy.Parameter(
             displayName="Email address for a request of the fires' data "
                         "bundles (empty: no request)",
-            name="bundle_email", datatype="GPString",
+            name="bundle_email", datatype="GPStringHidden",
             parameterType="Optional", direction="Input")
         email.category = "Data bundles, by email"
         images = arcpy.Parameter(
@@ -19699,6 +19815,7 @@ class _BurnSeverityTool(object):
         if P["study_area"].valueAsText and P["extent"].valueAsText:
             P["extent"].setErrorMessage(
                 "Give a study area layer or a rectangle, not both.")
+        _wide_rectangle_warning(P["extent"])
         if not ((P["fire_name"].valueAsText or "").strip()
                 or (P["fire_ids"].valueAsText or "").strip()
                 or P["study_area"].valueAsText or P["extent"].valueAsText
@@ -19713,6 +19830,12 @@ class _BurnSeverityTool(object):
         if v is not None and not (1984 <= int(v) <= this_year + 1):
             P["year_from"].setErrorMessage(
                 "Give a year from 1984 to {}.".format(this_year))
+        elif v is not None and int(v) > this_year:
+            # (next year is let through, and the tool then writes an empty
+            # output without asking the catalog: the dialog says so first)
+            P["year_from"].setWarningMessage(
+                "The year {} is later than this year, so no fire of it can be "
+                "in the catalog yet. The output would be empty.".format(int(v)))
         # a LAST year later than this one is accepted: the tool clamps it
         # and names the years that were not available
         v = P["year_to"].value
@@ -19745,7 +19868,9 @@ class _BurnSeverityTool(object):
         if email:
             if not F.valid_email(email):
                 P["bundle_email"].setErrorMessage(
-                    "That does not look like an email address.")
+                    "That does not look like an email address "
+                    "(name@place.org). The box shows the address as dots: "
+                    "type it again.")
             else:
                 P["bundle_email"].setWarningMessage(
                     "The Burn Severity Portal will be asked to prepare the "
@@ -19957,6 +20082,13 @@ class LoadBurnSeverityBundle(object):
         if v and not mahalanobis.in_gdb_container(v):
             P["out_perimeters"].setErrorMessage(
                 "Put the perimeters in a file geodatabase.")
+        elif v and not mahalanobis.is_gdb_workspace(os.path.dirname(
+                str(v).strip().replace("/", "\\").rstrip("\\"))):
+            # a feature class in a feature dataset takes the dataset's
+            # coordinate system, and the perimeters are written in WGS 84
+            P["out_perimeters"].setErrorMessage(
+                "Put the perimeters directly in the geodatabase, not inside "
+                "a feature dataset.")
         # the summary's columns do not fit a dBASE table; comma-separated
         # text holds them as a geodatabase table does
         v = P["out_summary"].valueAsText
@@ -20005,6 +20137,88 @@ def _file_output_folder():
         return ws if ws and os.path.isdir(ws) else None
     except Exception:
         return None
+
+
+# The layers this session's runs made from a netCDF file, by the file's
+# path: {path in lower case: [layer names]}. In a script (outside ArcGIS
+# Pro) those layers belong to the Python session and keep the file open,
+# and a layer cannot be asked which file it shows, so a later run that is
+# to replace the file is told their names here (prism_climate
+# .layer_callers). The toolbox is loaded once in a session, so this lasts
+# from one run to the next; the engines are loaded again before every run.
+_OWN_NETCDF_LAYERS = {}
+
+
+def _own_netcdf_layers(path, names=None):
+    """The names of the layers made from ``path`` in this session; with
+    ``names``, records them (the layers of the file's newest run)."""
+    try:
+        key = os.path.normcase(os.path.abspath(str(path)))
+    except Exception:
+        return []
+    if names is not None:
+        _OWN_NETCDF_LAYERS[key] = list(names)
+    return list(_OWN_NETCDF_LAYERS.get(key, []))
+
+
+def _output_file_messages(outp, check):
+    """The messages of an "Output netCDF file" box (PRISM Climate Data and
+    ERA5 Climate Data).
+
+    The box is an INPUT of its tool, though it names the file to write
+    (25 December 2026). While it was an output, ArcGIS deleted an existing
+    file of that name before the tool's code ran, so a run that then
+    failed, was refused or was cancelled had destroyed the earlier run's
+    file (independent review). As an input the file is the tool's own to
+    replace, and it replaces it only when the new file is whole. Two
+    things follow, and both are done here: ArcGIS calls a file that is not
+    there yet an error in an input box, which is every new name, so that
+    error is cleared; and ArcGIS no longer applies its own rule about
+    replacing existing datasets, so the tool does (prism_climate
+    .may_replace). ``check`` is the engine's test of the path."""
+    path = outp.valueAsText
+    if not path:
+        return
+    C = prism_climate
+    try:
+        if outp.hasError():
+            outp.clearMessage()
+    except Exception:
+        pass
+    why = check(path) or C.may_replace(path)
+    if why:
+        outp.setErrorMessage(why)
+        return
+    if not os.path.isfile(path):
+        return
+    try:
+        if not C.in_use(path):
+            outp.setWarningMessage(
+                "This file exists. A run replaces it when the new file is "
+                "whole: a run that fails or is cancelled leaves it as it "
+                "is.")
+            return
+        names = C.layer_words(C.layers_showing(path))
+        if names and C.RELEASE_LAYERS:
+            outp.setWarningMessage(
+                "This file exists, and {} it: {}. A run leaves the file "
+                "and {} as they are until the new file is whole. Then it "
+                "takes {} out of the map, replaces the file and adds the "
+                "new file's layers.".format(
+                    "one layer shows" if len(names) == 1
+                    else "{} layers show".format(len(names)),
+                    "; ".join(names),
+                    "the layer" if len(names) == 1 else "the layers",
+                    "it" if len(names) == 1 else "them"))
+        else:
+            outp.setWarningMessage(
+                "This file exists and is open in a program{}, so a run "
+                "could not replace it: the run would stop at its start. "
+                "Close what has the file open, or give another "
+                "name.".format(
+                    "" if not names else " ({})".format("; ".join(names))))
+    except Exception:
+        pass
 
 
 class PRISMClimateData(object):
@@ -20086,9 +20300,15 @@ class PRISMClimateData(object):
         dataset.filter.type = "ValueList"
         dataset.filter.list = list(C.DATASETS)
         dataset.value = C.SET_AN
+        # An INPUT, though it names the file to write: ArcGIS deletes an
+        # existing OUTPUT dataset before execute() runs, and so destroyed
+        # the earlier file of a run that then failed (see
+        # _output_file_messages). The file written is the derived output
+        # out_file, the first of the outputs, so that result.getOutput(0)
+        # is the file as it always was.
         out_nc = arcpy.Parameter(
             displayName="Output netCDF file", name="out_netcdf",
-            datatype="DEFile", parameterType="Required", direction="Output")
+            datatype="DEFile", parameterType="Required", direction="Input")
         try:
             out_nc.filter.list = ["nc"]
         except Exception:
@@ -20115,6 +20335,9 @@ class PRISMClimateData(object):
         max_gb.value = C.DEFAULT_MAX_GB
         for p in (margin, keep, max_gb):
             p.category = "Downloading and the study area's cells"
+        out_file = arcpy.Parameter(
+            displayName="The netCDF file written", name="out_file",
+            datatype="DEFile", parameterType="Derived", direction="Output")
         written = arcpy.Parameter(
             displayName="Time steps written", name="time_steps_written",
             datatype="GPLong", parameterType="Derived", direction="Output")
@@ -20123,7 +20346,7 @@ class PRISMClimateData(object):
             parameterType="Derived", direction="Output", multiValue=True)
         return [study_area, extent, variables, time_step, year_from, year_to,
                 date_from, date_to, months, resolution, dataset, out_nc,
-                folder, margin, keep, max_gb, written, layers]
+                folder, margin, keep, max_gb, out_file, written, layers]
 
     def isLicensed(self):
         return True
@@ -20216,6 +20439,12 @@ class PRISMClimateData(object):
                         P["date_to"].setWarningMessage(
                             "PRISM's daily data end yesterday: the days from "
                             "today on will be left out.")
+                    # no day of the span in the months chosen: said here,
+                    # and not by a run that ends "has no PRISM grid yet"
+                    why = C.months_problem(d0, d1, P["months"].values)
+                    if why:
+                        P["months"].setErrorMessage(why)
+                        dates_ok = False
         else:
             y0, y1 = P["year_from"].value, P["year_to"].value
             if y0 is None:
@@ -20257,10 +20486,7 @@ class PRISMClimateData(object):
                 P["variables"].setErrorMessage(
                     "The Long-term networks (LT) dataset has no solar "
                     "radiation. Leave out: {}.".format("; ".join(solar)))
-        if P["out_netcdf"].valueAsText:
-            why = C.check_output(P["out_netcdf"].valueAsText)
-            if why:
-                P["out_netcdf"].setErrorMessage(why)
+        _output_file_messages(P["out_netcdf"], C.check_output)
         fold = P["download_folder"]
         try:
             if fold.valueAsText:
@@ -20382,8 +20608,16 @@ class PRISMClimateData(object):
                 keep_downloads=P["keep_downloads"].value is not False,
                 margin_cells=P["margin_cells"].value,
                 max_download_gb=P["max_download_gb"].value,
-                messages=messages, area_words=area_words)
+                messages=messages, area_words=area_words,
+                own_layers=_own_netcdf_layers(P["out_netcdf"].valueAsText))
             P["time_steps_written"].value = int(out.get("periods") or 0)
+            # the file written: the name that was asked for, or (when an
+            # earlier file of that name could not be replaced) the next
+            # free name beside it
+            try:
+                P["out_file"].value = out["path"]
+            except Exception:
+                pass
             # one layer for each variable, for the map (a courtesy: the
             # file is the result). Pro takes each layer's stretch from
             # the statistics file the engine wrote beside the netCDF
@@ -20398,6 +20632,7 @@ class PRISMClimateData(object):
                     names.append(name)
                 except Exception:
                     pass
+            _own_netcdf_layers(out["path"], names)
             if names:
                 try:
                     P["out_layers"].values = names
@@ -20406,6 +20641,9 @@ class PRISMClimateData(object):
         except prism_climate.Cancelled:
             messages.addWarningMessage(
                 "Cancelled. No netCDF file was written."
+                + (" The earlier file of that name is as it was."
+                   if os.path.isfile(P["out_netcdf"].valueAsText or "")
+                   else "")
                 + (" The grids already downloaded are kept, so the next run "
                    "will not fetch them again."
                    if P["keep_downloads"].value is not False else ""))
@@ -20439,6 +20677,22 @@ def _charts_wanted(P, engine, default_summary):
     layout = P["layout"].valueAsText or engine.L_LONG
     summary = P["summarize_by"].valueAsText or default_summary
     return layout == engine.L_LONG and summary != engine.S_ALL
+
+
+def _stats_wanted(P, engine, kind):
+    """The statistics of a feature's cells that are checked, when the
+    dialog SHOWS their box: polylines or polygons, in the table format
+    with a row for each feature and period. Where the box is hidden it
+    keeps its checks, and a run used to warn that the statistics "were
+    left out", about a box the user could not see (independent review, 25
+    December 2026). A hidden box is disregarded and nothing is said, as
+    for the charts (Jeff, 19 December 2026). ``kind`` is "point", "line",
+    "polygon", or None when the features cannot be told: the engine then
+    decides, as before."""
+    layout = P["layout"].valueAsText or engine.L_LONG
+    if kind == "point" or layout != engine.L_LONG:
+        return []
+    return [str(v) for v in (P["statistics"].values or [])]
 
 
 @_folder_tables
@@ -20964,8 +21218,8 @@ class SummarizePRISMData(object):
                     "that lack some of their time steps\", choose a longer "
                     "span of dates, or summarize another way."
                     if left else
-                    "The PRISM data hold no time step in the span of dates "
-                    "asked for.")
+                    S.nothing_words(o, labels or None, d0, d1, summary,
+                                    fm, lm))
                 return
             if left:
                 P["keep_incomplete"].setWarningMessage(
@@ -21035,7 +21289,7 @@ class SummarizePRISMData(object):
                 and summary != S.S_ALL,
                 layout=P["layout"].valueAsText or S.L_LONG,
                 point_method=P["point_method"].valueAsText or S.PT_CELL,
-                statistics=[str(v) for v in (P["statistics"].values or [])],
+                statistics=_stats_wanted(P, S, self._kind(P)),
                 keep_incomplete=bool(P["keep_incomplete"].value),
                 time_step=P["time_step"].valueAsText or None,
                 resolution=P["resolution"].valueAsText or None,
@@ -21564,9 +21818,16 @@ class ERA5ClimateData(object):
         units.filter.type = "ValueList"
         units.filter.list = list(C.UNIT_CHOICES)
         units.value = C.UNITS_COMMON
+        # An INPUT, though it names the file to write: ArcGIS deletes the
+        # dataset an OUTPUT parameter names before the tool's code runs,
+        # so a run that then failed, or was cancelled during the wait for
+        # Copernicus, had destroyed the earlier run's file. The tool now
+        # replaces the file itself, and only when the new one is whole
+        # (see _output_file_messages; 25 December 2026). The file written
+        # is the derived output out_file.
         out_nc = arcpy.Parameter(
             displayName="Output netCDF file", name="out_netcdf",
-            datatype="DEFile", parameterType="Optional", direction="Output")
+            datatype="DEFile", parameterType="Optional", direction="Input")
         try:
             out_nc.filter.list = ["nc"]
         except Exception:
@@ -21590,6 +21851,11 @@ class ERA5ClimateData(object):
         plan_only.value = False
         for p in (max_gb, max_wait, plan_only):
             p.category = "Limits, and a look before the run"
+        # the first of the outputs, so that result.getOutput(0) is the
+        # netCDF file, as it was while out_netcdf was an output
+        out_file = arcpy.Parameter(
+            displayName="The netCDF file written", name="out_file",
+            datatype="DEFile", parameterType="Derived", direction="Output")
         written = arcpy.Parameter(
             displayName="Time steps written", name="time_steps_written",
             datatype="GPLong", parameterType="Derived", direction="Output")
@@ -21605,7 +21871,7 @@ class ERA5ClimateData(object):
             parameterType="Derived", direction="Output")
         return [study_area, extent, dataset, variables, time_step, date_from,
                 date_to, offset, units, out_nc, max_gb, max_wait, plan_only,
-                written, summary, layers, waves]
+                out_file, written, summary, layers, waves]
 
     def isLicensed(self):
         return True
@@ -21640,9 +21906,8 @@ class ERA5ClimateData(object):
         outp = P["out_netcdf"]
         outp.enabled = not plan
         if plan:
-            # a look writes no file. ArcGIS deletes the file an output
-            # parameter names before the tool's code runs, and a hidden
-            # parameter keeps its value: so it is emptied, always.
+            # a look writes no file, and a hidden parameter keeps its
+            # value: so it is emptied, always.
             if outp.valueAsText:
                 outp.value = None
         elif not outp.altered and not outp.valueAsText:
@@ -21746,36 +22011,49 @@ class ERA5ClimateData(object):
                     "Give the netCDF file to write: a name that ends in .nc, "
                     "in a folder.")
             else:
-                why = C.P.check_output(outp.valueAsText)
-                if why:
-                    outp.setErrorMessage(why)
-                elif os.path.isfile(outp.valueAsText):
-                    # measured (claude_tests/era5_dialog_test.py): ArcGIS
-                    # removes the file before the tool's code runs
-                    outp.setWarningMessage(
-                        "This file exists. ArcGIS removes it when the run "
-                        "starts, before anything is asked of Copernicus: if "
-                        "the run then fails, or is cancelled during the "
-                        "wait, the file is gone. Give another name to keep "
-                        "it.")
-                else:
-                    # the ocean waves, chosen with other things, go to a
-                    # second file, which is one of the run's outputs too
+                # an existing file is replaced only when the new one is
+                # whole; the box says so, and says what holds the file
+                # open (the same box as PRISM Climate Data's)
+                _output_file_messages(outp, C.P.check_output)
+                failed, said = False, ""
+                try:
+                    failed = outp.hasError()
+                    said = (outp.message or "") if outp.hasWarning() else ""
+                except Exception:
+                    pass
+                if not failed:
+                    # The ocean waves, chosen with other things, go to a
+                    # second file, which is one of the run's outputs too.
+                    # It is looked at whatever was said of the first file:
+                    # until 2026-12-25 a warning about the first file hid
+                    # that the second would be replaced as well, or that a
+                    # program had it open (independent review).
                     grids = set(e.grid for e in chosen)
                     side = C.waves_path(outp.valueAsText)
                     if len(grids) > 1 and side and os.path.isfile(side):
-                        if arcpy.env.overwriteOutput:
-                            outp.setWarningMessage(
-                                "The ocean waves are written to a file of "
-                                "their own, {}, and that file exists. It is "
-                                "replaced when the run ends well. Give "
-                                "another name here to keep it.".format(side))
-                        else:
+                        lead = said + " " if said else ""
+                        if not arcpy.env.overwriteOutput:
                             outp.setErrorMessage(
                                 "The ocean waves are written to a file of "
                                 "their own, {}, and that file exists. Give "
                                 "another name here, or move that file "
                                 "away.".format(side))
+                        elif C.P.in_use(side) and not (
+                                C.P.RELEASE_LAYERS
+                                and C.P.layers_showing(side)):
+                            outp.setWarningMessage(
+                                lead + "The ocean waves are written to a "
+                                "file of their own, {}. That file exists and "
+                                "is open in a program, so a run would stop "
+                                "at its start. Close it there, or give "
+                                "another name here.".format(side))
+                        else:
+                            outp.setWarningMessage(
+                                lead + "The ocean waves are written to a "
+                                "file of their own, {}, and that file "
+                                "exists. It is replaced when the run ends "
+                                "well. Give another name here to keep "
+                                "it.".format(side))
         g = P["max_output_gb"].value
         if g is not None and float(g) <= 0:
             P["max_output_gb"].setErrorMessage(
@@ -21854,7 +22132,10 @@ class ERA5ClimateData(object):
                 max_gb=C.DEFAULT_MAX_GB if g is None else float(g),
                 max_wait_minutes=C.DEFAULT_WAIT_MINUTES if w is None
                 else int(w),
-                plan_only=plan, messages=messages, area_words=area_words)
+                plan_only=plan, messages=messages, area_words=area_words,
+                # the layers this session's earlier runs made from a
+                # file: in a script they hold the file open
+                own_layers=_own_netcdf_layers)
             try:
                 P["run_summary"].value = self._summary(out)
             except Exception:
@@ -21864,6 +22145,12 @@ class ERA5ClimateData(object):
                 return
             P["time_steps_written"].value = int(out.get("periods") or 0)
             files = out.get("files") or [out]
+            try:
+                # the file written: the one that was named, unless an
+                # earlier file of that name could not be replaced
+                P["out_file"].value = files[0]["path"]
+            except Exception:
+                pass
             for f in files[1:]:
                 try:
                     P["out_waves_netcdf"].value = f["path"]
@@ -21878,14 +22165,17 @@ class ERA5ClimateData(object):
             names, left = [], []
             for f in files:
                 stem = os.path.splitext(os.path.basename(f["path"]))[0]
+                mine = []
                 for code in f.get("variables") or []:
                     try:
                         name = "{}_{}".format(stem, code)
                         arcpy.md.MakeMultidimensionalRasterLayer(
                             f["path"], name, [code])
-                        names.append(name)
+                        mine.append(name)
                     except Exception:
                         left.append(code)
+                names += mine
+                _own_netcdf_layers(f["path"], mine)
             if left:
                 messages.addMessage(
                     "A layer could not be made for {} of the {} variables "
@@ -21900,9 +22190,17 @@ class ERA5ClimateData(object):
                 except Exception:
                     pass
         except era5_climate.Cancelled:
+            # (the engine has said whether a waiting request was taken
+            # out of Copernicus's queue, or could not be)
+            kept = ""
+            try:
+                if not plan and os.path.isfile(
+                        P["out_netcdf"].valueAsText or ""):
+                    kept = " The earlier file of that name is as it was."
+            except Exception:
+                pass
             messages.addWarningMessage(
-                "Cancelled. No netCDF file was written. If a request was "
-                "waiting at Copernicus, it was taken out of its queue.")
+                "Cancelled. No netCDF file was written." + kept)
         except era5_climate.Era5Error as e:
             # a failure the user can act on: an error message and a clean
             # return fail the tool without a traceback
@@ -22109,10 +22407,18 @@ class SummarizeERA5Data(object):
     @staticmethod
     def _clock_applies(P, o):
         """The days' clock is asked for only of a file of hours, and only
-        when the periods are longer than its hours."""
+        when the periods are longer than its hours. A file that an earlier
+        step of a model has yet to write may be one of hours, so the clock
+        is offered for it too: until 2026-12-25 it was not, and such a file
+        could only be summarized on the clock the tool chose (independent
+        review)."""
         S = era5_summary
         summary = P["summarize_by"].valueAsText or S.S_EACH
-        return o is not None and o.time_step == S.HOURLY and summary != S.S_EACH
+        if summary == S.S_EACH:
+            return False
+        if o is None:
+            return bool(SummarizeERA5Data._not_yet(P))
+        return o.time_step == S.HOURLY
 
     def updateParameters(self, parameters):
         S = era5_summary
@@ -22122,9 +22428,25 @@ class SummarizeERA5Data(object):
         o, _err = self._outline(P)
         vp = P["variables"]
         if o is not None:
+            allowed = [s for s in S.SUMMARIES
+                       if S.summary_allowed(s, o.time_step) is None
+                       and not (s == S.S_DAY and o.time_step != S.HOURLY)]
+            sp = P["summarize_by"]
+            sp.filter.list = allowed
+            if not first and sp.valueAsText not in allowed:
+                sp.value = S.S_EACH
+            summary_now = sp.valueAsText or S.S_EACH
             labels = o.labels()
             vp.filter.list = labels
             by_code = {S.code_of(l): l for l in labels}
+            # What the tool checks by itself: every variable but a
+            # steadiness that a run would leave out (each hour of a file of
+            # hours has none). Until 2026-12-25 the dialog's own choices
+            # always ended in the warning that it was left out (independent
+            # review).
+            each_hour = o.time_step == S.HOURLY and summary_now == S.S_EACH
+            default = [l for l in labels
+                       if not (each_hour and o.vars[S.code_of(l)].made)]
             current = [str(v) for v in (vp.values or [])]
             if data_new:
                 # What the USER checked stays checked where this file holds
@@ -22132,14 +22454,29 @@ class SummarizeERA5Data(object):
                 # every variable of this one (as in Summarize PRISM Data).
                 kept = [by_code[S.code_of(v)] for v in current
                         if S.code_of(v) in by_code]
-                vp.values = kept if (vp.altered and kept) else labels
+                vp.values = kept if (vp.altered and kept) else default
             elif any(v not in labels for v in current):
                 # a variable named by its code alone (a script), or by the
                 # label of another file: the label this file gives it
                 vp.values = [by_code.get(S.code_of(v), v) for v in current]
-            if data_new and o.stamps:
+            elif (not first and not vp.altered
+                  and not sp.hasBeenValidated):
+                # the tool's own choice follows the way to summarize
+                vp.values = default
+            # The two dates the tool fills in are the file's first and last
+            # day as a run places them: on the days' clock for a file of
+            # hours. They are filled in again when that clock changes, while
+            # the user has not given dates. (Until 2026-12-25 they were days
+            # of UTC, and a run with the dates as filled lost the file's
+            # first or last hours: independent review.)
+            clock_new = not first and not data_new and not (
+                sp.hasBeenValidated and P["day_utc_offset"].hasBeenValidated)
+            if (data_new or clock_new) and o.stamps:
                 import datetime as _dt
-                span = (o.stamps[0].date(), o.stamps[-1].date())
+                clock = (P["day_utc_offset"].value
+                         if (o.time_step == S.HOURLY
+                             and summary_now != S.S_EACH) else None)
+                span = o.days_span(summary_now, clock)
                 for p, day in ((P["date_from"], span[0]),
                                (P["date_to"], span[1])):
                     inside = False
@@ -22148,15 +22485,9 @@ class SummarizeERA5Data(object):
                         inside = have is not None and span[0] <= have <= span[1]
                     except Exception:
                         pass
-                    if not (p.altered and inside):
+                    if (not p.altered) if clock_new else (
+                            not (p.altered and inside)):
                         p.value = _dt.datetime(day.year, day.month, day.day)
-            allowed = [s for s in S.SUMMARIES
-                       if S.summary_allowed(s, o.time_step) is None
-                       and not (s == S.S_DAY and o.time_step != S.HOURLY)]
-            sp = P["summarize_by"]
-            sp.filter.list = allowed
-            if not first and sp.valueAsText not in allowed:
-                sp.value = S.S_EACH
         else:
             # no file chosen yet, or one an earlier step of a model has yet
             # to write: every variable ERA5 Climate Data can write
@@ -22212,13 +22543,16 @@ class SummarizeERA5Data(object):
         except Exception:
             refused = True
         o, err = self._outline(P)
+        summary = P["summarize_by"].valueAsText or S.S_EACH
         if err:
             later = None if refused else self._not_yet(P)
             if not later:
                 P["era5_data"].setErrorMessage(err)
                 return
+            if summary != S.S_EACH:
+                later += (" The days' clock below counts only if the file "
+                          "turns out to hold hours.")
             P["era5_data"].setWarningMessage(later)
-        summary = P["summarize_by"].valueAsText or S.S_EACH
         fm, lm = P["first_month"].valueAsText, P["last_month"].valueAsText
         ok = True
         if summary == S.S_YEAR_FROM and not fm:
@@ -22264,12 +22598,20 @@ class SummarizeERA5Data(object):
             return
         try:
             if o.stamps:
-                a, b = o.stamps[0].date(), o.stamps[-1].date()
+                # the file's days as a run places them (on the days' clock
+                # for a file of hours): until 2026-12-25 they were days of
+                # UTC, and a day that the file holds on the clock was refused
+                # (independent review)
+                a, b = o.days_span(summary, clock)
                 if (d1 is not None and d1 < a) or (d0 is not None and d0 > b):
+                    on = ""
+                    if o.time_step == S.HOURLY and summary != S.S_EACH:
+                        on = " on the clock {}".format(
+                            S.clock_words(o.clock_for(clock)[0]))
                     P["date_from"].setErrorMessage(
-                        "The file runs from {} to {}: no time step lies in the "
-                        "span of dates asked for.".format(a.isoformat(),
-                                                          b.isoformat()))
+                        "The file runs from {} to {}{}: no time step lies in "
+                        "the span of dates asked for.".format(
+                            a.isoformat(), b.isoformat(), on))
                     return
             labels = [str(v) for v in (P["variables"].values or [])]
             if labels and not any(S.code_of(v) in o.codes for v in labels):
@@ -22284,8 +22626,8 @@ class SummarizeERA5Data(object):
                     "that lack some of their time steps\", choose a longer "
                     "span of dates, or summarize another way."
                     if left else
-                    "The file holds no time step in the span of dates asked "
-                    "for.")
+                    S.nothing_words(o, labels or None, d0, d1, summary, fm,
+                                    lm, clock))
                 return
             if left:
                 P["keep_incomplete"].setWarningMessage(
@@ -22356,7 +22698,8 @@ class SummarizeERA5Data(object):
                 and summary != S.S_ALL,
                 layout=P["layout"].valueAsText or S.L_LONG,
                 point_method=P["point_method"].valueAsText or S.PT_CELL,
-                statistics=[str(v) for v in (P["statistics"].values or [])],
+                statistics=_stats_wanted(
+                    P, S, SummarizePRISMData._kind(P)),
                 keep_incomplete=bool(P["keep_incomplete"].value),
                 day_offset=clock if summary != S.S_EACH else None,
                 messages=messages,
@@ -22594,6 +22937,15 @@ class WeatherStationData(object):
                 "a distance for points and polylines), a rectangle, or NOAA "
                 "station IDs.")
         if P["study_area"].valueAsText:
+            # a layer with no coordinate system cannot be placed, and
+            # ArcGIS's Near tool refuses it (review, 2026-12-25)
+            try:
+                _sr = arcpy.Describe(P["study_area"].value).spatialReference
+                if _sr is None or (getattr(_sr, "name", "")
+                                   or "Unknown") == "Unknown":
+                    P["study_area"].setErrorMessage(W.NO_CS_LAYER)
+            except Exception:
+                pass
             m = _meters_of(P["distance"])
             if P["distance"].valueAsText and m is None:
                 P["distance"].setErrorMessage(
@@ -22662,6 +23014,13 @@ class WeatherStationData(object):
                                ("out_table", "the table of values")):
                 if P[name].enabled and not P[name].valueAsText:
                     P[name].setErrorMessage("Give " + what + ".")
+            # two outputs that are one dataset: the table would replace the
+            # stations (independent review, 25 December 2026)
+            same = mahalanobis.same_dataset_words(
+                P["out_stations"].valueAsText, W.OUT_STATIONS_WORDS,
+                P["out_table"].valueAsText, W.OUT_TABLE_WORDS)
+            if same:
+                P["out_table"].setErrorMessage(same)
             t = P["out_table"].valueAsText
             if t and os.path.splitext(os.path.basename(t))[0].strip().lower() in (
                     "values", "select", "table", "from", "where", "order",

@@ -452,6 +452,40 @@ def feature_cells(feature, lattice, bilinear=False):
     return rows[ok], cols[ok], w[ok], how
 
 
+def reaches_beyond(feature, lattice):
+    """True when some of the feature lies beyond the outer edges of the lattice's cells: one of its points is
+    west, east, north or south of them. (A feature is summarized from the cells it has INSIDE the data, so
+    the numbers of such a feature are those of a part of it; until 2026-12-25 nothing said so: independent
+    review. The same test as era5_summary.reaches_beyond.)"""
+    if lattice.rows is None or lattice.cols is None or not feature.parts:
+        return False
+    try:
+        x = np.concatenate([np.atleast_1d(np.asarray(p[0], dtype="float64")) for p in feature.parts])
+        y = np.concatenate([np.atleast_1d(np.asarray(p[1], dtype="float64")) for p in feature.parts])
+    except (TypeError, ValueError):
+        return False
+    x, y = x[np.isfinite(x)], y[np.isfinite(y)]
+    if not len(x) or not len(y):
+        return False
+    tol = lattice.cell * 1e-9
+    return bool(x.min() < lattice.west - tol or x.max() > lattice.east + tol
+                or y.max() > lattice.north + tol or y.min() < lattice.south - tol)
+
+
+def beyond_words(result, features):
+    """The warning for features that lie partly beyond the PRISM data, or None."""
+    beyond = result.get("beyond")
+    if beyond is None:
+        return None
+    ids = [features[i].oid for i in range(len(features)) if beyond[i] and not result["no_values"][i]]
+    if not ids:
+        return None
+    return ("{} feature(s) reach beyond the area that the PRISM data cover, and are summarized from the part "
+            "of them that the data cover: object ID(s) {}{}. Their values are not those of the whole features. "
+            "To have those, use PRISM data that cover the whole of each feature.".format(
+                n0(len(ids)), ", ".join(str(i) for i in ids[:8]), " ..." if len(ids) > 8 else ""))
+
+
 class CellSets(object):
     """Every feature's cells in one table: the cells of feature i are entries ptr[i] to ptr[i + 1]; ``cell``
     numbers each entry's cell among the different cells (``urow``, ``ucol``) of all features."""
@@ -989,10 +1023,13 @@ def geodatabase_rasters(gdb):
             arcpy.env.workspace = old
 
 
-def scan_folder(folder):
+def scan_folder(folder, unreadable=None):
     """(entries, not PRISM's): the PRISM grids in a folder and the folders inside it (BIL, TIFF, ASCII and
     netCDF files, loose or inside zip files), and how many grid files had a name that is not one of
-    PRISM's. Geodatabases inside the folder are scanned too."""
+    PRISM's. Geodatabases inside the folder are scanned too. The paths of zip files that cannot be opened
+    are added to ``unreadable`` (a list): until 2026-12-25 such a file was counted among the names that are
+    not PRISM's, so a damaged download was passed over with the word that its NAME was strange (independent
+    review)."""
     entries, strange = [], 0
     for where, folders, files in os.walk(str(folder)):
         tag = dataset_of(where)
@@ -1018,7 +1055,10 @@ def scan_folder(folder):
                     with zipfile.ZipFile(full) as z:
                         members = z.namelist()
                 except Exception:                                # noqa: BLE001
-                    strange += 1
+                    if unreadable is None:
+                        strange += 1
+                    else:
+                        unreadable.append(full)
                     continue
                 for member in members:
                     mstem, mext = os.path.splitext(os.path.basename(member))
@@ -1077,13 +1117,14 @@ class Catalog(object):
         self.kinds = {}
         self.sets = {}
         self.strange = 0
+        self.unreadable = []               # zip files named as PRISM names them that cannot be opened
         self.repeats = 0
         self.found = 0
         for p in self.paths:
             why = path_fault(p)
             if why:
                 raise PrismError(why)
-            got, odd = scan_geodatabase(p) if is_geodatabase(p) else scan_folder(p)
+            got, odd = scan_geodatabase(p) if is_geodatabase(p) else scan_folder(p, self.unreadable)
             self.strange += odd
             for e in got:
                 self.found += 1
@@ -1098,6 +1139,47 @@ class Catalog(object):
                     self.repeats += 1
                     if (_RANK.get(e.how, 1), e.zipped) < (_RANK.get(old.how, 1), old.zipped):
                         slot[e.date] = e
+        # which grid each zip file that cannot be opened is, by the name PRISM gave the file (None when the
+        # name is not that of a grid this tool reads): see damaged_needed
+        self.unreadable_grids = dict(
+            (p, parse_name(os.path.splitext(os.path.basename(p))[0])) for p in self.unreadable)
+
+    def unreadable_words(self, most=6):
+        """The zip files that cannot be opened, for an error about data that were not found."""
+        if not self.unreadable:
+            return ""
+        return (" {} zip file(s) named as PRISM names its grids could NOT BE OPENED: {}{}. A zip file that was "
+                "cut short while it was downloaded or copied is like this. Delete them and run PRISM Climate "
+                "Data again, which downloads them anew.".format(
+                    n0(len(self.unreadable)), "; ".join(self.unreadable[:most]),
+                    " ..." if len(self.unreadable) > most else ""))
+
+    def damaged_needed(self, time_step, resolution, codes=None, date_from=None, date_to=None):
+        """[(path, code, date)] for the zip files that cannot be opened and whose grid a run of this kind
+        asks for, when no copy of that grid that CAN be read was found. ``codes`` are the variables asked
+        for (None: all of them), the dates the span asked for (None: no limit).
+
+        Jeff's rule of 25 December 2026: a damaged file whose grid the run would have read stops the run,
+        as a damaged TIFF does; one the run would not read only brings a warning. A grid is known by the
+        file's NAME, since the file cannot be opened."""
+        d0, d1 = C._as_date(date_from), C._as_date(date_to)
+        have = self.kinds.get((time_step, resolution), {})
+        out = []
+        for path in self.unreadable:
+            got = self.unreadable_grids.get(path)
+            if not got:
+                continue
+            code, day, step, res = got[0], got[1], got[2], got[3]
+            if step != time_step or res != resolution:
+                continue
+            if codes is not None and code not in codes:
+                continue
+            if (d0 is not None and day < d0) or (d1 is not None and day > d1):
+                continue
+            if day in have.get(code, {}):
+                continue                 # another copy of the grid was found and can be read
+            out.append((path, code, day))
+        return out
 
     def mixed(self, time_step, resolution):
         """A sentence when a variable's grids of this kind come from BOTH of PRISM's datasets, else None.
@@ -1234,16 +1316,18 @@ def pick_kind(catalog, time_step=None, resolution=None):
     "time_step" or "resolution" when the folders hold more than one and none was chosen; a choice that the
     folders do not hold raises."""
     kinds = sorted(catalog.kinds)
+    damaged = catalog.unreadable_words() if hasattr(catalog, "unreadable_words") else ""
     if not kinds:
         raise PrismError(
             "No PRISM grid was found in {}. The tool knows a grid by the name PRISM gives it, such as "
             "PRISM_ppt_stable_4kmD2_20110101_bil or prism_ppt_us_30s_201901: BIL, TIFF, ASCII and netCDF "
-            "files, loose or in zip files, and rasters in file geodatabases.".format("; ".join(catalog.paths)))
+            "files, loose or in zip files, and rasters in file geodatabases.{}".format(
+                "; ".join(catalog.paths), damaged))
     steps = sorted(set(k[0] for k in kinds), key=C.TIME_STEPS.index)
     if time_step:
         if time_step not in steps:
-            raise PrismError("No {} grids were found. Found: {}.".format(
-                time_step.lower(), "; ".join(catalog.kind_words())))
+            raise PrismError("No {} grids were found. Found: {}.{}".format(
+                time_step.lower(), "; ".join(catalog.kind_words()), damaged))
     elif len(steps) > 1:
         return None, None, steps, [], "time_step", (
             "These PRISM data hold grids of more than one time step. Choose one: {}.".format(
@@ -1252,8 +1336,8 @@ def pick_kind(catalog, time_step=None, resolution=None):
     ress = sorted(set(k[1] for k in kinds if k[0] == step), key=C.RESOLUTIONS.index)
     if resolution:
         if resolution not in ress:
-            raise PrismError("No {} grids at {} were found. Found: {}.".format(
-                step.lower(), resolution, "; ".join(catalog.kind_words())))
+            raise PrismError("No {} grids at {} were found. Found: {}.{}".format(
+                step.lower(), resolution, "; ".join(catalog.kind_words()), damaged))
     elif len(ress) > 1:
         return step, None, steps, ress, "resolution", (
             "These PRISM data hold {} grids at more than one resolution. Choose one: {}.".format(
@@ -1623,6 +1707,9 @@ class CatalogSource(object):
                 "A grid cut to a smaller area is read; one that was resampled, shifted or projected is "
                 "not.".format(first.path, self.resolution, own.cell, own.west, own.north))
         self.lattice = whole
+        # the rows and columns of the lattice that EVERY grid read so far holds (first row, row after the last,
+        # first column, column after the last): a grid cut to a smaller area holds fewer than the lattice
+        self.covered = None
         self._readers = set(e.reader for d in self.by_code.values() for e in d.values())
         self._zipped = any(e.zipped for d in self.by_code.values() for e in d.values())
 
@@ -1696,6 +1783,10 @@ class CatalogSource(object):
             else:
                 own, ds = self._open(entry)
             dr, dc = self._offsets(own, entry)
+            cov = (dr, dr + own.rows, dc, dc + own.cols)
+            self.covered = cov if self.covered is None else (
+                max(self.covered[0], cov[0]), min(self.covered[1], cov[1]),
+                max(self.covered[2], cov[2]), min(self.covered[3], cov[3]))
             # the part of the window that this grid holds, in the grid's own rows and columns
             a0, a1 = max(r0 - dr, 0), min(r1 - dr, own.rows)
             b0, b1 = max(c0 - dc, 0), min(c1 - dc, own.cols)
@@ -1755,6 +1846,59 @@ def whole_span(source, codes, date_from=None, date_to=None):
     d0, d1 = C._as_date(date_from), C._as_date(date_to)
     days = [d for c in codes for d in source.dates(c) if (d0 is None or d >= d0) and (d1 is None or d <= d1)]
     return (min(days), max(days)) if days else None
+
+
+def absent_periods(source, codes, plans, summary, first_month=None, last_month=None, date_from=None,
+                   date_to=None):
+    """The names of the periods that lie between the first and the last time step used and of which the data
+    hold no time step, for ANY of the variables: oldest first. (Until 2026-12-25 the table simply had no row
+    for them and nothing was said: independent review.)
+
+    PRISM Climate Data can be asked for chosen months of every year, and such data lack the other months by
+    design. So a time step is looked for only in the months of the year that the data hold in some year. One
+    year of January, March and April is therefore taken as it is: nothing tells a February that was never
+    asked for from one that is missing. A period that has SOME of its time steps is not named here; it is
+    left out or kept, and told of, as a period that lacks time steps.
+
+    ``plans``: {code: its periods}, as plan_periods gave them."""
+    if summary == S_ALL:
+        return []                    # one period; its own warning counts the time steps it lacks
+    d0, d1 = C._as_date(date_from), C._as_date(date_to)
+    have = set(d for c in codes for d in source.dates(c) if (d0 is None or d >= d0) and (d1 is None or d <= d1))
+    if len(have) < 2:
+        return []
+    m0, m1 = month_number(first_month), month_number(last_month)
+    months_held = set(d.month for d in have)
+    keys = set(p.key for c in codes for p in plans.get(c) or [])
+    out = {}
+    day, last = min(have), max(have)
+    while day < last:
+        if day not in have and (source.time_step == C.STEP_ANNUAL or day.month in months_held):
+            p = _period_for(day, source.time_step, summary, m0, m1)
+            if p is not None and p.key not in keys:
+                out.setdefault(p.key, p.label)
+        day = step_end(day, source.time_step)
+    return [out[k] for k in sorted(out)]
+
+
+def nothing_words(source, variables=None, date_from=None, date_to=None, summary=S_EACH, first_month=None,
+                  last_month=None):
+    """Why a run has no period at all, in a sentence: the true cause, of two. (Until 2026-12-25 a season of
+    the user's own whose months the data do not hold read "The PRISM data hold no time step in the span of
+    dates asked for", as in Summarize ERA5 Data: independent review.) The dialog asks this too."""
+    try:
+        codes = [v.code for v in C.variables_from(variables)] if variables else list(source.codes)
+        d0, d1 = C._as_date(date_from), C._as_date(date_to)
+        m0, m1 = month_number(first_month), month_number(last_month)
+        in_dates = any((d0 is None or d >= d0) and (d1 is None or d <= d1)
+                       for c in codes if c in source.codes for d in source.dates(c))
+    except Exception:                                            # noqa: BLE001
+        in_dates = False
+    if in_dates and summary == S_OWN and m0 and m1:
+        return ("The PRISM data hold time steps in the dates asked for, but none of them lies in the months of "
+                "the season, {} to {}. Choose months that the data hold, or another way to summarize.".format(
+                    MONTHS[m0 - 1], MONTHS[m1 - 1]))
+    return "The PRISM data hold no time step in the span of dates asked for."
 
 
 class Row(object):
@@ -1820,6 +1964,8 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
 
     sets = CellSets(features, source.lattice, bilinear)
     F = len(features)
+    if getattr(source, "covered", None) is not None:
+        source.covered = None            # of this run's grids only
 
     # the periods of each variable, and the rows they make
     plans, used, left_out = {}, {}, {}
@@ -1845,8 +1991,19 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
             "No period of these dates has all its time steps, so there is nothing to summarize. {}".format(
                 "Check \"Keep periods that lack some of their time steps\" to summarize what is there, or "
                 "choose a way to summarize that the dates fill." if some else
-                "The PRISM data hold no time step in the span of dates asked for."))
+                nothing_words(source, variables, date_from, date_to, summary, first_month, last_month)))
     keys = sorted(meta)
+    # The periods that the data do not hold at all, and the table's periods that one variable has no time
+    # step for: the table had no row, or an empty value, and nothing was said (independent review,
+    # 2026-12-25). With the average across the years a variable of fewer years is told of below (years_of).
+    absent = absent_periods(source, codes, plans, summary, first_month, last_month, date_from, date_to)
+    lacking = {}
+    if not across_years and summary != S_ALL:
+        for code in codes:
+            mine = set(p.key for p in plans[code])
+            gone = [meta[k].label for k in keys if k not in mine] if mine else []
+            if gone:
+                lacking[code] = gone
     rows = []
     if across_years:
         groups = sorted(set((meta[k].order, meta[k].group) for k in keys))
@@ -1915,6 +2072,7 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
                 code, n0(done), n0(total_grids), left))
 
     provisional_seen = {}
+    made = {c: set() for c in codes}         # the table's columns of periods that each variable was worked out for
     for code in codes:
         total_var = C.BY_CODE[code].total
         dates = source.dates(code)
@@ -1959,6 +2117,7 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
                 if done % 5 == 0 or done == total_grids:
                     tick(code)
             cell_value = acc if total_var else (acc / weight if weight else np.full(ncells, np.nan))
+            made[code].add(col_of_group[(p.order, p.group)] if across_years else col_of_key[p.key])
             if across_years:
                 g = col_of_group[(p.order, p.group)]
                 ok = np.isfinite(cell_value)
@@ -2010,7 +2169,36 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
         for col, r in enumerate(rows):
             r.provisional = provisional_seen.get(col)
     step(100.0, "Writing the table")
+    # The features that reach beyond the data: beyond the lattice (a netCDF file cut to a study area, PRISM's
+    # own edge), or onto cells that a grid cut to a smaller area does not hold. They are summarized from the
+    # cells they have inside, and until 2026-12-25 nothing said so (independent review).
+    beyond = np.array([sets.counts[i] > 0 and reaches_beyond(f, source.lattice) for i, f in enumerate(features)],
+                      dtype=bool)
+    cov = getattr(source, "covered", None)
+    if cov is not None and len(sets.urow):
+        off = (sets.urow < cov[0]) | (sets.urow >= cov[1]) | (sets.ucol < cov[2]) | (sets.ucol >= cov[3])
+        if off.any():
+            # PARTLY outside: some of the feature's cells are held by every grid and some are not. A feature
+            # with none of its cells in one of the grids (a point beyond a cut grid) has no value there, which
+            # the table shows; it is not a number made from a part.
+            n_off = np.bincount(sets.owner[off[sets.cell]], minlength=sets.n)
+            beyond |= (n_off > 0) & (n_off < sets.counts)
+    # The features with a value in some periods and none in others: grids of different extents, or a date of
+    # a file that holds no data at the feature's cells. Only a feature with no value AT ALL was spoken of
+    # until 2026-12-25 (independent review). Counted over the periods each variable was worked out for: a
+    # variable with no time step for a period is told of by ``lacking``.
+    filled, holes = np.zeros(F, dtype=bool), np.zeros(F, dtype=int)
+    for c in codes:
+        cols = sorted(made[c])
+        if cols:
+            ok = np.isfinite(values[c]["mean"][:, cols])
+            filled |= ok.any(axis=1)
+            holes += (~ok).sum(axis=1)
+    some_empty = filled & (holes > 0)
     return {
+        "beyond": beyond,
+        "absent": absent, "lacking": lacking,
+        "some_empty": some_empty, "empty_values": int(holes[some_empty].sum()),
         "codes": codes, "rows": rows, "values": values, "counts": counts, "want": want,
         "cells": sets.counts.copy(), "touched": sets.touched.copy(), "left_out": left_out,
         "partial": partial, "years_of": years_of,
@@ -2047,10 +2235,13 @@ def estimate(source, n_features, variables=None, date_from=None, date_to=None, s
 # ---------------------------------------------------------------------------
 #  the table's columns and rows
 # ---------------------------------------------------------------------------
-def _alias(code, what=None):
+def _alias(code, what=None, across=False):
+    """``across``: the number is an average across the years, and the alias says so (until 2026-12-25 the
+    mean of the years' totals read "total": independent review of Summarize ERA5 Data, the same words)."""
     v = C.BY_CODE[code]
     how = "total" if v.total else "average"
-    text = "{}{}, {} ({})".format(v.long_name[:1].upper(), v.long_name[1:], how, v.units)
+    text = "{}{}, {} ({}){}".format(v.long_name[:1].upper(), v.long_name[1:], how, v.units,
+                                    ", averaged across the years" if across else "")
     return text if not what else "{}: {}".format(text, what)
 
 
@@ -2093,7 +2284,7 @@ def table_plan(result, layout=L_LONG, id_field=None, dbf=False):
             for k, r in enumerate(rows):
                 name = (CODE2[code] + r.short) if dbf else "{}_{}".format(code, r.token)
                 names.append(name)
-                fields.append([name, "DOUBLE", _alias(code, r.label), ""])
+                fields.append([name, "DOUBLE", _alias(code, r.label, across), ""])
                 cells.append((code, "mean", k))
                 for key in (YEAR_KEYS if across else ()):
                     names.append(year_field(code, r, key, dbf))
@@ -2120,7 +2311,7 @@ def table_plan(result, layout=L_LONG, id_field=None, dbf=False):
         fields += [["Start_Date", "DATE", "First day of the period", ""],
                    ["End_Date", "DATE", "Last day of the period", ""],
                    ["Year", "LONG", "Year the period is named for", ""],
-                   ["N_Steps", "LONG", "Time steps summarized", ""],
+                   ["N_Steps", "LONG", "Time steps summarized (the most among the variables)", ""],
                    ["N_Expected", "LONG", "Time steps the period has when none is missing", ""]]
         show_prov = any(r.provisional is not None for r in rows)
         if show_prov:
@@ -2131,7 +2322,7 @@ def table_plan(result, layout=L_LONG, id_field=None, dbf=False):
     stat_words = {"min": "lowest cell", "max": "highest cell", "sd": "standard deviation of the cells"}
     order = []
     for code in codes:
-        fields.append([stat_field(code, "mean"), "DOUBLE", _alias(code), ""])
+        fields.append([stat_field(code, "mean"), "DOUBLE", _alias(code, None, across), ""])
         order.append((code, "mean"))
         for key in ("min", "max", "sd"):
             if key in want:
@@ -2206,11 +2397,18 @@ def _xy(parts_array):
     return out
 
 
-def read_features(layer, id_field=None, lattice=None):
+NO_CS_WORDS = ("The features have no coordinate system. Their coordinates are within the range of degrees of "
+               "longitude and latitude, so they were taken as degrees on NAD 83. If they are not, the values of "
+               "this table are those of other places: define the layer's coordinate system (the Define Projection "
+               "tool) and run the tool again.")
+
+
+def read_features(layer, id_field=None, lattice=None, cautions=None):
     """(features, kind, words): the layer's features (its selection and definition query are honored) as
     Feature objects in degrees on NAD 83, what they are ("point", "line" or "polygon"), and a sentence for
     the messages. True curves are replaced by straight pieces, and long straight sides of projected shapes
-    are given vertices so that they stay in place when the shape is unprojected."""
+    are given vertices so that they stay in place when the shape is unprojected. ``cautions``: a list that
+    is given the sentences a run should say as warnings."""
     import arcpy
     import clip_tools
     import wildlife_geom as _wg
@@ -2283,6 +2481,8 @@ def read_features(layer, id_field=None, lattice=None):
         if not (np.all(np.abs(x) <= 180) and np.all(np.abs(y) <= 90)):
             raise PrismError("The features have no coordinate system and their coordinates are not degrees of "
                              "longitude and latitude. Define their coordinate system first.")
+        if cautions is not None:
+            cautions.append(NO_CS_WORDS)         # (until 2026-12-25 nothing was said: independent review)
     if not features:
         raise PrismError("The layer has no features to summarize.")
     words = "{} {}{}".format(n0(len(features)), {"point": "point", "line": "polyline", "polygon": "polygon"}[kind],
@@ -2393,6 +2593,9 @@ def output_problem(out_table):
         # ArcGIS itself cannot make a table in a folder that is named like a geodatabase (ERROR 161025)
         return ("ArcGIS cannot write a table to {}, a folder whose name has .gdb in it. Choose another "
                 "folder.".format(os.path.dirname(text)))
+    why = _mh.shapefile_beside_table(text)
+    if why:
+        return why
     return _name_problem(name[:-4] if name.lower().endswith(_mh.FOLDER_TABLE_ENDINGS) else name,
                          os.path.dirname(text))
 
@@ -2788,8 +2991,9 @@ def stamp_metadata(table, result, source, kind, layer_words, settings, messages=
             + "<p><b>The variables.</b></p>" + G.html_list(items)
             + para("The rows.", "Feat_OID is the object ID of the feature in the layer the table was made "
                    "from." + (" Period names the period, and Start_Date and End_Date are its first and last "
-                              "days. N_Steps is how many time steps were summarized and N_Expected how many the "
-                              "period has when none is missing." if settings["layout"] == L_LONG
+                              "days. N_Steps is how many time steps were summarized (the most among the "
+                              "variables) and N_Expected how many the period has when none is missing."
+                              if settings["layout"] == L_LONG
                               and not result["across_years"] else "")
                    + (" " + SEASON_WORDS + ("" if result["across_years"] else " " + SEASON_YEAR)
                       if result["summary"] == S_SEASON else ""))
@@ -2839,6 +3043,27 @@ def run(in_features, prism_data, out_table, **kwargs):
                 arcpy.env.autoCancelling = auto
             except Exception:                                    # noqa: BLE001
                 pass
+
+
+def damaged_stop_words(needed, time_step, most=8):
+    """The error for zip files that cannot be opened and whose grids the run asks for: ``needed`` is
+    Catalog.damaged_needed's list."""
+    def when(day):
+        if time_step == C.STEP_DAILY:
+            return day.isoformat()
+        return "{:04d}-{:02d}".format(day.year, day.month) if time_step == C.STEP_MONTHLY else str(day.year)
+
+    one = len(needed) == 1
+    return ("{} zip file(s) of PRISM grids that this run asks for could NOT BE OPENED, and the PRISM data hold "
+            "no other copy of {}: {}{}. A zip file that was cut short while it was downloaded or copied is like "
+            "this. The summary would lack {}, so the run was stopped and no table was written. Delete the "
+            "damaged file{} and run PRISM Climate Data again, which downloads {} anew, or move {} out of the "
+            "folder to summarize without {}. Then run this tool again.".format(
+                n0(len(needed)), "its grid" if one else "their grids",
+                "; ".join("{} ({}, {})".format(p, code, when(day)) for p, code, day in needed[:most]),
+                " ..." if len(needed) > most else "",
+                "that grid" if one else "those grids", "" if one else "s",
+                "it" if one else "them", "it" if one else "them", "it" if one else "them"))
 
 
 def _run(in_features, prism_data, out_table, id_field=None, variables=None, date_from=None, date_to=None,
@@ -2901,9 +3126,29 @@ def _run(in_features, prism_data, out_table, id_field=None, variables=None, date
             if cat.strange:
                 say("{} raster(s), or file(s) whose names begin with prism, do not carry a name PRISM gives "
                     "the grids this tool reads, and were left alone.".format(n0(cat.strange)))
+            if cat.unreadable:
+                # A zip file that cannot be opened and whose grid this run asks for STOPS the run, before
+                # anything is read or written (Jeff, 25 December 2026: the data cannot be summarized, so the
+                # run should not go on as if they were not there). One that the run would not have read, or
+                # whose grid is there in another file, only brings a warning.
+                asked = [v.code for v in C.variables_from(variables)] if variables else None
+                needed = cat.damaged_needed(source.time_step, source.resolution, asked, date_from, date_to)
+                if needed:
+                    raise PrismError(damaged_stop_words(needed, source.time_step))
+                warn("{} zip file(s) could NOT BE OPENED and were left out: {}{}. A zip file that was cut "
+                     "short while it was downloaded or copied is like this. This run does not ask for their "
+                     "grids, or it has them from another file that can be read, so the summary lacks nothing "
+                     "by them. Delete them, or download them again (PRISM Climate Data does so when the "
+                     "damaged file is deleted from its folder), so that a later run does not stop at "
+                     "them.".format(
+                         n0(len(cat.unreadable)), "; ".join(cat.unreadable[:6]),
+                         " ..." if len(cat.unreadable) > 6 else ""))
         step(0, "Reading the features")
-        features, kind, words = read_features(in_features, id_field, source.lattice)
+        cautions = []
+        features, kind, words = read_features(in_features, id_field, source.lattice, cautions)
         say("Features: {}{}.".format(words, " of " + layer_name if layer_name else ""))
+        for note in cautions:
+            warn(note)
         if kind != "point" and point_method == PT_BILINEAR:
             point_method = PT_CELL
         stats = list(statistics or [])
@@ -2964,10 +3209,32 @@ def _run(in_features, prism_data, out_table, id_field=None, variables=None, date
         for code in result.get("no_steps") or []:
             warn("{}: the PRISM data hold no time step of it in the dates asked for, so its columns are "
                  "empty.".format(code))
+        gone = result.get("absent") or []
+        if gone:
+            warn("{} period(s) between the first and the last one summarized have no time step in the PRISM "
+                 "data, for any of the variables: {}{}. {}".format(
+                     n0(len(gone)), ", ".join(gone[:6]), " ..." if len(gone) > 6 else "",
+                     "The averages across the years are made without them." if across_years else
+                     "They are not in the table."))
+        for code in result["codes"]:
+            gone = (result.get("lacking") or {}).get(code) or []
+            if gone:
+                warn("{}: the PRISM data hold no time step of it for {} of the table's period(s): {}{}. Its "
+                     "values there are empty.".format(code, n0(len(gone)), ", ".join(gone[:6]),
+                                                      " ..." if len(gone) > 6 else ""))
         outside = int(np.sum(result["no_values"]))
         if outside:
             warn("{} feature(s) have no values: they lie outside the PRISM data, or on cells that hold no "
                  "data.".format(n0(outside)))
+        partly = [features[i].oid for i in np.nonzero(result["some_empty"])[0]] if "some_empty" in result else []
+        if partly:
+            warn("{} feature(s) have a value in some periods and none in others ({} empty value(s) in all): "
+                 "object ID(s) {}{}. In those periods the PRISM grids do not cover the feature, or hold no data "
+                 "at its cells.".format(n0(len(partly)), n0(result.get("empty_values") or 0),
+                                        ", ".join(str(i) for i in partly[:8]), " ..." if len(partly) > 8 else ""))
+        line = beyond_words(result, features)
+        if line:
+            warn(line)
         touched = int(np.sum(result["touched"] & ~result["no_values"]))
         if touched:
             say("{} polygon(s) hold no cell center and were summarized by the cells their boundaries cross."

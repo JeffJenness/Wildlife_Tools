@@ -34,7 +34,10 @@ namespace WildlifeTools.OnlineData.BurnSeverity
         public string Program;          // MTBS, RAVG, BAER
         public string Name;
         public string Id;               // the programs' event identifier, e.g. AZ3525811164320190721
-        public long MapId;              // the portal's number for this assessment; 0 when the catalog gives none
+        // The portal's number for this assessment; -1 when the catalog gives none. 0 IS a map ID: the
+        // catalog gives it to some assessments, and "none" was read as 0 too, so the window could not ask
+        // the tool for such an assessment alone (independent review, 2026-12-25).
+        public long MapId = -1;
         public string IgnitionDate;     // yyyy-MM-dd
         public int Year;
         public string FireType;
@@ -150,8 +153,8 @@ namespace WildlifeTools.OnlineData.BurnSeverity
                             Lat = Num(p, "burnbndlat", double.NaN),
                             Lon = Num(p, "burnbndlon", double.NaN),
                         };
-                        double mapId = Num(p, "map_id", 0);
-                        fire.MapId = mapId > 0 && mapId < 1e15 ? (long)mapId : 0;
+                        double mapId = Num(p, "map_id", -1);
+                        fire.MapId = mapId >= 0 && mapId < 1e15 ? (long)mapId : -1;
                         if (fire.IgnitionDate.Length >= 4 && int.TryParse(fire.IgnitionDate.Substring(0, 4), out int y))
                         {
                             fire.Year = y;

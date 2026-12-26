@@ -196,6 +196,9 @@
                         Content="I have read and accept this study's license terms"
                         ToolTip="Checked, the terms are accepted in the name of your Movebank account when you click Get the data, and the data are then fetched. Movebank remembers the acceptance, and does not ask again unless the study's owner changes the terms. The box can be checked only after the terms have been shown." />
             </StackPanel>
+            <CheckBox x:Name="OtherFilesBox" Margin="0,10,0,0" Visibility="Collapsed"
+                      Content="Also fetch the dataset's other files (zipped data with no locations, documents, scripts)"
+                      ToolTip="Unchecked, the tool fetches what it loads: the data files that hold location fixes, zipped or not, the reference data and the README. The dataset's other files are named in the report with their sizes: zipped data files with no location columns (accelerometer data, for example, which can come to several gigabytes), documents, pictures and scripts. Checked, those files are fetched into the folder as well and kept there. They are not loaded." />
             <TextBlock Style="{StaticResource Note}" Margin="0,10,0,0"
                        Text="Optional, and only if you already have a Movebank dataset's files on disk from an earlier download: load those files in place of a dataset from tab 1. Otherwise skip this button." />
             <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
@@ -241,7 +244,7 @@
 
             <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
               <Button x:Name="GetButton" Content="Get the data" Height="30" Padding="18,0" Click="OnGet"
-                      ToolTip="Fetches the dataset's files from the Movebank Data Repository into a folder named after the output, inside Data_Downloads in the project folder, and keeps them there: the data, the reference data about the animals and tags, and the README. It then reads the data and writes the points, the track lines, or both, adds them to the active map, and reports what was written, the dataset's license and how to cite it. Files that are already in the folder at their full size are not fetched again. The work is done by the Movebank Animal Tracks geoprocessing tool, so the run is also recorded in the Geoprocessing History." />
+                      ToolTip="Fetches the dataset's files from the Movebank Data Repository into a folder named after the output and the dataset, inside Data_Downloads in the project folder, and keeps them there: the data, the reference data about the animals and tags, and the README. A zipped data file is read inside its zip file, without being unpacked. It then reads the data and writes the points, the track lines, or both, adds them to the active map, and reports what was written, the dataset's license and how to cite it. Files that are already in the folder at their full size are not fetched again. The work is done by the Movebank Animal Tracks geoprocessing tool, so the run is also recorded in the Geoprocessing History." />
               <Button x:Name="CancelButton" Content="Cancel" Height="30" Padding="14,0" Margin="8,0,0,0"
                       Click="OnCancel" IsEnabled="False" />
               <Button x:Name="CopyReportButton" Content="Copy report" Height="30" Padding="14,0" Margin="24,0,0,0"

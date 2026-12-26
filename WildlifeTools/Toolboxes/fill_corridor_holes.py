@@ -228,6 +228,24 @@ def run_fill_corridor_holes(in_features_list, threshold_value, threshold_units,
         # processed (standing rule, see mahalanobis.pin_selection)
         resolved.append((item, path, _mh.pin_selection(item)))
 
+    # An output this tool names itself (<input name><suffix>) must not be the
+    # name of a dBASE table that stands on its own in the output folder: the
+    # shapefile would destroy the table (mahalanobis.table_beside_shapefile).
+    # Asked of every output BEFORE anything is written.
+    clashes = []
+    for _item, p, _pin in resolved:
+        planned = _resolve_fc_output(
+            out_workspace,
+            _mh_legalize(os.path.splitext(os.path.basename(p))[0]) + suffix)
+        why = _mh.output_name_clash(planned, "Feature Class")
+        if why and why not in clashes:
+            clashes.append(why)
+    if clashes:
+        raise arcpy.ExecuteError(
+            "{} This tool names each output after its input, with the suffix "
+            "{}: change the suffix or choose another output "
+            "workspace.".format(" ".join(clashes), suffix))
+
     _mh.begin_phases([(os.path.basename(p), 4)
                       for _item, p, _pin in resolved])
 

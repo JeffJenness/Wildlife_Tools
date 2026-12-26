@@ -188,6 +188,13 @@ class FakeGbif:
             return {"key": 2440902, "scientificName": "Antilocapra americana (Ord, 1815)", "taxonRank": "SPECIES"}
         if key == "359":
             return {"key": 359, "scientificName": "Mammalia", "taxonRank": "CLASS"}
+        if key == "2435104":                       # GBIF's own answer for this key, 25 December 2026
+            return {"taxonID": "2435104", "scientificName": "Felis concolor", "scientificNameAuthorship": "Linnaeus, 1771",
+                    "taxonRank": "SPECIES", "label": "<i>Felis concolor</i> Linnaeus, 1771", "datasetKey": G.BACKBONE,
+                    "acceptedNameUsageID": "2435099", "taxonomicStatus": "SYNONYM", "nomenclaturalCode": "ZOOLOGICAL"}
+        if key == "2435099":
+            return {"taxonID": "2435099", "scientificName": "Puma concolor", "scientificNameAuthorship": "(Linnaeus, 1771)",
+                    "taxonRank": "SPECIES", "datasetKey": G.BACKBONE, "taxonomicStatus": "ACCEPTED"}
         return 404, {}, "Entity not found"
 
     def match(self, q):
@@ -199,6 +206,24 @@ class FakeGbif:
         if name == "antilocapra americanna":
             return {"usage": {"key": 2440902, "canonicalName": "Antilocapra americana", "rank": "SPECIES"},
                     "diagnostics": {"matchType": "FUZZY"}}
+        puma = {"key": "2435099", "name": "Puma concolor (Linnaeus, 1771)", "canonicalName": "Puma concolor",
+                "authorship": "(Linnaeus, 1771)", "rank": "SPECIES", "status": "ACCEPTED"}
+        if name == "felis concolor":               # as GBIF answered the reviewers on 23 December 2026
+            return {"usage": {"key": "2435104", "name": "Felis concolor Linnaeus, 1771", "canonicalName": "Felis concolor",
+                              "authorship": "Linnaeus, 1771", "rank": "SPECIES", "status": "SYNONYM"},
+                    "acceptedUsage": dict(puma), "diagnostics": {"matchType": "EXACT", "confidence": 98}, "synonym": True}
+        if name in ("puma concolor", "puma concolor (linnaeus, 1771)", "puma concolor, antilocapra americana"):
+            # (two names between a comma: GBIF reads the first and calls it an exact match)
+            return {"usage": dict(puma), "diagnostics": {"matchType": "EXACT"}, "synonym": False}
+        if name == "aus bus":                      # MADE UP: a status GBIF's taxonomy lists, an answer never seen
+            return {"usage": {"key": "9000001", "name": "Aus bus Smith, 1900", "canonicalName": "Aus bus",
+                              "authorship": "Smith, 1900", "rank": "SPECIES", "status": "PROPARTE_SYNONYM"},
+                    "acceptedUsage": dict(puma), "diagnostics": {"matchType": "EXACT"}, "synonym": True}
+        if name == "cus dus":                      # MADE UP: called a synonym, with no accepted name given
+            return {"usage": {"key": "9000002", "canonicalName": "Cus dus", "rank": "SPECIES", "status": "SYNONYM"},
+                    "diagnostics": {"matchType": "EXACT"}, "synonym": True}
+        if name == "morus":                        # as GBIF answered during the independent review
+            return {"diagnostics": {"matchType": "NONE", "note": "Multiple equal matches for Morus"}}
         if name == "antilocapra nonsensica":
             return {"usage": {"key": 2440901, "canonicalName": "Antilocapra", "rank": "GENUS"},
                     "diagnostics": {"matchType": "HIGHERRANK"}}
@@ -497,6 +522,55 @@ refused("species: a key that is not in GBIF's backbone", lambda: G.resolve_taxa(
         "999 is not a taxon key in the GBIF backbone taxonomy.")
 check("species: a key is looked up in the backbone taxonomy",
       any(a.path == "/v2/taxon/%s/359" % G.BACKBONE for a in web.asked("/v2/taxon/")), [a.path for a in web.asked("/v2/taxon/")])
+# (independent review, 25 December 2026) a synonym was searched under its own key without a word; names between commas
+# lost every name after the first
+# Jeff, 25 December 2026: a synonym is searched under the ACCEPTED key, which returns the records filed under either
+# name, and the run says so; names between commas STOP the run.
+said, warned, labels = [], [], []
+keys = G.resolve_taxa("Felis concolor", said.append, warned.append, labels)
+check("synonym, by name: the search is made under the ACCEPTED key, and the run says which name it is an older name of",
+      keys == ["2435099"] and labels == ["Puma concolor"] and len(warned) == 1 and warned[0] ==
+      "GBIF treats Felis concolor as an older name (a synonym) of Puma concolor (GBIF taxon key 2435099). The search is "
+      "made under Puma concolor, which returns the records filed under either name.", (keys, labels, warned))
+said, warned, labels = [], [], []
+keys = G.resolve_taxa("Mountain lion (2435104)", said.append, warned.append, labels)
+check("synonym, by key: a KEY that is a synonym is searched under the accepted key as well, its name read from GBIF",
+      keys == ["2435099"] and labels == ["Puma concolor"] and len(warned) == 1
+      and "as an older name (a synonym) of Puma concolor (GBIF taxon key 2435099)" in warned[0]
+      and any(a.path.endswith("/2435099") for a in web.asked("/v2/taxon/")), (keys, labels, warned))
+said, warned, labels = [], [], []
+keys = G.resolve_taxa("Felis concolor; Puma concolor; 2435104", said.append, warned.append, labels)
+check("synonym: an older name, its current name and the older name's key are ONE key, searched once",
+      keys == ["2435099"] and labels == ["Puma concolor"], (keys, labels))
+said, warned = [], []
+keys = G.resolve_taxa("Aus bus", said.append, warned.append)
+check("synonym: a status that says the name has been used for more than one species is said, with GBIF's page for the name",
+      keys == ["2435099"] and len(warned) == 1 and 'GBIF\'s status for Aus bus is "proparte synonym": the name has been used '
+      'for more than one species' in warned[0] and warned[0].endswith("https://www.gbif.org/species/9000001"), (keys, warned))
+said, warned = [], []
+keys = G.resolve_taxa("Cus dus", said.append, warned.append)
+check("synonym: when GBIF does not say which name is the accepted one, the key given is used and the run says what that finds",
+      keys == ["9000002"] and len(warned) == 1 and "does not say of which name" in warned[0]
+      and "finds only the records that GBIF files under that name" in warned[0], (keys, warned))
+refused("names between a comma: the run STOPS, names what would not have been searched for, and shows the entry with semicolons",
+        lambda: G.resolve_taxa("Puma concolor, Antilocapra americana", said.append, warned.append),
+        '"Puma concolor, Antilocapra americana" seems to hold more than one name.')
+e_ = error_of(lambda: G.resolve_taxa("Puma concolor, Antilocapra americana", said.append, warned.append))
+check("names between a comma: the words of the refusal",
+      '"Antilocapra americana" would not have been searched for' in str(e_)
+      and 'such as "Puma concolor; Antilocapra americana"' in str(e_) and str(e_).endswith("Nothing was fetched."), str(e_))
+e_ = error_of(lambda: G.resolve_taxa("Unicornus alpha, Unicornus beta", said.append))
+check("names between a comma that GBIF cannot place at all: the refusal adds that names take semicolons",
+      isinstance(e_, G.GbifError) and str(e_).endswith("If this is more than one name, separate the names with semicolons, "
+                                                       "not commas."), str(e_))
+said, warned = [], []
+keys = G.resolve_taxa("Puma concolor (Linnaeus, 1771); Antilocapra americana; 2435099", said.append, warned.append)
+check("names: an accepted name, a comma before the year of an authorship, and names between semicolons bring no warning",
+      keys == ["2435099", "2440902"] and warned == [], (keys, warned))
+check("names: what follows a comma is a further name unless it is the author and year GBIF gives",
+      G.names_after_commas("Ursus americanus, Ursus arctos, Canis lupus", "Pallas, 1780") == ["Ursus arctos", "Canis lupus"]
+      and G.names_after_commas("Aus bus Smith, Jones & Brown, 1990", "Smith, Jones & Brown, 1990") == []
+      and G.names_after_commas("Felis concolor Linnaeus, 1771", "Linnaeus, 1771") == [])
 
 # =========================================================================================================
 #  3. the direct fetch, page by page
@@ -784,6 +858,113 @@ check("fetch, records without coordinates wanted: they are written as rows witho
       isinstance(r, dict) and r["written"] == 2 and m.has("Wrote 2 records to") and m.has("1 of them have no coordinates and "
                                                                                            "are rows without a point"), m.lines)
 
+# ---- the independent review of 25 December 2026: a synonym, and a study area of separate buffer circles
+gbif = fresh()
+gbif.records = [record(i) for i in range(3)]
+OLD_NAME = dict(scientificName="Felis concolor Linnaeus, 1771", acceptedScientificName="Puma concolor (Linnaeus, 1771)",
+                species="Puma concolor", taxonKey=2435104, acceptedTaxonKey=2435099, speciesKey=2435099,
+                taxonomicStatus="SYNONYM")            # the name fields of a record filed under an older name, as GBIF
+NOW_NAME = dict(scientificName="Puma concolor (Linnaeus, 1771)", acceptedScientificName="Puma concolor (Linnaeus, 1771)",
+                species="Puma concolor", taxonKey=2435099, acceptedTaxonKey=2435099, speciesKey=2435099,
+                taxonomicStatus="ACCEPTED")           # gave them for Dendroica coronata on 25 December 2026
+gbif.records = [record(0, **OLD_NAME), record(1, **OLD_NAME), record(2, **NOW_NAME)]
+r, o, m = run(taxa="Felis concolor", extent=BOX)
+asked_ = web.asked("/v1/occurrence/search/predicate")[0].json()
+check("synonym: a run through the tool searches under the accepted key and says so among its warnings",
+      isinstance(r, dict) and r["written"] == 3 and m.warned("GBIF treats Felis concolor as an older name (a synonym) of Puma concolor")
+      and [c_["value"] for c_ in asked_["predicate"]["predicates"] if c_.get("key") == "TAXON_KEY"] == ["2435099"],
+      (repr(r)[:120], m.warnings))
+ALERT = ("2 of the 3 records written are filed at GBIF under an older name (a synonym) of their species or group: Felis "
+         "concolor Linnaeus, 1771 (2 records; now Puma concolor (Linnaeus, 1771)). In each record the scientificName field "
+         "holds the name the record is filed under and the species field holds the name GBIF now uses for its species")
+check("older names: after the fetch the run alerts the user to the records filed under an older name, with the names and "
+      "the two fields that tell them apart", m.warned(ALERT), m.warnings)
+md_ = arcpy.metadata.Metadata(o)
+check("older names: the output's metadata says the same, and its link for the species is to the name searched",
+      "Records filed under older names." in (md_.description or "") and "2 of the 3 records written" in (md_.description or "")
+      and "https://www.gbif.org/species/2435099" in (md_.description or "") and ">Puma concolor<" in (md_.description or ""),
+      (md_.description or "")[:600])
+check("older names: the two name fields are kept as GBIF gave them",
+      sorted((x_["scientificName"], x_["species"]) for x_ in table(o)) ==
+      [("Felis concolor Linnaeus, 1771", "Puma concolor")] * 2 + [("Puma concolor (Linnaeus, 1771)", "Puma concolor")],
+      [(x_["scientificName"], x_["species"]) for x_ in table(o)])
+gbif = fresh()
+gbif.records = [record(i, **NOW_NAME) for i in range(3)] + [record(7)]
+r, o, m = run(taxa="Puma concolor; Antilocapra americana", extent=BOX)
+check("older names: a run whose records are all under current names says nothing of older names",
+      isinstance(r, dict) and r["written"] == 4 and not m.warned("older name") and not m.has("older name")
+      and "older names" not in (arcpy.metadata.Metadata(o).description or ""), m.warnings)
+# a Simple download says of no record which name is the accepted one: the two name fields decide
+check("older names, by the two name fields alone: an older name, a current name, a subspecies, a hybrid sign, no species",
+      [G.filed_under_older_name(v_) for v_ in (
+          {"scientificName": "Dendroica coronata (Linnaeus, 1766)", "species": "Setophaga coronata"},
+          {"scientificName": "Setophaga coronata (Linnaeus, 1766)", "species": "Setophaga coronata"},
+          {"scientificName": "Sciurus aberti kaibabensis Merriam, 1904", "species": "Sciurus aberti"},
+          {"scientificName": "Quercus \u00d7 undulata Torr.", "species": "Quercus undulata"},
+          {"scientificName": "Dendroica Gray, 1842", "species": ""})] ==
+      [(True, "Setophaga coronata"), (False, "Setophaga coronata"), (False, "Sciurus aberti"), (False, "Quercus undulata"),
+       (False, "")])
+check("older names: GBIF's own statement on a record wins over the name fields",
+      G.filed_under_older_name({"scientificName": "Puma concolor couguar", "species": "Puma concolor", "_older": True,
+                                "_now": "Puma concolor (Linnaeus, 1771)"}) == (True, "Puma concolor (Linnaeus, 1771)")
+      and G.filed_under_older_name({"scientificName": "Felis concolor", "species": "Puma concolor", "_older": False}) ==
+      (False, "Puma concolor"))
+SYN_ROWS = [dwca_row(1, scientificName="Felis concolor Linnaeus, 1771", species="Puma concolor", taxonKey="2435104"),
+            dwca_row(2, scientificName="Puma concolor (Linnaeus, 1771)", species="Puma concolor", taxonKey="2435099"),
+            dwca_row(3)]
+t_ = G.DownloadFile(make_zip(os.path.join(work, "syn_simple.zip"), SYN_ROWS, simple=True))
+r_ = G.write_points(out_fc(), t_.records())
+t_.close()
+check("older names, a download file: the records filed under an older name are counted with their names",
+      r_.written == 3 and r_.filed_under_older == 1 and r_.older == {("Felis concolor Linnaeus, 1771", "Puma concolor"): 1}
+      and G.older_words(r_).startswith("1 of the 3 records written is filed at GBIF under an older name (a synonym) of its "
+                                       "species or group: Felis concolor Linnaeus, 1771 (1 record; now Puma concolor)."),
+      (r_.written, r_.filed_under_older, r_.older, G.older_words(r_)[:200]))
+r, o, m = run(method=G.METHOD_LOAD, existing_download=os.path.join(work, "syn_simple.zip"))
+check("older names, a download file loaded through the tool: the alert is among the warnings",
+      isinstance(r, dict) and r["written"] == 3 and m.warned("1 of the 3 records written is filed at GBIF under an older name"),
+      (repr(r)[:200], m.warnings))
+many_ = G.WriteResult()
+many_.written, many_.filed_under_older = 100, 12
+many_.older = dict((("Old name %02d" % i_, "New name"), 1 if i_ else 3) for i_ in range(10))
+check("older names: a long list gives the eight names with most records, then how many more",
+      G.older_words(many_).count("; now New name)") == 8 and "Old name 00 (3 records; now New name); Old name 01 (1 record;"
+      in G.older_words(many_) and "; and 2 more names. In each record" in G.older_words(many_), G.older_words(many_))
+# Buffer in a geodatabase makes true curves; two such circles in Web Mercator, straightened and unprojected, could not be
+# merged (arcpy's union raised ValueError), and the tool stopped with an "unexpected error" report.
+WM = arcpy.SpatialReference(3857)
+circle_pts = arcpy.management.CreateFeatureclass(gdb, "circle_pts", "POINT", spatial_reference=WM)[0]
+with arcpy.da.InsertCursor(circle_pts, ["SHAPE@XY"]) as cur_:
+    for xy_ in ((-12410000.0, 4185000.0), (-12409700.0, 4185200.0), (-12400000.0, 4190000.0)):   # the first two overlap
+        cur_.insertRow([xy_])
+circles = arcpy.analysis.Buffer(circle_pts, os.path.join(gdb, "circles"), "500 Meters", dissolve_option="NONE")[0]
+check("buffer circles: the test's study area is three true-curve circles",
+      [g_.hasCurves for (g_,) in arcpy.da.SearchCursor(circles, ["SHAPE@"])] == [True, True, True])
+try:
+    got_ = G.study_area_polygons(layer=circles)
+except Exception as e_:                                                # noqa: BLE001
+    got_ = e_
+check("buffer circles: a study area of separate buffer circles is read, the two that overlap merged into one",
+      isinstance(got_, list) and len(got_) == 2 and all(len(rings_[0]) > 50 for rings_ in got_),
+      repr(got_)[:200] if not isinstance(got_, list) else [len(rings_[0]) for rings_ in got_])
+gbif = fresh()
+gbif.records = [record(i) for i in range(3)]
+r, o, m = run(taxa="Antilocapra americana", study_area=circles)
+check("buffer circles: and the tool runs on it", isinstance(r, dict), repr(r)[:300])
+
+# ---- a projected study area of many vertices with one long straight side (independent review, 2026-12-25) ----------
+# 400 km wide in UTM zone 12, 604 vertices, 600 of them along the south side: the straight north side bows north
+# when it is unprojected. Shapes of 400 vertices or more were not given vertices along their sides before.
+utm12_ = arcpy.SpatialReference(26912)
+many_ = arcpy.Polygon(arcpy.Array([arcpy.Point(300000, 4000000), arcpy.Point(700000, 4000000)]
+                                  + [arcpy.Point(700000 - 400000.0 * i_ / 600, 3960000) for i_ in range(601)]), utm12_)
+mid_ = arcpy.PointGeometry(arcpy.Point(500000, 4000000), utm12_).projectAs(arcpy.SpatialReference(4326)).firstPoint
+end_ = arcpy.PointGeometry(arcpy.Point(300000, 4000000), utm12_).projectAs(arcpy.SpatialReference(4326)).firstPoint
+top_ = G._to_wgs84(many_).extent.YMax
+check("study area: a projected polygon of 604 vertices with a straight side 400 km long keeps the place of that side "
+      "when it is unprojected (its middle lies %.4f degrees north of its ends)" % (mid_.Y - end_.Y),
+      mid_.Y - end_.Y > 0.005 and top_ >= mid_.Y - 1e-4, (top_, mid_.Y, end_.Y))
+
 # ---- request a download
 gbif = fresh()
 gbif.records = [record(i) for i in range(4)]
@@ -912,6 +1093,35 @@ check("existing download, by its key: fetched from GBIF, kept and loaded, with n
       (repr(r), m.lines[:3]))
 check("existing download: the run says that the other choices are not applied again",
       m.has("The other choices (species, dates, kinds of record and so on) were applied by GBIF when the download was made"))
+# (independent review, 25 December 2026) the kept file of ANOTHER download, under the same name, was replaced without a word
+OTHER = "0099999-260101123456789"
+dl_dir = os.path.join(work, G.DOWNLOADS_FOLDER)
+theirs = os.path.join(dl_dir, "Pronghorn.zip")
+with zipfile.ZipFile(theirs, "w") as z_:
+    z_.writestr("occurrence.txt", "\t".join(COLS) + "\n" + dwca_row(7) + "\n")
+    z_.writestr("metadata.xml", "<eml><dataset><title>GBIF Occurrence Download %s</title></dataset></eml>" % OTHER)
+before_ = open(theirs, "rb").read()
+check("kept zip: no file of that name, or the file of this same download: the name is the output's",
+      G.kept_zip_path(dl_dir, "No_Such_Name", KEY) == (os.path.join(dl_dir, "No_Such_Name.zip"), None)
+      and G.kept_zip_path(dl_dir, "Pronghorn", OTHER) == (theirs, None), G.kept_zip_path(dl_dir, "Pronghorn", OTHER))
+check("kept zip: the file of another download stays, and this download's file has its key in its name",
+      G.kept_zip_path(dl_dir, "Pronghorn", KEY) == (os.path.join(dl_dir, "Pronghorn_%s.zip" % KEY),
+                                                    "the file of another GBIF download (%s)" % OTHER),
+      G.kept_zip_path(dl_dir, "Pronghorn", KEY))
+open(os.path.join(dl_dir, "Notes.zip"), "w").write("not a zip at all")
+check("kept zip: a file of that name that is no GBIF download stays too",
+      G.kept_zip_path(dl_dir, "Notes", KEY) == (os.path.join(dl_dir, "Notes_%s.zip" % KEY), "which is not the file of this download"),
+      G.kept_zip_path(dl_dir, "Notes", KEY))
+gbif = fresh()
+gbif.zip_bytes = open(zpath, "rb").read()
+r, o, m = run(method=G.METHOD_LOAD, existing_download=KEY, out=os.path.join(gdb, "Pronghorn"))
+check("kept zip: a run whose output has the name of another download's kept file leaves that file as it was, keeps its own "
+      "beside it, and says so",
+      isinstance(r, dict) and open(theirs, "rb").read() == before_
+      and r["download_file"] == os.path.join(dl_dir, "Pronghorn_%s.zip" % KEY) and os.path.isfile(r["download_file"])
+      and open(r["download_file"], "rb").read() == gbif.zip_bytes
+      and m.has("already holds a file named Pronghorn.zip, the file of another GBIF download (%s), and it was kept as it is. "
+                "The file of this download is named Pronghorn_%s.zip." % (OTHER, KEY)), (repr(r)[:200], m.lines[:6]))
 gbif = fresh()
 r, o, m = run(method=G.METHOD_LOAD, existing_download=' "%s" ' % zpath, extent=arcpy.Extent(-112, 35, -111, 36, spatial_reference=SR84))
 check("existing download, by its file: loaded from the file where it is, and cut to the rectangle given",
@@ -1000,6 +1210,328 @@ check("refused: none of those asked GBIF for records or for a download",
 r, o, m = run(taxa="2440902", out=os.path.join(work, "points.shp"))
 check("refused: an output outside a geodatabase, with an example of the right form",
       isinstance(r, G.GbifError) and "GBIF_occurrences (the field names are too long for a shapefile)" in str(r), repr(r))
+
+# =========================================================================================================
+#  7. the minor faults of the independent review (25 December 2026)
+# =========================================================================================================
+def tried(fn):
+    try:
+        return fn(), None
+    except BaseException as e__:                                      # noqa: BLE001
+        return None, e__
+
+
+# ---- a taxon key that GBIF's taxon service (version 2) does not list and its species service (version 1) knows.
+# The species service's answers here are MADE UP in the form of GBIF's documented name usage: none was seen.
+def species_v1(q):
+    key_ = q.path.rsplit("/", 1)[1]
+    if key_ == "2440902":
+        return {"key": 2440902, "nubKey": 2440902, "datasetKey": G.BACKBONE, "rank": "SPECIES",
+                "scientificName": "Antilocapra americana (Ord, 1815)", "canonicalName": "Antilocapra americana",
+                "taxonomicStatus": "ACCEPTED", "synonym": False}
+    if key_ == "2435104":
+        return {"key": 2435104, "nubKey": 2435104, "datasetKey": G.BACKBONE, "rank": "SPECIES",
+                "scientificName": "Felis concolor Linnaeus, 1771", "canonicalName": "Felis concolor",
+                "taxonomicStatus": "SYNONYM", "synonym": True, "acceptedKey": 2435099,
+                "accepted": "Puma concolor (Linnaeus, 1771)"}
+    if key_ == "100000001":                        # a name of another checklist, not of the backbone
+        return {"key": 100000001, "nubKey": 2440902, "datasetKey": "00000000-0000-0000-0000-00000000abcd",
+                "scientificName": "Antilocapra americana", "rank": "SPECIES", "taxonomicStatus": "ACCEPTED"}
+    return 404, {}, "Entity not found"
+
+
+def v2_lost(status=404):
+    fresh()
+    web.forget()
+    web.answer("/v2/taxon/", status=status, body="Entity not found" if status == 404 else "busy")
+    web.answer("/v1/species/", handler=species_v1)
+    return FakeGbif(web)
+
+
+gbif = v2_lost()
+said, warned = [], []
+got_, e_ = tried(lambda: G.resolve_taxa("Antilocapra americana (2440902)", said.append, warned.append))
+check("taxon key: a key that the taxon service does not list and the species service knows is used, with a warning",
+      got_ == ["2440902"] and len(warned) == 1 and "taxon service did not list the key 2440902" in warned[0]
+      and "The search goes on with the key" in warned[0]
+      and said == ["Species or group: Antilocapra americana (Ord, 1815) (species; GBIF taxon key 2440902)."],
+      (got_, repr(e_), said, warned))
+said, warned = [], []
+got_, e_ = tried(lambda: G.resolve_taxa("2435104", said.append, warned.append))
+check("taxon key: an older name known only to the species service is still searched under its accepted name",
+      got_ == ["2435099"] and any("GBIF treats Felis concolor Linnaeus, 1771 as an older name (a synonym) of Puma concolor "
+                                   "(Linnaeus, 1771) (GBIF taxon key 2435099)" in w_ for w_ in warned),
+      (got_, repr(e_), warned))
+e_ = error_of(lambda: G.resolve_taxa("100000001", [].append, [].append))
+check("taxon key: a key of another checklist, which the species service knows, is refused as no key of the backbone",
+      isinstance(e_, G.GbifError) and "100000001 is not a taxon key in the GBIF backbone taxonomy." in str(e_), repr(e_))
+e_ = error_of(lambda: G.resolve_taxa("999", [].append, [].append))
+check("taxon key: a key that neither service knows is refused",
+      isinstance(e_, G.GbifError) and "999 is not a taxon key in the GBIF backbone taxonomy." in str(e_), repr(e_))
+gbif = v2_lost()
+gbif.records = [record(i) for i in range(3)]
+r, o, m = run(taxa="2440902")
+check("taxon key: a whole run goes on with such a key, and the warning is among its warnings",
+      isinstance(r, dict) and r["written"] == 3 and m.warned("taxon service did not list the key 2440902"),
+      (repr(r)[:200], m.warnings))
+gbif = v2_lost(503)
+e_ = error_of(lambda: G.resolve_taxa("2440902", [].append, [].append))
+check("taxon key: a taxon service in trouble (503) is reported as that, and the species service is not asked",
+      isinstance(e_, G.GbifError) and e_.status == 503 and web.asked("/v1/species/") == [], (repr(e_), web.asked("/v1/species/")))
+
+# ---- a name that GBIF knows in more than one group
+gbif = fresh()
+e_ = error_of(lambda: G.resolve_taxa("Morus", [].append))
+check("names: a name GBIF has more than once is said to be that, with the taxon key as the cure, not a misspelling",
+      isinstance(e_, G.GbifError) and "more than one taxon named \"Morus\"" in str(e_) and "taxon key" in str(e_)
+      and "does not know the name" not in str(e_), repr(e_))
+
+
+# ---- the pages of a direct fetch are added up
+def fetch_pages(records_, total_):
+    gbif_ = fresh()
+    gbif_.records = records_
+    f_ = G.GbifFilter()
+    f_.taxon_keys = ["2440902"]
+    said_, warned_ = [], []
+    got__, e__ = tried(lambda: G.fetch_search(f_, total_, said_.append, lambda p_, t_: None, lambda: False,
+                                              warn=warned_.append))
+    return got__, e__, said_, warned_
+
+
+got_, e_, said, warned = fetch_pages([record(i) for i in range(300)] + [record(i) for i in range(295, 695)], 700)
+check("pages: a record that comes twice (GBIF's holdings changed between two pages) is kept once",
+      got_ is not None and len(got_) == 695 and len(set(o_["key"] for o_ in got_)) == 695, (repr(e_), got_ and len(got_)))
+check("pages: and the run warns of it, with the counts and the method that gives a fixed set",
+      len(warned) == 1 and "GBIF counted 700 records that match, and its pages held 695 different records, with 5 of them "
+      "sent twice (each is written once)." in warned[0] and 'use the method "Request a GBIF download"' in warned[0], warned)
+got_, e_, said, warned = fetch_pages([record(i) for i in range(40)], 500)
+check("pages: fewer than GBIF counted (40 of 500) is warned of",
+      got_ is not None and len(got_) == 40 and len(warned) == 1
+      and "GBIF counted 500 records that match, and its pages held 40 different records." in warned[0]
+      and "sent twice" not in warned[0], (repr(e_), warned))
+got_, e_, said, warned = fetch_pages([record(i) for i in range(650)], 650)
+check("pages: a fetch whose pages add up to the count warns of nothing", got_ is not None and len(got_) == 650 and warned == [],
+      (repr(e_), warned))
+gbif = fresh()
+gbif.records = [record(i) for i in range(300)]
+gbif.says_count = 1000
+r, o, m = run(taxa="2440902")
+check("pages: a whole run that got 300 of the 1,000 GBIF counted writes the 300 and warns",
+      isinstance(r, dict) and r["written"] == 300
+      and m.warned("GBIF counted 1,000 records that match, and its pages held 300 different records."), (repr(r)[:200], m.warnings))
+
+# ---- a server that asks to be left alone
+ra_ = getattr(G, "retry_after", None)
+check("the pause a server asks for: seconds, a date, or nothing",
+      ra_ is not None and (ra_({"Retry-After": "120"}), ra_({"Retry-After": "soon"}), ra_({}), ra_(None),
+                           ra_({"Retry-After": "Thu, 01 Jan 1970 00:10:00 GMT"}, now=0.0)) == (120.0, None, None, None, 600.0))
+
+
+def fetch_refused(after, times, n=10):
+    fresh()
+    web.forget()
+    web.answer("/v1/occurrence/search/predicate", status=429, body="slow down", headers={"Retry-After": after},
+               times=times, method="POST")
+    gbif_ = FakeGbif(web)
+    gbif_.records = [record(i) for i in range(n)]
+    f_ = G.GbifFilter()
+    said_ = []
+    got__, e__ = tried(lambda: G.fetch_search(f_, n, said_.append, lambda p_, t_: None, lambda: False))
+    return got__, e__, said_
+
+
+got_, e_, said = fetch_refused("120", 1)
+check("asked to wait two minutes: the fetch waits what was asked, not 30 seconds, and says so",
+      got_ is not None and len(got_) == 10 and said[:1] == ["GBIF asked this computer to slow down; waiting 2 minutes (1 of 5)."]
+      and 119.0 <= sum(s_ for s_ in clock.slept if s_ >= 0.5) <= 122.0, (repr(e_), said[:1], sum(clock.slept)))
+got_, e_, said = fetch_refused("3600", None)
+check("asked to wait an hour: the fetch stops at once, asks nothing more, and says how long GBIF asked for",
+      isinstance(e_, G.GbifError) and "no more requests for 60 minutes" in str(e_)
+      and len(web.asked("/v1/occurrence/search/predicate")) == 1, (repr(e_), len(web.asked("/v1/occurrence/search/predicate"))))
+fresh()
+web.forget()
+web.answer("/v1/dataset/", status=429, body="slow down")
+gbif = FakeGbif(web)
+titles_, e_ = tried(lambda: G.source_titles(["%08d-0000-0000-0000-000000000000" % i_ for i_ in range(60)], lambda: False))
+check("names of the sources: after GBIF refuses a request for one, it is not asked for the other 59",
+      titles_ == {} and e_ is None and len(web.asked("/v1/dataset/")) <= 4, (repr(e_), len(web.asked("/v1/dataset/"))))
+
+
+# ---- trouble at GBIF while a download is waited for, or fetched
+def is_status(q):
+    return q.path == "/v1/occurrence/download/" + KEY
+
+
+def download_run(prepare, **kw):
+    fresh()
+    web.forget()
+    prepare()
+    gbif_ = FakeGbif(web)
+    gbif_.records = [record(i) for i in range(4)]
+    gbif_.zip_bytes = open(zpath, "rb").read()
+    r__, o__, m__ = run(method=G.METHOD_DOWNLOAD, taxa="2440902", **kw)
+    return gbif_, r__, o__, m__
+
+
+gbif, r, o, m = download_run(lambda: web.answer(is_status, status=502, body="bad gateway", times=3))
+check("download: three failed answers in a row to the question about it do not end the run",
+      isinstance(r, dict) and r["written"] == 2 and r["download_key"] == KEY and len(gbif.requested) == 1
+      and m.has("GBIF could not be asked about download " + KEY), (repr(r)[:300], m.lines[-6:]))
+gbif, r, o, m = download_run(lambda: web.answer(is_status, status=502, body="bad gateway"), max_wait_minutes=2)
+asked_ = len(web.asked(is_status))
+check("download: trouble that lasts past the longest wait stops the run with the key, the way to load it, and a caution "
+      "against asking twice",
+      isinstance(r, G.GbifError) and KEY in str(r) and G.METHOD_LOAD in str(r) and "second download" in str(r)
+      and len(gbif.requested) == 1 and gbif.cancelled == [], repr(r))
+check("download: during the trouble GBIF is asked at growing intervals, a handful of times in two minutes",
+      1 <= asked_ <= 6, asked_)
+gbif, r, o, m = download_run(lambda: web.answer("/files/", status=503, body="busy", times=1))
+check("download: a 503 to the first request for the file is waited out",
+      isinstance(r, dict) and r["written"] == 2 and m.has("GBIF did not send the file of download " + KEY)
+      and len(web.asked("/files/")) == 2, (repr(r)[:300], len(web.asked("/files/"))))
+gbif, r, o, m = download_run(lambda: web.answer("/files/", status=503, body="busy"))
+check("download: a file GBIF goes on refusing: given up after five waits, with the key and the way to load it later",
+      isinstance(r, G.GbifError) and KEY in str(r) and G.METHOD_LOAD in str(r) and len(web.asked("/files/")) == 6,
+      (repr(r), len(web.asked("/files/"))))
+gbif, r, o, m = download_run(lambda: web.answer("/files/", status=404, body="gone"))
+check("download: a file GBIF does not have (404) is reported at once, with the key",
+      isinstance(r, G.GbifError) and KEY in str(r) and len(web.asked("/files/")) == 1, (repr(r), len(web.asked("/files/"))))
+gbif, r, o, m = download_run(lambda: web.answer(lambda q: q.path == "/v1/occurrence/download/request", status=429, body="",
+                                                method="POST"))
+check("download: GBIF refuses the request itself (429): the message is about the account's downloads, not about a fetch",
+      isinstance(r, G.GbifError) and r.status == 429 and "Wait until a download on the account has finished" in str(r)
+      and "request a download instead" not in str(r), repr(r))
+
+# ---- a redirection of the request that carries the sign-in
+other = StandIn()
+other.answer(None, body='"0099999-260101123456789"')
+gbif, r, o, m = download_run(lambda: web.answer(lambda q: q.path == "/v1/occurrence/download/request", status=302, body="",
+                                                headers={"Location": other.url + "v1/occurrence/download/request"},
+                                                method="POST"))
+leaked_ = [a_ for a_ in other.requests if "authorization" in a_.headers]
+check("sign-in: a redirection of the download request to another server is not followed, and the sign-in is not sent there",
+      isinstance(r, G.GbifError) and "another address" in str(r) and leaked_ == [] and PASSWORD not in str(r),
+      (repr(r), other.requests))
+other.close()
+
+# ---- a file that is not a whole zip, with no fault of the transfer to show it
+fresh()
+web.forget()
+web.answer("/files/", body=big[:len(big) // 2], headers={"Content-Type": "application/zip"})
+gbif = FakeGbif(web)
+gbif.zip_bytes = big
+o_ = out_fc()
+kept_ = os.path.join(work, G.DOWNLOADS_FOLDER, os.path.basename(o_) + ".zip")
+open(kept_, "wb").write(big)                 # the good file an earlier run kept for this download
+r, o, m = run(method=G.METHOD_LOAD, existing_download=KEY, out=o_)
+check("a file that came with no fault of transfer and is not a whole zip: not kept, and the earlier file of that name stays",
+      isinstance(r, G.GbifError) and "is not a whole zip file" in str(r) and KEY in str(r)
+      and open(kept_, "rb").read() == big and not os.path.exists(kept_ + ".part"), repr(r))
+
+# ---- a load that writes nothing, and a load with GBIF out of reach
+fresh()
+r, o, m = run(method=G.METHOD_LOAD, existing_download=make_zip(os.path.join(work, "none.zip"), []))
+check("existing download with no records: an empty feature class, with a warning",
+      isinstance(r, dict) and r["written"] == 0 and m.warned("The download holds no records, so the output feature class is empty"),
+      (repr(r)[:200], m.warnings))
+fresh()
+r, o, m = run(method=G.METHOD_LOAD, existing_download=zpath, extent=arcpy.Extent(10, 10, 11, 11, spatial_reference=SR84))
+check("existing download with no record inside the study area given: an empty feature class, with a warning that says why",
+      isinstance(r, dict) and r["written"] == 0 and m.warned("so the output feature class is empty")
+      and m.warned("2 outside the study area given here"), (repr(r)[:200], m.warnings))
+fresh()
+web.forget()                                 # GBIF out of reach: every request gets 404
+r, o, m = run(method=G.METHOD_LOAD, existing_download=zpath)
+check("existing download loaded with GBIF out of reach: the run warns that its DOI and citation are missing, with its page",
+      isinstance(r, dict) and r["download_key"] == KEY and r["doi"] is None and m.warned("DOI and citation")
+      and m.warned("https://www.gbif.org/occurrence/download/" + KEY), (repr(r)[:200], m.warnings))
+fresh()
+r, o, m = run(method=G.METHOD_LOAD, existing_download=zpath)
+check("existing download loaded with GBIF in reach: no such warning", isinstance(r, dict) and r["doi"] == DOI
+      and not m.warned("DOI and citation"), m.warnings)
+
+# ---- GBIF's Simple format: its 50 columns (GBIF's documentation of SIMPLE_CSV), and the fields they leave empty
+SIMPLE_COLS = ("gbifID datasetKey occurrenceID kingdom phylum class order family genus species infraspecificEpithet "
+               "taxonRank scientificName verbatimScientificName verbatimScientificNameAuthorship countryCode locality "
+               "stateProvince occurrenceStatus individualCount publishingOrgKey decimalLatitude decimalLongitude "
+               "coordinateUncertaintyInMeters coordinatePrecision elevation elevationAccuracy depth depthAccuracy eventDate "
+               "day month year taxonKey speciesKey basisOfRecord institutionCode collectionCode catalogNumber recordNumber "
+               "identifiedBy dateIdentified license rightsHolder recordedBy typeStatus establishmentMeans lastInterpreted "
+               "mediaType issue").split()
+NINE = "infoWithheld, dataGeneralized, sex, lifeStage, reproCondition, behavior, county, iucnRedList and photoURL"
+rows_ = []
+for i_ in range(3):
+    v_ = dict((c_, "") for c_ in SIMPLE_COLS)
+    v_.update({"gbifID": str(4011000000 + i_), "datasetKey": DS1, "species": "Antilocapra americana",
+               "scientificName": "Antilocapra americana (Ord, 1815)", "decimalLatitude": "35.2",
+               "decimalLongitude": "-111.6", "license": "CC_BY_4_0", "mediaType": "StillImage"})
+    rows_.append("\t".join(v_[c_] for c_ in SIMPLE_COLS))
+simple50 = os.path.join(work, "simple50.zip")
+with zipfile.ZipFile(simple50, "w") as z_:
+    z_.writestr(KEY + ".csv", "\t".join(SIMPLE_COLS) + "\n" + "\n".join(rows_) + "\n")
+check("Simple format: the test's file has GBIF's 50 columns", len(SIMPLE_COLS) == 50 == len(set(SIMPLE_COLS)))
+got_, e_ = tried(lambda: G.fields_without_column(SIMPLE_COLS))
+check("Simple format: eight of the tool's fields have no column in it (the first photograph is the ninth)",
+      got_ == NINE.replace(" and photoURL", "").split(", "), (got_, repr(e_)))
+fresh()
+r, o, m = run(method=G.METHOD_LOAD, existing_download=simple50)
+check("Simple format: the run names all nine fields that are empty",
+      isinstance(r, dict) and r["written"] == 3 and m.has("9 fields are empty (" + NINE + ")"),
+      (repr(r)[:200], [s_ for s_ in m.lines if "Simple" in s_]))
+fresh()
+web.forget()                                 # GBIF out of reach: no titles of the sources can be had
+r, o, m = run(method=G.METHOD_LOAD, existing_download=simple50)
+check("Simple format with GBIF out of reach: the name of the source is the tenth field named as empty",
+      isinstance(r, dict) and r["written"] == 3 and m.has("10 fields are empty (") and m.has("county, datasetName, "),
+      (repr(r)[:200], [s_ for s_ in m.lines if "Simple" in s_]))
+
+# ---- text is cut by the units a geodatabase counts (a character outside the Basic Multilingual Plane is two)
+EMOJI = "\U0001F600"
+LOC = [f_[3] for f_ in G.FIELDS if f_[0] == "locality"][0]
+wr_ = G.WriteResult()
+cut_ = [G._convert("T", 500, t_, wr_) for t_ in ("x" * 499 + EMOJI, "x" * 250 + EMOJI + "y" * 400, "x" * 498 + EMOJI)]
+check("text: cut to its field by UTF-16 units, never through the middle of a character",
+      cut_ == ["x" * 499, "x" * 250 + EMOJI + "y" * 248, "x" * 498 + EMOJI] and wr_.truncated == 2
+      and all(len(s_.encode("utf-16-le")) // 2 <= 500 for s_ in cut_), [len(s_) for s_ in cut_])
+o_ = out_fc()
+r_, e_ = tried(lambda: G.write_points(o_, iter([(-111.6, 35.2, True, {"gbifID": "1", "locality": "x" * (LOC - 1) + EMOJI})])))
+check("text: a value as long as its field that holds an emoji is written (it stopped the run: 'Field length exceeded')",
+      e_ is None and r_ is not None and r_.written == 1 and r_.truncated == 1, repr(e_))
+
+
+# ---- a rectangle across 180 degrees of longitude
+def spans_(polys_):
+    return sorted((round(min(p_[0] for p_ in poly_[0]), 9), round(max(p_[0] for p_ in poly_[0]), 9))
+                  for poly_ in polys_)
+
+
+for name_, ext_ in (("170 to 190, no coordinate system", arcpy.Extent(170, 50, 190, 60)),
+                    ("170 to 190, WGS 84", arcpy.Extent(170, 50, 190, 60, spatial_reference=SR84)),
+                    ("-190 to -170, WGS 84", arcpy.Extent(-190, 50, -170, 60, spatial_reference=SR84))):
+    got_, e_ = tried(lambda: G.study_area_polygons(extent=ext_))
+    check("rectangle counted past 180 degrees (%s): taken in its two pieces on either side of 180" % name_,
+          got_ is not None and spans_(got_) == [(-180.0, -170.0), (170.0, 180.0)], (repr(e_), got_ and spans_(got_)))
+ww_ = getattr(G, "wide_rectangle_words", lambda e__: "no such function")
+wide_ = ww_(arcpy.Extent(-170, 50, 170, 60))
+check("rectangle more than 180 degrees wide: the words say how wide it is and how to give the one across 180",
+      isinstance(wide_, str) and "340 degrees of longitude wide" in wide_ and "170 to 190" in wide_, wide_)
+check("rectangle: no such words for an ordinary one, one past 180, or one in a projected coordinate system",
+      ww_(BOX) is None and ww_(arcpy.Extent(170, 50, 190, 60)) is None
+      and ww_(arcpy.Extent(300000, 3900000, 700000, 4100000, spatial_reference=utm12_)) is None)
+gbif = fresh()
+gbif.records = [record(i) for i in range(3)]
+r, o, m = run(taxa="2440902", extent=arcpy.Extent(170, 50, 190, 60, spatial_reference=SR84))
+asked_ = web.asked("/v1/occurrence/search/predicate")
+geom_ = [c_["geometry"] for c_ in asked_[0].json()["predicate"]["predicates"] if c_.get("type") == "within"] if asked_ else []
+check("rectangle 170 to 190 through the tool: GBIF is asked for the two pieces, with no longitude past 180",
+      isinstance(r, dict) and len(geom_) == 1 and geom_[0].startswith("MULTIPOLYGON") and "190" not in geom_[0]
+      and "-180 50" in geom_[0] and "180 60" in geom_[0], (repr(r)[:200], geom_))
+gbif = fresh()
+gbif.records = [record(i) for i in range(3)]
+r, o, m = run(taxa="2440902", extent=arcpy.Extent(-170, 50, 170, 60, spatial_reference=SR84))
+check("rectangle -170 to 170 through the tool (what ArcGIS makes of 170 to -170): the run warns of its width",
+      isinstance(r, dict) and m.warned("340 degrees of longitude wide"), (repr(r)[:200], m.warnings))
 
 check("at the end: nothing tried to reach another computer", guard.attempts == [], guard.attempts)
 point.__exit__(None, None, None)

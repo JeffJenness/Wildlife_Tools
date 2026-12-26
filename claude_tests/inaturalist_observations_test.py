@@ -45,6 +45,12 @@ import inaturalist_observations as I  # noqa: E402
 from stand_in_service import StandIn, no_internet, pointed  # noqa: E402
 
 guard = no_internet()                    # from here on, nothing may reach another computer
+# spool files that were in the temporary folder before the suite began are another program's, and no fault of a run
+SPOOLS_BEFORE = set(glob.glob(os.path.join(tempfile.gettempdir(), "inaturalist_*.jsonl.gz")))
+
+
+def spools_left():
+    return sorted(set(glob.glob(os.path.join(tempfile.gettempdir(), "inaturalist_*.jsonl.gz"))) - SPOOLS_BEFORE)
 passed = failed = known = 0
 
 
@@ -158,6 +164,18 @@ TERMS = [{"id": 1, "label": "Life Stage", "values": [{"id": 2, "label": "Adult"}
          {"id": 17, "label": "Alive or Dead", "values": [{"id": 18, "label": "Alive"}, {"id": 19, "label": "Dead"}]}]
 PLACES = [{"id": 40, "name": "Arizona", "display_name": "Arizona, US", "admin_level": 10},
           {"id": 2764, "name": "Arizona", "display_name": "Arizona, Atl\u00e1ntida, HN", "admin_level": 20},
+          # the three places named Georgia, with the center and rectangle iNaturalist gave the reviewers for the first
+          # two (23 December 2026); the town's rectangle is made up, and given as text as some answers give it
+          {"id": 8857, "name": "Georgia", "display_name": "Georgia", "admin_level": 0,
+           "location": "42.1859747148,43.4699940734", "bounding_box_geojson": {"type": "Polygon", "coordinates": [[
+               [40.0102, 41.0385], [40.0102, 43.5845], [46.7214, 43.5845], [46.7214, 41.0385], [40.0102, 41.0385]]]}},
+          {"id": 23, "name": "Georgia", "display_name": "Georgia, US", "admin_level": 10,
+           "location": "32.6386108576,-83.4271400062", "bounding_box_geojson": {"type": "Polygon", "coordinates": [[
+               [-85.605165, 30.355757], [-85.605165, 35.000659], [-80.751429, 35.000659], [-80.751429, 30.355757],
+               [-85.605165, 30.355757]]]}},
+          {"id": 9218, "name": "Georgia", "display_name": "Georgia, US, VT", "admin_level": 30, "location": "44.72,-73.13",
+           "bounding_box_geojson": '{"type": "Polygon", "coordinates": [[[-73.2, 44.68], [-73.2, 44.77], [-73.06, 44.77], '
+                                   '[-73.06, 44.68], [-73.2, 44.68]]]}'},
           {"id": 900, "name": "Coconino", "display_name": "Coconino County, US, AZ", "admin_level": 20},
           {"id": 901, "name": "Kaibab", "display_name": "Kaibab National Forest, AZ, US", "admin_level": None},
           {"id": 902, "name": "Kaibab", "display_name": "Kaibab Plateau, AZ, US", "admin_level": None}]
@@ -170,6 +188,7 @@ class FakeINat:
         self.web = web
         self.observations = []
         self.says_total = None           # what the count says, when not the true number
+        self.by_box = False              # True: a count and a page hold only what lies in the rectangle asked for
         web.answer("/v1/controlled_terms", json={"results": TERMS})
         web.answer("/v1/taxa/", handler=self.taxon_by_id)
         web.answer("/v1/taxa", handler=self.taxa_by_name)
@@ -199,13 +218,25 @@ class FakeINat:
         hits = [p for p in PLACES if str(p["id"]) == pid]
         return {"results": hits} if hits else (404, {}, {"error": "Not found", "status": 404})
 
+    def in_box(self, q):
+        if not self.by_box or q.one("swlng") is None:
+            return list(self.observations)
+        w, s, e, n = (float(q.one(k)) for k in ("swlng", "swlat", "nelng", "nelat"))
+        out = []
+        for o in self.observations:
+            if o.get("location"):
+                lat, lon = (float(x) for x in o["location"].split(","))
+                if s <= lat <= n and w <= lon <= e:
+                    out.append(o)
+        return out
+
     def count(self, q):
-        return {"total_results": len(self.observations) if self.says_total is None else self.says_total,
+        return {"total_results": len(self.in_box(q)) if self.says_total is None else self.says_total,
                 "page": 1, "per_page": 0, "results": []}
 
     def page(self, q):
         above = int(q.one("id_above") or 0)
-        left = [o for o in self.observations if o["id"] > above]
+        left = [o for o in self.in_box(q) if o["id"] > above]
         return {"results": left[:int(q.one("per_page") or 30)]}
 
     def ancestors(self, q):
@@ -281,7 +312,12 @@ p = q.params()
 check("choices: photographs, accuracy, obscured, native, observer and project",
       (p.get("photos"), p.get("acc_below"), p.get("geoprivacy"), p.get("taxon_geoprivacy"), p.get("native"),
        p.get("user_id"), p.get("project_id"), "introduced" in p)
-      == ("true", "100", "open", "open", "true", "maria", "arizona-mammals", False), p)
+      == ("true", "101", "open", "open", "true", "maria", "arizona-mammals", False), p)
+# (independent review, 2026-12-25: the limit itself was sent as acc_below, which takes accuracies LESS than it, so
+# the observations stating exactly the limit were left out under the label "no more than")
+check("choices: 'accuracy no more than' sends the next whole number above the limit, so that the limit itself is kept",
+      [I.acc_below(v) for v in (5, 5.0, 5.5, 31, 0.5, 250)] == ["6", "6", "6", "32", "1", "251"],
+      [I.acc_below(v) for v in (5, 5.0, 5.5, 31, 0.5, 250)])
 q.establishment = I.ESTABLISHMENT_INTRODUCED
 check("choices: introduced", q.params().get("introduced") == "true" and "native" not in q.params())
 
@@ -414,15 +450,53 @@ with pointed(I, PAUSE=0.0):
           and I.resolve_taxa(None, said.append) == ([], []))
     said = []
     check("places: by id", I.resolve_place("900", said.append) == ("900", "Coconino County, US, AZ")
-          and said == ["Place: Coconino County, US, AZ (iNaturalist place id 900)."], said)
-    check("places: of two with the same name, the one of higher standing (a state before a county)",
-          I.resolve_place("Arizona", said.append) == ("40", "Arizona, US"))
+          and said == ["Place: Coconino County, US, AZ (iNaturalist place id 900): county."], said)
     check("places: by the name iNaturalist displays", I.resolve_place("'Kaibab Plateau, AZ, US'", said.append)[0] == "902")
-    refused("places: two of the same name and no standing to choose by: both are listed",
-            lambda: I.resolve_place("Kaibab", said.append), 'iNaturalist has more than one place named "Kaibab". The closest '
-            "are: Kaibab National Forest, AZ, US (id 901); Kaibab Plateau, AZ, US (id 902).")
+    # Jeff, 25 December 2026: a name that several places bear STOPS the tool, and each is listed with what tells it
+    # from the others (until then it went to the place of the highest administrative level, with a warning)
+    refused("places: a name that three places bear stops the tool",
+            lambda: I.resolve_place("Georgia", said.append),
+            'iNaturalist has 3 places named "Georgia", so the tool cannot tell which one is meant, and nothing was fetched.')
+    e_ = error_of(lambda: I.resolve_place("Georgia", said.append))
+    lines_ = str(e_).split("\n")
+    check("places: each place of that name is listed as it is to be given, with its kind, its center and its rough size",
+          lines_[1:] == ["Georgia (8857): country; center 42.19 N, 43.47 E; about 550 km east to west and 280 km north to south",
+                         "Georgia, US (23): state or province; center 32.64 N, 83.43 W; about 450 km east to west and 520 km "
+                         "north to south",
+                         "Georgia, US, VT (9218): town; center 44.72 N, 73.13 W; about 11 km east to west and 10 km north to south"]
+          and lines_[0].endswith("Give one of them as it is written at the start of its line here, with its id in brackets:"),
+          lines_)
+    said = []
+    check("places: each line of that list, given back to the tool, is the place of that line",
+          [I.resolve_place(l_.split(":")[0], said.append) for l_ in lines_[1:]] ==
+          [("8857", "Georgia"), ("23", "Georgia, US"), ("9218", "Georgia, US, VT")]
+          and said[1] == "Place: Georgia, US (iNaturalist place id 23): state or province; center 32.64 N, 83.43 W; about 450 "
+                         "km east to west and 520 km north to south.", said)
+    check("places: the full name that only one of them bears is taken without a stop",
+          I.resolve_place("Georgia, US", said.append) == ("23", "Georgia, US")
+          and I.resolve_place("georgia, us, vt", said.append)[0] == "9218")
+    refused("places: a state's bare name that a county elsewhere bears as well stops the tool too",
+            lambda: I.resolve_place("Arizona", said.append), 'iNaturalist has 2 places named "Arizona"')
+    e_ = error_of(lambda: I.resolve_place("Arizona", said.append))
+    check("places: a place for which iNaturalist gives no center or rectangle is listed with its kind alone",
+          str(e_).split("\n")[1:] == ["Arizona, US (40): state or province", "Arizona, Atl\u00e1ntida, HN (2764): county"], str(e_))
+    check("places: the full name of the state is taken", I.resolve_place("Arizona, US", said.append) == ("40", "Arizona, US"))
+    warned_ = []
+    check("places: a name that one place bears, and a place id, warn of nothing",
+          I.resolve_place("Coconino", said.append, warned_.append)[0] == "900"
+          and I.resolve_place("40", said.append, warned_.append)[0] == "40" and warned_ == [], warned_)
+    refused("places: two of the same name that are neither country, state, county nor town: both are listed",
+            lambda: I.resolve_place("Kaibab", said.append), 'iNaturalist has 2 places named "Kaibab"')
+    check("places: such a place is called an other kind of place",
+          "Kaibab National Forest, AZ, US (901): other kind of place" in str(error_of(lambda: I.resolve_place("Kaibab", said.append))))
     refused("places: a name that fits none", lambda: I.resolve_place("Atlantis", said.append),
             'iNaturalist has no place named exactly "Atlantis".')
+    e_ = error_of(lambda: I.resolve_place("Kaib", said.append))
+    check("places: a name that fits none exactly lists the closest, each as it is to be given",
+          'iNaturalist has no place named exactly "Kaib". The closest are:' in str(e_)
+          and "\nKaibab Plateau, AZ, US (902): other kind of place\n" in str(e_), str(e_))
+    check("places: the rough size is rounded to what it is worth",
+          [I._rough_km(v_) for v_ in (553.4, 46.2, 9.84, 0.4)] == ["550", "46", "9.8", "less than 1"])
     refused("places: an id iNaturalist does not have", lambda: I.resolve_place("123456", said.append),
             "123456 is not an iNaturalist place id.")
     check("places: none asked for", I.resolve_place("  ", said.append) == (None, None))
@@ -484,6 +558,86 @@ check("a service that keeps giving more than it counted (100): the fetch stops b
 e = error_of(lambda: fetch_all(1000, cancel_after=2))
 check("cancelled after two pages: the fetch stops there", isinstance(e, I.Cancelled) and len(web.asked("/v2/observations")) == 2,
       (repr(e), len(web.asked("/v2/observations"))))
+
+
+# (independent review, 2026-12-25: a short, empty or odd answer in the middle of a fetch ended it, and the part
+# fetched was written as a finished result with no warning: 400 of 5,000, or 599 after an answer of 199)
+def fetch_odd(odd, n=1000, has=None):
+    """A fetch of ``n`` counted observations in which the THIRD request for observations gets the answer ``odd``
+    (a function of the request and of the service). ``has``: how many the service really has, when fewer."""
+    fresh()
+    web.forget()
+    seen = {"n": 0}
+    holder = {}
+
+    def page(qr):
+        seen["n"] += 1
+        if odd is not None and seen["n"] == 3:
+            return odd(qr, holder["inat"])
+        return holder["inat"].page(qr)
+
+    web.answer("/v2/observations", handler=page)
+    holder["inat"] = FakeINat(web)
+    holder["inat"].observations = [obs(1000 + i) for i in range(n if has is None else has)]
+    said = []
+    q = I.Query()
+    q.taxon_ids = ["42429"]
+    spool = os.path.join(work, "odd_%d.gz" % len(os.listdir(work)))
+    with pointed(I, PAUSE=0.0):
+        try:
+            got = I.fetch(q, n, said.append, lambda p, t: None, lambda: False, spool)
+        except Exception as e:                                        # noqa: BLE001
+            return e, [], said
+    return got[0], [o["id"] for o in I.spooled(spool)], said
+
+
+WHOLE = list(range(1000, 2000))
+n_got, ids_, said = fetch_odd(lambda qr, inat: {"results": []})
+check("an EMPTY list of results in the middle of a fetch does not end it: it is asked again, and all 1,000 are fetched",
+      n_got == 1000 and ids_ == WHOLE and waits == [], (n_got, len(ids_), waits))
+n_got, ids_, said = fetch_odd(lambda qr, inat: {"results": inat.page(qr)["results"][:199]})
+check("an answer of 199 in the middle of a fetch is not taken for the last: all 1,000 are fetched, none twice",
+      n_got == 1000 and ids_ == WHOLE and waits == [], (n_got, len(ids_), waits))
+n_got, ids_, said = fetch_odd(lambda qr, inat: (200, {"Content-Type": "application/json"}, b""))
+check("an answer with NOTHING in it is a request that failed: a minute's wait, asked again, all 1,000 fetched",
+      n_got == 1000 and ids_ == WHOLE and waits == [60]
+      and said[:1] == ["iNaturalist did not answer; waiting 60 seconds and asking again (1 of 5)."], (n_got, waits, said[:1]))
+n_got, ids_, said = fetch_odd(lambda qr, inat: {"error": "Internal error", "status": 500})
+check("an ERROR sent as a good answer (no list of results) is a request that failed: waited for, asked again, all fetched",
+      n_got == 1000 and ids_ == WHOLE and waits == [60], (n_got, waits))
+n_got, ids_, said = fetch_odd(None, has=400)
+check("a service that has 400 of the 1,000 it counted: asked once more for the rest, then the fetch ends with the 400",
+      n_got == 400 and ids_ == list(range(1000, 1400)) and len(web.asked("/v2/observations")) == 4,
+      (n_got, len(web.asked("/v2/observations"))))
+check("... and the run is to WARN that 600 are not in the output",
+      "counted 1,000 observations that match, and its answers ended after 400: 600 are NOT in the output"
+      in (I.short_words(400, 1000) or "") and "1 is NOT in the output" in (I.short_words(999, 1000) or ""),
+      I.short_words(400, 1000))
+check("... a fetch of as many as were counted warns of nothing; one stopped well past the count says so",
+      I.short_words(450, 450) is None and I.short_words(451, 450) is None
+      and (I.short_words(2200, 100) or "").startswith("The fetch was stopped at 2,200 observations, well past the 100"),
+      (I.short_words(450, 450), I.short_words(2200, 100)))
+
+# the count itself: an answer with no count in it is not "nothing matches"
+inat = fresh()
+web.forget()
+web.answer("/v1/observations", body=b"", times=1)
+inat = FakeINat(web)
+inat.observations = [obs(1), obs(2)]
+q = I.Query()
+q.taxon_ids = ["42429"]
+with pointed(I, PAUSE=0.0):
+    n_counted = I.count(q)
+check("the count: an answer with nothing in it is asked for again, and the count is then read",
+      n_counted == 2 and len(web.asked("/v1/observations")) == 2, (n_counted, len(web.asked("/v1/observations"))))
+inat = fresh()
+web.forget()
+web.answer("/v1/observations", json={"error": "Internal error"})
+with pointed(I, PAUSE=0.0):
+    e = error_of(lambda: I.count(q))
+check("the count: an answer that never holds a count is an error after three tries, and not 'no observations match'",
+      isinstance(e, I.INatError) and "held no count. Nothing was fetched." in str(e)
+      and len(web.asked("/v1/observations")) == 3, (repr(e), len(web.asked("/v1/observations"))))
 
 
 def fetch_with_trouble(rules, n=450):
@@ -558,9 +712,46 @@ check("classification: kingdom to species for each taxon, from the names of its 
                           "family": "Cervidae", "genus": "Odocoileus", "species": "Odocoileus hemionus"}, (lines[42429], lines[5001]))
 check("classification: an identification to genus has no species", "species" not in lines[42428]
       and lines[42428].get("genus") == "Antilocapra", lines[42428])
+
 check("classification: four taxa cost one request, because the other two's ancestors were known by then",
       (n_taxa, n_asked) == (4, 1) and len(web.asked("/v2/taxa/")) == 1
       and web.asked("/v2/taxa/")[0].path == "/v2/taxa/5001,42429", (n_asked, [a.path for a in web.asked("/v2/taxa/")]))
+
+
+# (independent review, 2026-12-25: one refusal while the classification was read threw away the whole fetch)
+def lineages_with_trouble(times, first_ok=0):
+    """The classification of the four taxa, a taxon to a request, with ``times`` refusals (429) after the first
+    ``first_ok`` requests were answered."""
+    fresh()
+    web.forget()
+    if first_ok:
+        web.answer("/v2/taxa/", handler=lambda qr: FakeINat.ancestors(None, qr), times=first_ok)
+    web.answer("/v2/taxa/", status=429, json={"error": "slow down"}, times=times)
+    FakeINat(web)
+    said = []
+    with pointed(I, PAUSE=0.0, TAXA_PER_REQUEST=1):
+        try:
+            return I.lineages(four, lambda p, t: None, lambda: False, say=said.append), said
+        except Exception as e:                                        # noqa: BLE001
+            return e, said
+
+
+got, said = lineages_with_trouble(2)
+check("classification: asked to slow down twice: a minute's wait each time, said in the messages, and then it is read whole",
+      not isinstance(got, Exception) and got[0][42429].get("family") == "Antilocapridae" and waits == [60, 60]
+      and said == ["iNaturalist asked this computer to slow down; waiting 60 seconds (1 of 5).",
+                   "iNaturalist asked this computer to slow down; waiting 60 seconds (2 of 5)."], (repr(got)[:120], waits, said))
+got, said = lineages_with_trouble(6, first_ok=1)
+check("classification: refused six times in a row: given up after five waits, with what was read by then and the number "
+      "of taxa that lack ranks", isinstance(got, I.LineagesLost) and got.status == 429 and waits == [60] * 5
+      and got.lacking == 2 and got.partial[1:] == (4, 1)
+      and got.partial[0][5001] == {"kingdom": "Animalia", "phylum": "Chordata", "class": "Mammalia",
+                                   "order": "Artiodactyla", "family": "Cervidae", "genus": "Odocoileus",
+                                   "species": "Odocoileus hemionus"}
+      and got.partial[0][42429] == {"kingdom": "Animalia", "phylum": "Chordata", "class": "Mammalia",
+                                    "order": "Artiodactyla", "genus": "Antilocapra",
+                                    "species": "Antilocapra americana"},        # (its family was never read)
+      (repr(got)[:160], waits, getattr(got, "lacking", None), getattr(got, "partial", None)))
 
 # =========================================================================================================
 #  5. one observation into one row
@@ -696,7 +887,8 @@ check("run: warnings for points not of research grade and for obscured locations
       m.warned("2 of the points are not research grade") and m.warned("1 of the points have an OBSCURED location"), m.warnings)
 today = datetime.date.today().strftime("%Y-%m-%d")
 cite = ("iNaturalist community. Observations of Antilocapra americana; Odocoileus hemionus eremicus; Antilocapra from a "
-        "rectangle observed between 2020-01-01 and 2024-12-31. Exported from https://www.inaturalist.org on %s." % today)
+        "rectangle (longitude -112 to -111, latitude 35 to 36) observed between 2020-01-01 and 2024-12-31. Exported "
+        "from https://www.inaturalist.org on %s." % today)
 check("run: the citation iNaturalist asks for is given", m.has("iNaturalist asks that records exported from it be cited "
                                                             "in this form: " + cite), [s for s in m.lines if "cited" in s])
 md = arcpy.metadata.Metadata(o)
@@ -710,7 +902,7 @@ check("metadata: the description explains obscured places and links to each spec
 check("metadata: the licenses are in the use limitations",
       "CC0 (no restriction): 1" in (md.accessConstraints or "") and "https://www.inaturalist.org/terms"
       in (md.accessConstraints or ""), md.accessConstraints)
-check("run: nothing is left in the temporary folder", glob.glob(os.path.join(tempfile.gettempdir(), "inaturalist_*.jsonl.gz")) == [])
+check("run: nothing is left in the temporary folder", spools_left() == [], spools_left())
 check("run: every request found an answer prepared, and none went to another computer",
       web.unanswered == [] and guard.attempts == [], (web.unanswered, guard.attempts))
 
@@ -745,14 +937,48 @@ check("a rectangle in a projection: the run says that it leans, and asks for the
       "around it", isinstance(r, dict) and m.has("The rectangle is not square to the lines of longitude and latitude"), m.lines[:2])
 inat = fresh()
 inat.observations = [obs(8001)]
-r, o, m = run(place="Arizona", observer=" maria ", project="arizona-mammals", months=[5, 6], photos_only=True,
+r, o, m = run(place="Arizona, US", observer=" maria ", project="arizona-mammals", months=[5, 6], photos_only=True,
               max_uncertainty_m=250, exclude_obscured=True, establishment=I.ESTABLISHMENT_NATIVE, open_license_only=True)
 c0 = web.asked("/v1/observations")[0]
 check("place, observer, project and the other choices all reach the service",
       (c0.one("place_id"), c0.one("user_id"), c0.one("project_id"), c0.one("month"), c0.one("photos"), c0.one("acc_below"),
        c0.one("geoprivacy"), c0.one("native"), c0.one("quality_grade"))
-      == ("40", "maria", "arizona-mammals", "5,6", "true", "250", "open", "true", "research")
-      and m.has("Place: Arizona, US (iNaturalist place id 40)."), c0.query)
+      == ("40", "maria", "arizona-mammals", "5,6", "true", "251", "open", "true", "research")
+      and m.has("Place: Arizona, US (iNaturalist place id 40): state or province."), c0.query)
+n_before_ = len(web.asked("/v1/observations"))
+r, o, m = run(place="Arizona")
+check("a place name that two places bear: a run through the tool STOPS before any observation is asked for, and writes "
+      "nothing", isinstance(r, I.INatError) and 'iNaturalist has 2 places named "Arizona"' in str(r)
+      and "Arizona, US (40): state or province" in str(r) and len(web.asked("/v1/observations")) == n_before_
+      and not arcpy.Exists(o), repr(r)[:300])
+
+# (independent review, 2026-12-25) a fetch that ends short of the count; a classification that cannot be read
+inat = fresh()
+inat.observations = [obs(9000 + i, lat=35.5, lon=-111.5) for i in range(3)]
+inat.says_total = 9
+r, o, m = run(taxa="42429")
+check("a run whose fetch ends short of the count: the points are written, and a WARNING says how many are not there",
+      isinstance(r, dict) and r.get("written") == 3
+      and m.warned("counted 9 observations that match, and its answers ended after 3: 6 are NOT in the output"),
+      (r, m.warnings))
+inat = fresh()
+inat.observations = [obs(9050 + i, lat=35.5, lon=-111.5) for i in range(3)]
+r, o, m = run(taxa="42429")
+check("a run that fetches as many as were counted warns of no shortfall",
+      isinstance(r, dict) and r.get("written") == 3 and not m.warned("NOT in the output"), (r, m.warnings))
+fresh()
+web.forget()
+web.answer("/v2/taxa/", status=429, json={"error": "slow down"})
+inat = FakeINat(web)
+inat.observations = [obs(9100 + i, lat=35.5, lon=-111.5) for i in range(3)]
+r, o, m = run(taxa="42429")
+rows_ = table(o) if isinstance(r, dict) else []
+check("a run whose classification cannot be read: the points are WRITTEN all the same, with a warning; the species of "
+      "each is there and the higher ranks are empty", isinstance(r, dict) and r.get("written") == 3 and len(rows_) == 3
+      and m.warned("iNaturalist's classification of the taxa could not be read to its end")
+      and m.warned("for 1 of the 1 taxa the fields of the ranks")
+      and [t["species"] for t in rows_] == ["Antilocapra americana"] * 3 and not any(t["family"] for t in rows_)
+      and spools_left() == [], (repr(r)[:200], m.warnings, [(t.get("species"), t.get("family")) for t in rows_]))
 
 # nothing found; a great many; too many
 inat = fresh()
@@ -800,7 +1026,7 @@ arcpy.management.CreateFeatureclass(gdb, os.path.basename(before), "POINT", spat
 r, o, m = run(taxa="42429", out=before)
 check("the service refuses the request for observations: the error carries its reason, and nothing is left in the "
       "temporary folder", isinstance(r, I.INatError) and "iNaturalist returned an error (400). Unknown field" in str(r)
-      and glob.glob(os.path.join(tempfile.gettempdir(), "inaturalist_*.jsonl.gz")) == [], repr(r))
+      and spools_left() == [], repr(r))
 check("the service refuses the request for observations: a feature class already there is left as it was",
       arcpy.Exists(before) and "inatID" not in [f.name for f in arcpy.ListFields(before)])
 inat = fresh()
@@ -840,6 +1066,226 @@ check("refused: an output outside a geodatabase, with an example of the right fo
       and "iNaturalist_observations" in str(r) and "GBIF" not in str(r), repr(r))
 r, o, m = run(taxa="42429", out=os.path.join(gdb, "2024 points"))
 check("refused: an output name a geodatabase cannot hold", isinstance(r, I.INatError) and "must start with a letter" in str(r), repr(r))
+
+# =========================================================================================================
+#  7. the minor faults of the independent review (25 December 2026)
+# =========================================================================================================
+def tried(fn):
+    try:
+        return fn(), None
+    except BaseException as e__:                                      # noqa: BLE001
+        return None, e__
+
+
+# ---- a scientific name that several taxa bear (the names, ranks and ids iNaturalist gave for "Quercus" in the
+# reviewers' recorded run: a genus with a subgenus, a section and a subsection of the same name)
+fresh()
+web.forget()
+web.answer("/v1/taxa", json={"results": [
+    {"id": 47851, "name": "Quercus", "rank": "genus"}, {"id": 861029, "name": "Quercus", "rank": "subgenus"},
+    {"id": 861033, "name": "Quercus", "rank": "section"}, {"id": 1709094, "name": "Quercus", "rank": "subsection"}]})
+FakeINat(web)
+with pointed(I, PAUSE=0.0):
+    e_ = error_of(lambda: I.resolve_taxa("Quercus", [].append))
+check("species: a scientific name that several taxa bear: the ids are listed and the advice is the id alone",
+      isinstance(e_, I.INatError) and 'iNaturalist has more than one taxon named "Quercus".' in str(e_)
+      and "Quercus (genus, id 47851); Quercus (subgenus, id 861029)" in str(e_)
+      and "Give the iNaturalist taxon id of the one you mean" in str(e_) and "Give the scientific name" not in str(e_), repr(e_))
+
+# ---- what the fields say they hold
+desc_ = dict((f_[0], f_[4]) for f_ in I.FIELDS)
+check("fields: the scientific name's description says what the field holds for an observation nobody has identified",
+      "observer's own words" in desc_["scientificName"], desc_["scientificName"])
+check("fields: the species field's description names the hybrid, which has no species", "hybrid" in desc_["species"],
+      desc_["species"])
+
+# ---- the citation
+q_ = I.Query()
+check("citation: a place and a study area given together are both named",
+      "Observations of all taxa from the polygons of ranch within Arizona, US. Exported from"
+      in I.citation([], "Arizona, US", "the polygons of ranch", q_, "2026-12-25"),
+      I.citation([], "Arizona, US", "the polygons of ranch", q_, "2026-12-25"))
+check("citation: a place alone, a study area alone and neither read as before",
+      (" from Arizona, US. " in I.citation([], "Arizona, US", None, q_, "2026-12-25"),
+       " from the polygons of ranch. " in I.citation([], None, "the polygons of ranch", q_, "2026-12-25"),
+       " from the whole world. " in I.citation([], None, None, q_, "2026-12-25")) == (True, True, True))
+inat = fresh()
+inat.observations = [obs(9101, lat=35.5, lon=-111.5)]
+r, o, m = run(taxa="42429", extent=BOX, area_words="a rectangle")
+md_ = arcpy.metadata.Metadata(o) if arcpy.Exists(o) else None
+check("a rectangle: its longitudes and latitudes are in the citation and in the metadata, not only in a message",
+      isinstance(r, dict) and m.has("from a rectangle (longitude -112 to -111, latitude 35 to 36). Exported from")
+      and md_ is not None and "study area: a rectangle (longitude -112 to -111, latitude 35 to 36)" in (md_.summary or "")
+      and "a rectangle (longitude -112 to -111, latitude 35 to 36)" in (md_.credits or ""),
+      (repr(r), [s_ for s_ in m.lines if "cited" in s_], md_ and md_.summary))
+inat = fresh()
+inat.observations = [obs(9102, lat=inside_pt.Y, lon=inside_pt.X)]
+r, o, m = run(taxa="42429", extent=arcpy.Extent(430000, 3900000, 480000, 3950000, spatial_reference=UTM))
+check("a rectangle in a projection: the citation says so, with the longitudes and latitudes it lies inside",
+      isinstance(r, dict) and m.has("from a rectangle in a projected coordinate system (inside longitude -111.7"),
+      (repr(r), [s_ for s_ in m.lines if "cited" in s_]))
+
+# ---- the warning for points that are not of research grade
+inat = fresh()
+inat.observations = [obs(9111, quality_grade="needs_id"), obs(9112)]
+r, o, m = run(taxa="42429", quality_grades=list(I.GRADES))
+check("not research grade: the warning says the community has not yet agreed, not that nobody has confirmed",
+      m.warned("1 of the points are not research grade: the community has not yet agreed on their identification, or they "
+               "lack what is needed to check it.") and not m.warned("nobody has confirmed"), m.warnings)
+
+# ---- the classification: the root of iNaturalist's taxonomy is in every list of ancestors and in no answer
+ROOT = 48460
+rooted = dict((t_, {"id": t_, "rank": NAMES[t_][0], "name": NAMES[t_][1], "ancestor_ids": [ROOT] + ANCESTORS[t_]})
+              for t_ in (42429, 5000, 5001, 42428))
+fresh()
+with pointed(I, PAUSE=0.0, TAXA_PER_REQUEST=1):
+    got_, e_ = tried(lambda: I.lineages(rooted, lambda p_, t_: None, lambda: False))
+asked_ = len(web.asked("/v2/taxa/"))
+check("classification: an ancestor that no answer names does not make every taxon cost a request (2 for these 4, not 4)",
+      got_ is not None and asked_ == 2 and got_[2] == 2 and got_[0][42428].get("family") == "Antilocapridae"
+      and got_[0][5000].get("genus") == "Odocoileus", (repr(e_), asked_, got_ and got_[1:]))
+
+# ---- text is cut by the units a geodatabase counts (an emoji is two of them)
+EMOJI = "\U0001F600"
+o_ = out_fc()
+r_, e_ = tried(lambda: I.write_points(o_, iter([(-111.6, 35.2, True, {"inatID": "1", "description": "x" * 999 + EMOJI})])))
+check("text: notes as long as their field that hold an emoji are written (they stopped the run: 'Field length exceeded')",
+      e_ is None and r_ is not None and r_.written == 1 and r_.truncated == 1
+      and table(o_)[0]["description"] == "x" * 999, repr(e_))
+
+
+# ---- a server that asks to be left alone
+def fetch_refused(after, times, n=450):
+    fresh()
+    web.forget()
+    web.answer("/v2/observations", status=429, json={"error": "slow down"}, headers={"Retry-After": after}, times=times)
+    inat_ = FakeINat(web)
+    inat_.observations = [obs(1000 + i_) for i_ in range(n)]
+    said_ = []
+    qq_ = I.Query()
+    qq_.taxon_ids = ["42429"]
+    with pointed(I, PAUSE=0.0):
+        got__, e__ = tried(lambda: I.fetch(qq_, n, said_.append, lambda p_, t_: None, lambda: False,
+                                           os.path.join(work, "refused.gz")))
+    return got__, e__, said_
+
+
+got_, e_, said = fetch_refused("120", 1)
+check("asked to wait two minutes: the fetch waits what was asked, not one minute, and says so",
+      got_ is not None and got_[0] == 450 and waits == [120]
+      and said[:1] == ["iNaturalist asked this computer to slow down; waiting 2 minutes (1 of 5)."], (repr(e_), waits, said[:1]))
+got_, e_, said = fetch_refused("3600", None)
+check("asked to wait an hour: the fetch stops at once, asks nothing more, and says how long iNaturalist asked for",
+      isinstance(e_, I.INatError) and "no more requests for 60 minutes" in str(e_) and waits == []
+      and len(web.asked("/v2/observations")) == 1, (repr(e_), waits, len(web.asked("/v2/observations"))))
+fresh()
+web.forget()
+web.answer("/v2/observations", status=503, json={"error": "busy"}, headers={"Retry-After": "3600"})
+FakeINat(web)
+with pointed(I, PAUSE=0.0):
+    e_ = error_of(lambda: I._json(I.API + "observations?per_page=1"))
+check("a busy server (503) that asks for an hour is not asked the same thing twice more",
+      isinstance(e_, I.INatError) and e_.status == 503 and len(web.asked("/v2/observations")) == 1,
+      (repr(e_), len(web.asked("/v2/observations"))))
+
+# ---- a study area on both sides of 180 degrees of longitude
+bf_ = getattr(I, "boxes_for", None)
+sq_ = lambda w_, s_, e__, n_: [[(w_, s_), (w_, n_), (e__, n_), (e__, s_), (w_, s_)]]        # noqa: E731
+check("rectangles to ask for: one around a study area that is all on one side",
+      bf_ is not None and bf_([sq_(-112, 35, -111, 36), sq_(-100, 30, -99, 31)]) == [(-112, 30, -99, 36)],
+      bf_ and bf_([sq_(-112, 35, -111, 36), sq_(-100, 30, -99, 31)]))
+check("rectangles to ask for: two, one on each side, for a study area that lies across 180 degrees",
+      bf_ is not None and bf_([sq_(172, 52, 175, 53), sq_(-135, 55, -130, 58), sq_(176, 51, 178, 52)])
+      == [(172, 51, 178, 53), (-135, 55, -130, 58)],
+      bf_ and bf_([sq_(172, 52, 175, 53), sq_(-135, 55, -130, 58), sq_(176, 51, 178, 52)]))
+check("rectangles to ask for: one, when the way across 180 degrees is no shorter",
+      bf_ is not None and bf_([sq_(-80, 0, -70, 10), sq_(70, 0, 80, 10)]) == [(-80, 0, 80, 10)],
+      bf_ and bf_([sq_(-80, 0, -70, 10), sq_(70, 0, 80, 10)]))
+alaska = arcpy.management.CreateFeatureclass(gdb, "across_180", "POLYGON", spatial_reference=SR84)[0]
+with arcpy.da.InsertCursor(alaska, ["SHAPE@"]) as c:
+    c.insertRow((arcpy.Polygon(arcpy.Array([arcpy.Point(172, 52), arcpy.Point(172, 53), arcpy.Point(175, 52)]), SR84),))
+    c.insertRow((arcpy.Polygon(arcpy.Array([arcpy.Point(-135, 55), arcpy.Point(-135, 58), arcpy.Point(-130, 58),
+                                            arcpy.Point(-130, 55)]), SR84),))
+inat = fresh()
+inat.by_box = True
+inat.observations = [obs(9201, lat=52.2, lon=172.5), obs(9202, lat=56, lon=-132), obs(9203, lat=56, lon=0),
+                     obs(9204, lat=52.9, lon=174.5)]           # 9203: far away; 9204: in the rectangle, outside the triangle
+r, o, m = run(study_area=alaska, taxa="42429")
+cnt = web.asked("/v1/observations")
+boxes_ = [tuple(c_.one(k_) for k_ in ("swlng", "swlat", "nelng", "nelat")) for c_ in cnt]
+check("across 180 degrees: iNaturalist is asked for a rectangle on each side, not for the whole band round the world",
+      boxes_ == [("172", "52", "175", "53"), ("-135", "55", "-130", "58")], boxes_)
+check("across 180 degrees: what the two rectangles hold is fetched and cut to the polygons, and the run says so",
+      r == {"written": 2, "matched": 3} and sorted(x_["inatID"] for x_ in table(o)) == ["9201", "9202"]
+      and m.has("iNaturalist has 3 observations that match in the two rectangles around the study area.")
+      and m.has("lies on both sides of 180 degrees of longitude") and m.has("Fetched 3 observations in")
+      and m.has("Left out 1 outside the study area's polygons."), (r, m.lines))
+inat = fresh()
+inat.by_box = True
+inat.observations = [obs(9211, lat=55, lon=175), obs(9212, lat=55, lon=-175), obs(9213, lat=55, lon=0)]
+r, o, m = run(taxa="42429", extent=arcpy.Extent(170, 50, 190, 60, spatial_reference=SR84))
+cnt = web.asked("/v1/observations")
+boxes_ = [tuple(c_.one(k_) for k_ in ("swlng", "swlat", "nelng", "nelat")) for c_ in cnt]
+check("a rectangle typed as 170 to 190: asked for in its two parts, and written whole",
+      boxes_ == [("170", "50", "180", "60"), ("-180", "50", "-170", "60")] and r == {"written": 2, "matched": 2}
+      and not m.has("projected coordinate system") and m.has("The rectangle lies across 180 degrees of longitude"),
+      (boxes_, r, m.lines[:4]))
+check("a rectangle typed as 170 to 190: the citation gives it as it lies",
+      m.has("from a rectangle (longitude 170 across 180 degrees to -170, latitude 50 to 60). Exported from"),
+      [s_ for s_ in m.lines if "cited" in s_])
+inat = fresh()
+inat.observations = [obs(9221)]
+r, o, m = run(taxa="42429", extent=arcpy.Extent(-170, 50, 170, 60, spatial_reference=SR84))
+check("a rectangle -170 to 170 (what ArcGIS makes of 170 to -170): the run warns of its width",
+      isinstance(r, dict) and m.warned("340 degrees of longitude wide"), (repr(r), m.warnings))
+
+# ---- a study area layer with no coordinate system
+nocs = arcpy.management.CreateFeatureclass(gdb, "no_cs_meters", "POLYGON")[0]
+with arcpy.da.InsertCursor(nocs, ["SHAPE@"]) as c:
+    c.insertRow((arcpy.Polygon(arcpy.Array([arcpy.Point(430000, 3900000), arcpy.Point(430000, 3950000),
+                                            arcpy.Point(480000, 3900000)])),))
+inat = fresh()
+inat.observations = [obs(9231)]
+r, o, m = run(study_area=nocs, taxa="42429")
+check("a layer with no coordinate system whose numbers are not degrees: refused, and iNaturalist is asked nothing "
+      "(it was asked for 'longitude 430000 to 180' and the run said that nothing matched)",
+      isinstance(r, I.INatError) and "has no coordinate system" in str(r) and web.asked("/v1/observations") == []
+      and not arcpy.Exists(o), (repr(r), [c_.query for c_ in web.asked("/v1/observations")]))
+nocs2 = arcpy.management.CreateFeatureclass(gdb, "no_cs_degrees", "POLYGON")[0]
+with arcpy.da.InsertCursor(nocs2, ["SHAPE@"]) as c:
+    c.insertRow((arcpy.Polygon(arcpy.Array([arcpy.Point(-112, 35), arcpy.Point(-112, 36), arcpy.Point(-111, 36),
+                                            arcpy.Point(-111, 35)])),))
+inat = fresh()
+inat.observations = [obs(9232, lat=35.5, lon=-111.5)]
+r, o, m = run(study_area=nocs2, taxa="42429")
+check("a layer with no coordinate system whose numbers are degrees is read as degrees, as before",
+      r == {"written": 1, "matched": 1}, repr(r))
+
+# ---- the spool file of a run that fails while the points are written (the judging of 25 December 2026 met one
+# left in the temporary folder; the file was still open when the run tried to remove it)
+inat = fresh()
+inat.observations = [obs(9301 + i_) for i_ in range(5)]
+
+
+def stops_part_way(out_fc_, rows__, **kw_):
+    next(iter(rows__))
+    raise RuntimeError("the output is locked")
+
+
+before_ = spools_left()
+with pointed(I, write_points=stops_part_way):
+    r, o, m = run(taxa="42429")
+left_ = [p_ for p_ in spools_left() if p_ not in before_]
+check("a run that fails while the points are written leaves no spool file in the temporary folder",
+      isinstance(r, RuntimeError) and left_ == [], (repr(r), left_))
+r = None
+import gc                                                         # noqa: E402
+gc.collect()
+for p_ in left_:                                                  # (this check's own file, when it fails)
+    try:
+        os.remove(p_)
+    except OSError:
+        pass
 
 check("at the end: every request found an answer prepared", web.unanswered == [], web.unanswered)
 check("at the end: nothing tried to reach another computer", guard.attempts == [], guard.attempts)

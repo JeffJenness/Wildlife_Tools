@@ -529,6 +529,83 @@ n_v = sum(len(p_[0]) for p_ in pf[0].parts) - 1
 check("a geodatabase circle (a true curve) becomes straight pieces within a four-hundredth of a cell of it",
       n_v > 36 and 0.3 * (1 - math.cos(math.pi / n_v)) <= d.lattice.cell / 400.0 + 1e-9, n_v)
 
+# ---- a file across the 180th meridian (Jeff, 25 December 2026): ERA5 Climate Data writes its longitudes on past
+# 180, and features come from ArcGIS between -180 and 180: a point at 178.8 W is at 181.2 in the file
+across_nc = build("across.nc", E.SET_ERA5, E.STEP_DAILY, ["t2m"], "2025-01-10", "2025-01-11",
+                  box=(179.6, -18.0, 181.2, -17.0), day_offset=0)
+da = S.Era5File(across_nc)
+lons_ = read(across_nc, "lon")
+check("across 180 degrees: the file's cells run from 179.25 on past 180 to 181.5",
+      abs(da.lattice.west - 179.125) < 1e-9 and abs(da.lattice.east - 181.625) < 1e-9 and da.lattice.cols == 10,
+      (da.lattice.west, da.lattice.east))
+check("across 180 degrees: the days' clock of such a file of hours would be that of its middle (UTC-12), not of a "
+      "longitude that does not exist", da.default_offset() == -12, da.default_offset())
+isles = os.path.join(gdb, "isles")
+arcpy.management.CreateFeatureclass(gdb, "isles", "POINT", spatial_reference=wgs)
+arcpy.management.AddField(isles, "Name", "TEXT", field_length=20)
+with arcpy.da.InsertCursor(isles, ["SHAPE@XY", "Name"]) as cur:
+    cur.insertRow([(179.6, -17.4), "west of it"])
+    cur.insertRow([(-178.8, -17.6), "east of it"])
+side_ = []
+try:
+    fi, _k, _w = S.read_features(isles, "Name", da.lattice, side_)
+except TypeError:                                               # an engine from before 25 December 2026
+    fi, _k, _w = S.read_features(isles, "Name", da.lattice)
+cells_ = [tuple(int(v_[0]) if len(v_) else -1 for v_ in S.feature_cells(f, da)[:2]) for f in fi]
+col_west = int(np.argmin(np.abs(lons_ - 179.5)))               # the cell whose center is 179.5 holds 179.6
+col_east = int(np.argmin(np.abs(lons_ - 181.25)))              # ... and 181.25 holds 181.2, which is 178.8 W
+check("across 180 degrees: a point at 179.6 E and a point at 178.8 W each fall in their own cell of the file "
+      "(the second at 181.2)", [c_[1] for c_ in cells_] == [col_west, col_east] and col_east - col_west == 7, cells_)
+check("across 180 degrees: ... and the run is told to say that a feature was matched across the meridian",
+      len(side_) == 1 and "from 179.25 to 181.5" in side_[0] and "1 of the features lies on the other side" in side_[0]
+      and "178.8 W is at 181.2" in side_[0], side_)
+m_ = Msgs()
+out = os.path.join(gdb, "isles_days")
+try:
+    res = S.run(isles, across_nc, out, id_field="Name", summary=S.S_EACH, messages=m_, layer_name="isles")
+    names, rows = table_rows(out)
+    east_ = [r_ for r_ in rows if r_[1] == "east of it"]
+    want_ = read(across_nc, "t2m")[:, int(cells_[1][0]), col_east]
+    check("across 180 degrees: a whole run gives the point at 178.8 W the values of the cell at 181.25, on both days",
+          len(rows) == 4 and len(east_) == 2 and near([r_[names.index("t2m")] for r_ in east_], want_, 1e-4)
+          and not any("no value" in t_ or "outside" in t_ for t_ in m_.warn), (len(rows), east_, m_.warn))
+    check("across 180 degrees: ... and says in its messages that it matched a feature across the meridian",
+          any("on the other side of the 180th meridian" in t_ for t_ in m_.info), m_.info[-6:])
+except Exception as e_:                                         # noqa: BLE001
+    check("across 180 degrees: a whole run", False, repr(e_)[:300])
+# a polygon across the meridian, drawn on a projected map of the Pacific: ArcGIS parts it at 180 degrees
+pdc_ = arcpy.SpatialReference(3832)                            # WGS 1984 PDC Mercator, central meridian 150 E
+per_ = 111319.490793
+south_ = arcpy.PointGeometry(arcpy.Point(179.4, -17.9), wgs).projectAs(pdc_).firstPoint.Y
+north_ = arcpy.PointGeometry(arcpy.Point(179.4, -17.1), wgs).projectAs(pdc_).firstPoint.Y
+ring_ = arcpy.Polygon(arcpy.Array([arcpy.Point((179.4 - 150) * per_, south_), arcpy.Point((179.4 - 150) * per_, north_),
+                                   arcpy.Point((181.4 - 150) * per_, north_), arcpy.Point((181.4 - 150) * per_, south_)]),
+                      pdc_)
+straddle = os.path.join(gdb, "straddle")
+arcpy.management.CreateFeatureclass(gdb, "straddle", "POLYGON", spatial_reference=pdc_)
+with arcpy.da.InsertCursor(straddle, ["SHAPE@"]) as cur:
+    cur.insertRow([ring_])
+fs, _k, _w = S.read_features(straddle, None, da.lattice)
+rows_, cols_, _wt, _how = S.feature_cells(fs[0], da)
+inside_ = sorted(set(int(c_) for c_ in cols_))
+want_cols = [i_ for i_, v_ in enumerate(lons_) if 179.4 < v_ < 181.4]
+check("across 180 degrees: a polygon from 179.4 E to 178.6 W takes the cells on BOTH sides of the meridian, and is "
+      "not said to reach beyond the file", inside_ == want_cols and len(want_cols) == 8
+      and not S.reaches_beyond(fs[0], da.lattice), (inside_, want_cols))
+# nothing is moved for a file between -180 and 180
+before_ = [np.array(p_[0]) for f in feats for p_ in f.parts]
+moved_ = S.to_the_files_side(feats, d.lattice) if hasattr(S, "to_the_files_side") else -1
+check("across 180 degrees: nothing is moved for a file that lies between -180 and 180",
+      moved_ == 0 and all(np.array_equal(a_, p_[0]) for a_, (p_) in zip(before_, [p_ for f in feats for p_ in f.parts])))
+globe_ = PS.Lattice(-180.125, 90.125, 0.25, 721, 1440)        # the whole globe, as Copernicus gives it from 180 W
+gp_ = [pt(1, 179.95, 10.0), pt(2, -179.95, 10.0), pt(3, 0.0, 10.0)]
+moved_ = S.to_the_files_side(gp_, globe_) if hasattr(S, "to_the_files_side") else -1
+check("across 180 degrees: in a file of the whole globe a point at 179.95 E falls in the first cell (centered on "
+      "180 W, half of it east of the meridian)", moved_ == 1 and abs(float(gp_[0].parts[0][0][0]) + 180.05) < 1e-9
+      and float(gp_[1].parts[0][0][0]) == -179.95 and float(gp_[2].parts[0][0][0]) == 0.0,
+      [float(g_.parts[0][0][0]) for g_ in gp_])
+da.close()
+
 m_ = Msgs()
 out = os.path.join(gdb, "by_month")
 res = S.run(pts, days_nc, out, id_field="Name", summary=S.S_MONTH, messages=m_, layer_name="pts_utm")
@@ -675,6 +752,287 @@ for path_ in (REAL_ERA5, REAL_LAND):
     src.close()
 
 # ==========================================================================================================
+#  G2. the independent review of 25 December 2026
+# ==========================================================================================================
+# ---- a statistic's column never takes the name of a variable the file holds ---------------------------------
+# The file of days holds t2m and also t2m_max and t2m_min (the day's highest and lowest temperature). With the
+# highest and lowest cell asked for, the column t2m_max was the highest CELL of t2m, and the variable t2m_max
+# was renamed t2m_max_1, without a word.
+alone = S.run(polys, days_nc, os.path.join(gdb, "names_alone"), summary=S.S_ALL, variables=["t2m_max", "t2m_min"],
+              messages=Msgs())
+n_a, r_a = table_rows(alone["table"])
+cells_ = S.run(polys, days_nc, os.path.join(gdb, "names_cells"), summary=S.S_ALL, statistics=S.STATISTICS,
+               variables=["t2m"], messages=Msgs())
+n_c, r_c = table_rows(cells_["table"])
+for where_, tag_ in ((os.path.join(gdb, "names_both"), "a geodatabase table"), (os.path.join(folder, "names_both.dbf"), "a dBASE table")):
+    m_ = Msgs()
+    both = S.run(polys, days_nc, where_, summary=S.S_ALL, statistics=S.STATISTICS, variables=["t2m", "t2m_max", "t2m_min"],
+                 messages=m_)
+    n_b, r_b = table_rows(both["table"])
+    check("names, {}: the column t2m_max is the variable t2m_max (the day's highest temperature) and t2m_min the variable "
+          "t2m_min".format(tag_),
+          "t2m_max" in n_b and "t2m_min" in n_b and near(r_b[0][n_b.index("t2m_max")], r_a[0][n_a.index("t2m_max")], 1e-5)
+          and near(r_b[0][n_b.index("t2m_min")], r_a[0][n_a.index("t2m_min")], 1e-5),
+          (n_b, r_b[0][n_b.index("t2m_max")] if "t2m_max" in n_b else None, r_a[0][n_a.index("t2m_max")]))
+    # Jeff, 25 December 2026: t2m_max_1 for dBASE (ten letters); elsewhere a name long enough to be clear
+    hi_, lo_ = ("t2m_max_1", "t2m_min_1") if where_.endswith(".dbf") else ("t2m_highest_cell", "t2m_lowest_cell")
+    check("names, {}: the highest and lowest cell of t2m have columns of their own, {} and {}, with the right "
+          "numbers".format(tag_, hi_, lo_),
+          hi_ in n_b and lo_ in n_b
+          and near(r_b[0][n_b.index(hi_)], r_c[0][n_c.index("t2m_max")], 1e-5)
+          and near(r_b[0][n_b.index(lo_)], r_c[0][n_c.index("t2m_min")], 1e-5)
+          and r_c[0][n_c.index("t2m_max")] != r_a[0][n_a.index("t2m_max")], n_b)
+    check("names, {}: a statistic whose name no variable has keeps the name the help gives it (t2m_sd)".format(tag_),
+          "t2m_sd" in n_b and not [n_ for n_ in n_b if n_.startswith("t2m_sd_")], n_b)
+    check("names, {}: the run says which column holds which".format(tag_),
+          any(t.startswith("The column t2m_max holds the variable t2m_max, which the file has. The highest cell of t2m")
+              and t.endswith("is in the column {}.".format(hi_)) for t in m_.warn)
+          and any("The lowest cell of t2m" in t and t.endswith("is in the column {}.".format(lo_)) for t in m_.warn), m_.warn)
+    if not where_.endswith(".dbf"):
+        al_ = dict((f_.name, f_.aliasName) for f_ in arcpy.ListFields(both["table"]))
+        check("names, a geodatabase table: the alias of each of the two columns says which it is",
+              al_.get("t2m_highest_cell", "").endswith(": highest cell") and not al_["t2m_max"].endswith("highest cell"),
+              (al_.get("t2m_highest_cell"), al_["t2m_max"]))
+check("names: a table without the two variables is named as before, and nothing is said",
+      "t2m_max" in n_c and "t2m_max_1" not in n_c and "t2m_highest_cell" not in n_c
+      and cells_.get("stat_renamed") in (None, []), n_c)
+
+# ---- a feature that lies partly beyond the file's cells ---------------------------------------------------------
+edge = os.path.join(gdb, "edge_polys")
+arcpy.management.CreateFeatureclass(gdb, "edge_polys", "POLYGON", spatial_reference=nad83)
+lt_ = d.lattice
+with arcpy.da.InsertCursor(edge, ["SHAPE@"]) as cur:
+    for x0, y0, x1, y1 in ((lt_.west + 0.1, lt_.north - 0.2, lt_.west + 0.6, lt_.north + 0.4),        # reaches north of the file
+                           (lt_.west + 0.1, lt_.south + 0.05, lt_.west + 0.6, lt_.south + 0.45),      # inside
+                           (lt_.east + 1.0, lt_.south, lt_.east + 1.4, lt_.north)):                   # wholly outside
+        cur.insertRow([arcpy.Polygon(arcpy.Array([arcpy.Point(x0, y0), arcpy.Point(x0, y1), arcpy.Point(x1, y1),
+                                                  arcpy.Point(x1, y0), arcpy.Point(x0, y0)]), nad83)])
+m_ = Msgs()
+res = S.run(edge, days_nc, os.path.join(gdb, "edge_out"), summary=S.S_ALL, variables=["t2m"], messages=m_)
+ef, _k, _w = S.read_features(edge, None, d.lattice)
+check("beyond the file: a polygon that reaches north of the file's cells does; one inside does not",
+      S.reaches_beyond(ef[0], d.lattice) and not S.reaches_beyond(ef[1], d.lattice) and S.reaches_beyond(ef[2], d.lattice))
+check("beyond the file: the run WARNS that the polygon is summarized from the part the file covers, and names it alone",
+      [t for t in m_.warn if t.startswith("1 feature(s) reach beyond the area that the file's cells cover")
+       and "object ID(s) {}.".format(ef[0].oid) in t and "not those of the whole features" in t] != [], m_.warn)
+check("beyond the file: the polygon wholly outside is said to have no values, as before, and not counted with the first",
+      any(t.startswith("1 feature(s) have no values at all") and "object ID(s) {}.".format(ef[2].oid) in t for t in m_.warn), m_.warn)
+m_ = Msgs()
+S.run(polys, days_nc, os.path.join(gdb, "edge_none"), summary=S.S_ALL, variables=["t2m"], messages=m_)
+check("beyond the file: features inside the file bring no such warning", not [t for t in m_.warn if "reach beyond" in t], m_.warn)
+
+# ---- a cell with a value in some time steps of a period and none in others --------------------------------------
+gap_nc = os.path.join(work, "gap.nc")
+shutil.copyfile(days_nc, gap_nc)
+ds_ = netCDF4.Dataset(gap_nc, "r+")
+r1_, c1_ = want[0]
+ds_.variables["t2m"][9, :, :] = np.ma.masked                    # 10 January: no cell has a value
+ds_.variables["tp"][40, r1_, c1_] = np.ma.masked                # 10 February: one cell has none
+ds_.close()
+m_ = Msgs()
+res = S.run(pts, gap_nc, os.path.join(gdb, "gap_out"), id_field="Name", summary=S.S_MONTH, variables=["t2m", "tp"], messages=m_)
+names, rows = table_rows(res["table"])
+by_ = {(r_[names.index("Name")], r_[names.index("Period")]): r_ for r_ in rows}
+check("a gap: a month with one day that no cell has a value for is empty at every feature (the rule as it is), and the "
+      "other month is not",
+      all(by_[("site %d" % i, "2025-01")][names.index("t2m")] is None for i in range(3))
+      and all(by_[("site %d" % i, "2025-02")][names.index("t2m")] is not None for i in range(3)),
+      [(k_, r_[names.index("t2m")]) for k_, r_ in sorted(by_.items())])
+check("a gap: the run WARNS of it, with the variable, the period, and that no cell is left",
+      any(t.startswith("t2m: in 1 period(s) some of the cells have a value in some time steps and none in others.")
+          and "2025-01" in t and "In 1 of them no cell is left, so every feature is empty: 2025-01." in t for t in m_.warn), m_.warn)
+check("a gap in one cell: the point on it has no total for that month, the others have, and the warning names the month "
+      "without saying that no cell is left",
+      by_[("site 0", "2025-02")][names.index("tp")] is None and by_[("site 1", "2025-02")][names.index("tp")] is not None
+      and any(t.startswith("tp: in 1 period(s)") and "2025-02" in t and "no cell is left" not in t for t in m_.warn), m_.warn)
+# Jeff, 25 December 2026: a time step that is in the file and holds no value is what ERA5 gave. It is never dropped
+# (a table with a row for each time step shows it, empty), and it is never counted as a LACKING time step.
+check("an empty time step: the warning says that it is not a missing time step, and that Keep does not apply to it",
+      any('they are not missing time steps: N_Steps counts them, and "Keep periods that lack some of their time steps" does '
+          'not apply to them' in t for t in m_.warn), m_.warn)
+check("an empty time step: N_Steps of the month that holds it is the whole month, as N_Expected is",
+      (by_[("site 0", "2025-01")][names.index("N_Steps")], by_[("site 0", "2025-01")][names.index("N_Expected")]) == (31, 31),
+      (by_[("site 0", "2025-01")][names.index("N_Steps")], by_[("site 0", "2025-01")][names.index("N_Expected")]))
+mk_ = Msgs()
+resk_ = S.run(pts, gap_nc, os.path.join(gdb, "gap_keep"), id_field="Name", summary=S.S_MONTH, variables=["t2m", "tp"],
+              keep_incomplete=True, messages=mk_)
+nk_, rk_ = table_rows(resk_["table"])
+byk_ = {(r_[nk_.index("Name")], r_[nk_.index("Period")]): r_ for r_ in rk_}
+check("an empty time step: with Keep checked the month is empty all the same (Keep is for time steps absent from the file)",
+      all(byk_[("site %d" % i, "2025-01")][nk_.index("t2m")] is None for i in range(3))
+      and sorted(byk_) == sorted(by_), sorted(byk_)[:4])
+me_ = Msgs()
+rese_ = S.run(pts, gap_nc, os.path.join(gdb, "gap_each"), id_field="Name", summary=S.S_EACH, variables=["t2m", "tp"], messages=me_)
+ne_, re_ = table_rows(rese_["table"])
+tenth_ = [r_ for r_ in re_ if r_[ne_.index("Start_Date")] == datetime.datetime(2025, 1, 10)]
+ninth_ = [r_ for r_ in re_ if r_[ne_.index("Start_Date")] == datetime.datetime(2025, 1, 9)]
+check("an empty time step, a row for each time step: the row of the empty day is WRITTEN for every feature, with no "
+      "value for the variable that has none and the value of the variable that has one",
+      len(tenth_) == 3 and all(r_[ne_.index("t2m")] is None and r_[ne_.index("tp")] is not None for r_ in tenth_)
+      and len(ninth_) == 3 and all(r_[ne_.index("t2m")] is not None for r_ in ninth_)
+      and len(re_) == 3 * len(set(r_[ne_.index("Start_Date")] for r_ in re_)),
+      (len(tenth_), [(r_[ne_.index("t2m")], r_[ne_.index("tp")]) for r_ in tenth_], len(re_)))
+defs_ = dict((f_[0], f_[4]) for f_ in rese_.get("fields") or [])
+check("an empty time step: the definition of N_Steps says that a time step with no value counts",
+      "counts here whether or not it holds a value" in (defs_.get("N_Steps") or ""), defs_.get("N_Steps"))
+m_ = Msgs()
+S.run(pts, days_nc, os.path.join(gdb, "gap_none"), id_field="Name", summary=S.S_MONTH, variables=["t2m", "tp"], messages=m_)
+check("a gap: a file without gaps brings no such warning", not [t for t in m_.warn if "none in others" in t], m_.warn)
+
+
+# ==========================================================================================================
+#  The minor faults of the independent review (25 December 2026). The check of each fault was seen to fail on
+#  the engine as it stood before the fix; the checks that say "as before" pass on both.
+# ==========================================================================================================
+def tried(fn):
+    """(what fn gave, None) or (None, the error it raised): a check must FAIL on an engine without the fix, and
+    not stop the suite."""
+    try:
+        return fn(), None
+    except Exception as e_:                                      # noqa: BLE001
+        return None, e_
+
+
+D_ = datetime.date
+span_, err_ = tried(lambda: (h.days_span(S.S_DAY, None), h.days_span(S.S_EACH), h.days_span(S.S_DAY, 10),
+                             d.days_span(S.S_MONTH), h.days_span(S.S_DAY, 99)))
+check("the file's days as a run places them: a file of hours on the clock UTC-6 begins on 31 January, on UTC+10 it "
+      "ends on 4 February; each hour on its own, and a file of days, keep the dates of their stamps",
+      err_ is None and span_ == ((D_(2025, 1, 31), D_(2025, 2, 3)), (D_(2025, 2, 1), D_(2025, 2, 3)),
+                                 (D_(2025, 2, 1), D_(2025, 2, 4)), (D_(2025, 1, 1), D_(2025, 2, 28)),
+                                 (D_(2025, 1, 31), D_(2025, 2, 3))), span_ or repr(err_))
+
+# -- the whole span of a file of hours, with limits of dates that cut an hour of the amounts
+PH = pt(1, *center(h, 0, 0))
+rw = S.summarize(h, [PH], variables=["t2m", "tp"], summary=S.S_ALL, date_from="2025-02-01", date_to="2025-02-03")
+check("the whole span, west of Greenwich: an amount whose last hour the limit of dates cuts lacks no time step, "
+      "and the row counts 66 of 66",
+      not rw["partial"] and (rw["rows"][0].steps, rw["rows"][0].expected) == (66, 66),
+      (rw["partial"], rw["rows"][0].steps, rw["rows"][0].expected))
+check("the whole span: its label names the clock its hours are on, and fits the Period column",
+      rw["rows"][0].label == "2025-02-01 00:00 to 2025-02-03 17:00 UTC-6" and len(rw["rows"][0].label) <= 50
+      and [f_[3] for f_ in S.table_plan(rw)[0] if f_[0] == "Period"] == [50]
+      and "on the days' clock UTC-6" in S.period_definition(rw), rw["rows"][0].label)
+re_ = S.summarize(h, [PH], variables=["t2m", "tp"], summary=S.S_ALL, date_from="2025-02-01", date_to="2025-02-03",
+                  day_offset=10)
+check("the whole span, east of Greenwich: the amounts have an hour more than the values of the moment, and "
+      "N_Steps does not pass N_Expected (63 of 63)",
+      not re_["partial"] and (re_["rows"][0].steps, re_["rows"][0].expected) == (63, 63)
+      and re_["rows"][0].label.endswith(" UTC+10"), (re_["partial"], re_["rows"][0].steps, re_["rows"][0].expected))
+rn_ = S.summarize(h, [PH], variables=["t2m", "tp"], summary=S.S_ALL)
+check("the whole span without dates: 72 of 72 for both, and the values are as before",
+      not rn_["partial"] and (rn_["rows"][0].steps, rn_["rows"][0].expected) == (72, 72)
+      and near(rn_["values"]["tp"]["mean"][0, 0], read(hours_nc, "tp")[:, 0, 0].sum()),
+      (rn_["rows"][0].steps, rn_["rows"][0].expected))
+fd_ = {f_[0]: f_ for f_ in S.table_plan(S.summarize(h, [PH], variables=["t2m", "tp"], summary=S.S_DAY,
+                                                    keep_incomplete=True))[0]}
+check("N_Steps and N_Expected say that they are the most among the variables, and why the variables of a file of "
+      "hours may differ", "the most among the variables" in fd_["N_Steps"][4]
+      and "belong to the hour that ends at the time stamp" in fd_["N_Steps"][4]
+      and "the most among the variables" in fd_["N_Expected"][4], fd_["N_Steps"][4])
+
+# -- nothing to summarize: the true cause
+raises("nothing to summarize: a season whose months the file does not hold is named as the cause",
+       S.Era5SummaryError, lambda: S.summarize(h, [PH], summary=S.S_OWN, first_month="June", last_month="August"),
+       "none of them lies in the months of the season, June to August")
+raises("nothing to summarize: the steadiness alone, with each hour as a row, is named as the cause",
+       S.Era5SummaryError, lambda: S.summarize(h, [PH], variables=["steady10"], summary=S.S_EACH),
+       "an hour on its own has none")
+raises("nothing to summarize: dates outside the file are the cause, as before", S.Era5SummaryError,
+       lambda: S.summarize(h, [PH], date_from="2030-01-01"), "The file holds no time step in the span of dates")
+raises("nothing to summarize: periods that lack time steps are the cause, as before", S.Era5SummaryError,
+       lambda: S.summarize(d, [PH], summary=S.S_SEASON), "Keep periods")
+
+# -- averages across the years say so in each column
+PM = pt(1, *center(m, 0, 0))
+ra_ = S.summarize(m, [PM], variables=["gust10", "t2m", "wd10"], summary=S.S_MONTH, across_years=True)
+fa_ = {f_[0]: f_ for f_ in S.table_plan(ra_)[0]}
+check("across the years: the alias and the definition of a variable's column say that the number is an average "
+      "across the years", fa_["gust10"][2].startswith(m.vars["gust10"].name + ", highest, averaged across the years (")
+      and "Across the years: the number is worked out for the period of each year" in fa_["gust10"][4]
+      and "averaged across the years" in fa_["t2m"][2] and "Across the years:" in fa_["wd10"][4], fa_["gust10"][2:5])
+check("across the years: the columns of the years' lowest, highest and spread say what they are, as before",
+      "averaged across the years" not in fa_["gust10_yhi"][2] and fa_["gust10_yhi"][2].endswith(": highest year")
+      and "Across the years:" not in fa_["gust10_ysd"][4], fa_["gust10_yhi"][2:5])
+fw_ = S.table_plan(ra_, S.L_WIDE)[0]
+check("across the years: so do the columns of the table with a row for each feature",
+      all("averaged across the years" in f_[2] for f_ in fw_ if f_[0].startswith("gust10_") and not f_[0].endswith(
+          ("_ylo", "_yhi", "_ysd"))), [f_[2] for f_ in fw_][:4])
+rs_ = S.summarize(m, [PM], variables=["gust10"], summary=S.S_MONTH)
+check("without the average across the years the alias and the definition are as before",
+      [f_[2] for f_ in S.table_plan(rs_)[0] if f_[0] == "gust10"] == [S.alias(m.vars["gust10"])]
+      and "averaged" not in S.alias(m.vars["gust10"])
+      and not [f_ for f_ in S.table_plan(rs_)[0] if "Across the years" in str(f_[4])])
+
+# -- the months of the day's highest and lowest temperature
+rm_ = S.summarize(m, [PM], variables=["t2m", "t2m_max", "t2m_min"], summary=S.S_EACH)
+want_ = ("The months are months of UTC. The exception: t2m_max and t2m_min are made of days of the clock UTC-6, so "
+         "their months begin and end 6 hours after the months of UTC.")
+check("a file of months made on the clock UTC-6: the table's definitions and the messages give the months of the "
+      "day's highest and lowest temperature as the exception",
+      S._clock_sentence(rm_) == want_ and any(want_.replace("The months are months", "The months are the file's own, "
+                                                             "months") == l_ for l_ in S.how_words(rm_, "point")),
+      S._clock_sentence(rm_))
+rm_ = S.summarize(m, [PM], variables=["t2m", "tp"], summary=S.S_EACH)
+check("... and without those two variables the sentence is as before", S._clock_sentence(rm_) ==
+      "The months are months of UTC.", S._clock_sentence(rm_))
+
+# -- each hour averaged across the years is an hour of UTC
+rh_ = S.summarize(h, [PH], variables=["t2m", "tp"], summary=S.S_EACH, across_years=True)
+hw_ = " ".join(S.how_words(rh_, "point"))
+check("each hour averaged across the years: the sentences say hours of UTC, and nothing of a days' clock in use",
+      "one hour of the year" in hw_ and "no days' clock is used" in hw_ and "midnight to midnight" not in hw_, hw_[:400])
+m_ = Msgs()
+S.run(pts, hours_nc, os.path.join(gdb, "each_across"), summary=S.S_EACH, across_years=True, variables=["t2m"],
+      messages=m_)
+check("... and the run names no days' clock", not [l_ for l_ in m_.info if l_.startswith("The days' clock")],
+      [l_ for l_ in m_.info if "clock" in l_])
+m_ = Msgs()
+S.run(pts, hours_nc, os.path.join(gdb, "day_clock"), summary=S.S_DAY, variables=["t2m"], messages=m_)
+check("... while a run by day names it, as before", [l_ for l_ in m_.info if l_.startswith("The days' clock: UTC-6")],
+      m_.info)
+
+# -- features with no coordinate system
+no_cs = os.path.join(gdb, "no_cs")
+arcpy.management.CreateFeatureclass(gdb, "no_cs", "POINT")
+with arcpy.da.InsertCursor(no_cs, ["SHAPE@XY"]) as cur:
+    cur.insertRow([center(d, 1, 2)])
+m_ = Msgs()
+S.run(no_cs, days_nc, os.path.join(gdb, "no_cs_out"), summary=S.S_ALL, variables=["t2m"], messages=m_)
+check("features with no coordinate system whose numbers look like degrees: the run warns that they were taken as "
+      "degrees on WGS 84", len([w_ for w_ in m_.warn if "have no coordinate system" in w_
+                                and "taken as degrees on WGS 84" in w_]) == 1, m_.warn)
+m_ = Msgs()
+S.run(pts, days_nc, os.path.join(gdb, "has_cs_out"), summary=S.S_ALL, variables=["t2m"], messages=m_)
+check("... and features with a coordinate system bring no such warning", not [w_ for w_ in m_.warn
+                                                                             if "no coordinate system" in w_], m_.warn)
+
+# -- the hint of bilinear interpolation is not for a point outside the file's cells
+far_ = os.path.join(gdb, "far_pt")
+arcpy.management.CreateFeatureclass(gdb, "far_pt", "POINT", spatial_reference=wgs)
+with arcpy.da.InsertCursor(far_, ["SHAPE@XY"]) as cur:
+    cur.insertRow([(-80.0, 30.0)])
+m_ = Msgs()
+S.run(far_, days_nc, os.path.join(gdb, "far_out"), summary=S.S_ALL, variables=["t2m"], messages=m_)
+none_ = [w_ for w_ in m_.warn if "have no values at all" in w_]
+check("a point outside the file's cells has no values, and the warning does not offer bilinear interpolation",
+      len(none_) == 1 and "bilinear" not in none_[0], none_)
+
+# -- the dialog's estimate plans the periods once for each kind of time, not once for each variable
+calls_ = []
+real_plan_ = S.plan_periods
+S.plan_periods = lambda *a_, **k_: (calls_.append(1), real_plan_(*a_, **k_))[1]
+try:
+    est_ = S.estimate(h, None, summary=S.S_DAY, keep_incomplete=True)
+finally:
+    S.plan_periods = real_plan_
+check("the dialog's estimate plans twice at most (the values of the moment, and the hours that end at the stamp), "
+      "and its numbers are those of a plan for each variable",
+      len(calls_) <= 2 and est_[0] == 4 and est_[1] == sum(
+          len(p_.steps) * len(u_.inputs) for u_ in S.plan_units(h, S.codes_for(h, None, S.S_DAY)[0])
+          for p_ in real_plan_(h.times(u_.ending, -6, S.S_DAY), S.HOURLY, S.S_DAY)), (len(calls_), est_))
+
+# ==========================================================================================================
 #  H. the tool in the toolbox: its dialog pass by pass, and a run through arcpy (from a COPY of the toolbox)
 # ==========================================================================================================
 copy_dir = os.path.join(work, "Toolboxes_copy")
@@ -809,6 +1167,49 @@ check("in a model, a file that an earlier step will write is a warning, and ever
       "era5_data" in warns and "Nothing is at" in warns["era5_data"] and "era5_data" not in errs
       and dlg.b["variables"].filter.list == S.catalog_labels(), (errs, warns))
 
+
+# -- the minor faults of the independent review (25 December 2026), in the dialog
+check("in a model, a file still to be written: the days' clock is offered, and the warning says when it counts",
+      dlg.b["day_utc_offset"].enabled and "counts only if the file turns out to hold hours" in warns.get("era5_data", ""),
+      (dlg.b["day_utc_offset"].enabled, warns))
+dl = Dialog().opened()
+dl.sets("in_features", pts).sets("era5_data", hours_nc)
+steady_ = [l_ for l_ in h_labels if S.code_of(l_) == "steady10"]
+check("a file of hours with each hour as a row: the tool does not check the steadiness, which a run would leave out; "
+      "the dates are those of the stamps",
+      len(steady_) == 1 and steady_[0] not in dl.b["variables"].value and len(dl.b["variables"].value) == len(h_labels) - 1
+      and (dl.b["date_from"].value, dl.b["date_to"].value) == (datetime.datetime(2025, 2, 1), datetime.datetime(2025, 2, 3)),
+      (dl.b["variables"].value, dl.b["date_from"].value))
+dl.sets("summarize_by", S.S_DAY)
+check("by day: the steadiness is checked with the rest, and the dates become the file's days on the clock UTC-6",
+      dl.b["variables"].value == h_labels
+      and (dl.b["date_from"].value, dl.b["date_to"].value) == (datetime.datetime(2025, 1, 31), datetime.datetime(2025, 2, 3)),
+      (dl.b["date_from"].value, dl.b["date_to"].value))
+dl.sets("day_utc_offset", 10)
+check("the clock UTC+10: the dates follow, to 1 and 4 February",
+      (dl.b["date_from"].value, dl.b["date_to"].value) == (datetime.datetime(2025, 2, 1), datetime.datetime(2025, 2, 4)),
+      (dl.b["date_from"].value, dl.b["date_to"].value))
+dl.sets("summarize_by", S.S_ALL)
+dl.sets("date_from", datetime.datetime(2025, 2, 4)).sets("date_to", datetime.datetime(2025, 2, 4))
+errs, warns = dl.messages()
+check("4 February, which the file holds on the clock UTC+10, is not refused", "date_from" not in errs, errs)
+dl.sets("day_utc_offset", -6)
+errs, warns = dl.messages()
+check("dates the user gave stay when the clock changes; on UTC-6 the file ends on 3 February, and the dialog says "
+      "so with the clock", dl.b["date_from"].value == datetime.datetime(2025, 2, 4)
+      and "The file runs from 2025-01-31 to 2025-02-03 on the clock UTC-6" in errs.get("date_from", ""), errs)
+dl = Dialog().opened()
+dl.sets("in_features", pts).sets("era5_data", hours_nc).sets("variables", steady_)
+errs, warns = dl.messages()
+check("the steadiness alone with each hour as a row: the dialog gives the true cause",
+      "an hour on its own has none" in errs.get("summarize_by", ""), errs)
+dl = Dialog().opened()
+dl.sets("in_features", pts).sets("era5_data", days_nc).sets("summarize_by", S.S_OWN)
+dl.sets("first_month", "June").sets("last_month", "August")
+errs, warns = dl.messages()
+check("a season whose months the file does not hold: the dialog gives the true cause",
+      "none of them lies in the months of the season, June to August" in errs.get("summarize_by", ""), errs)
+
 arcpy.ImportToolbox(pyt_copy)
 out = os.path.join(gdb, "by_arcpy")
 got = arcpy.jenness.SummarizeERA5Data(in_features=pts, id_field="Name", era5_data=days_nc, variables=["t2m", "wd10"],
@@ -852,6 +1253,24 @@ got = arcpy.jenness.SummarizeERA5Data(in_features=pts, id_field="Name", era5_dat
 check("the chart box shown and checked: the chart is made, as before",
       "1 chart(s) of the table were made" in got.getMessages() and len(arcpy.charts.ListCharts(out)) == 1,
       got.getMessages()[-500:])
+
+# A statistic left checked in a box that the dialog hides brought a warning about a box the user cannot see (the
+# independent review of Summarize PRISM Data, 25 December 2026; the same lines were here).
+got_, why_ = tried(lambda: arcpy.jenness.SummarizeERA5Data(
+    in_features=pts, era5_data=days_nc, variables=["t2m"], summarize_by=S.S_MONTH, statistics=[S.ST_MIN],
+    out_table=os.path.join(gdb, "stats_points")))
+check("a statistic given with points, where the dialog hides the box: disregarded, and nothing is said",
+      why_ is None and "were left out" not in got_.getMessages(1), why_ or got_.getMessages(1))
+got_, why_ = tried(lambda: arcpy.jenness.SummarizeERA5Data(
+    in_features=polys, era5_data=days_nc, variables=["t2m"], summarize_by=S.S_MONTH, layout=S.L_WIDE,
+    statistics=[S.ST_MIN], out_table=os.path.join(gdb, "stats_wide")))
+check("the same in the table format with a row for each feature", why_ is None and "were left out" not in got_.getMessages(1),
+      why_ or got_.getMessages(1))
+out_ = os.path.join(gdb, "stats_shown")
+got_, why_ = tried(lambda: arcpy.jenness.SummarizeERA5Data(
+    in_features=polys, era5_data=days_nc, variables=["t2m"], summarize_by=S.S_MONTH, statistics=[S.ST_MIN], out_table=out_))
+check("where the box is shown the statistic is made, as before",
+      why_ is None and "t2m_min" in [f_.name for f_ in arcpy.ListFields(out_)], why_)
 
 # the tool's help (sidecar) against the tool
 side = ET.parse(os.path.join(TOOLBOXES, "JennessEnterprisesTools.SummarizeERA5Data.pyt.xml")).getroot()

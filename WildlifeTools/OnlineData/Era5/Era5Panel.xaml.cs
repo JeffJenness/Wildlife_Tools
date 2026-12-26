@@ -67,6 +67,7 @@ namespace WildlifeTools.OnlineData.Era5
         /// summary line, its warnings and its errors.</summary>
         internal Func<string, Task<(string Summary, string[] Warnings, string[] Errors)>> LookStandIn { get; set; }
         private Era5Plan _plan;                 // what the last look said of the request the tabs now describe
+        private DateTime _planShownAt = DateTime.MinValue;     // when that look was shown
         private int _toolMessages;
         private bool _toolSaidCancelled;
         private CancellationTokenSource _workCts, _accountCts;
@@ -360,6 +361,17 @@ namespace WildlifeTools.OnlineData.Era5
 
         private void OnDatesChanged(object sender, SelectionChangedEventArgs e) => ForgetPlan();
 
+        /// <summary>An edge of the typed rectangle, or a limit, was typed: what the last look said is no longer
+        /// about the request. (Until 25 December 2026 these six boxes said nothing, and tab 3 went on showing
+        /// the check of the request as it was before; independent review.)</summary>
+        private void OnRequestTextChanged(object sender, TextChangedEventArgs e)
+        {
+            if (!_filling)
+            {
+                ForgetPlan();
+            }
+        }
+
         private void OnClockChanged(object sender, SelectionChangedEventArgs e)
         {
             if (!_filling)
@@ -498,8 +510,7 @@ namespace WildlifeTools.OnlineData.Era5
 
         /// <summary>After a run that ended well: the output box moves on to
         /// the next name not in use, so that another run does not replace the
-        /// file just written (ArcGIS removes an existing output when a run
-        /// starts). A name this window gave goes on with its series; a name
+        /// file just written. A name this window gave goes on with its series; a name
         /// the user gave starts a series of its own (rain.nc, rain_2.nc). A
         /// name the user put in the box while the run was going is left
         /// alone. Returns the new path, or null when the box was not changed.
@@ -709,11 +720,9 @@ namespace WildlifeTools.OnlineData.Era5
                     problem = "Type the four edges of the rectangle on tab 1, in decimal degrees: west, south, east and north.";
                     return null;
                 }
-                if (w < -180 || e > 180 || s < -90 || n > 90 || !(w < e) || !(s < n))
+                problem = RectangleProblem(w, s, e, n);
+                if (problem != null)
                 {
-                    problem = "The rectangle on tab 1 needs a west edge less than its east edge, both from -180 to 180, and a "
-                        + "south edge less than its north edge, both from -90 to 90. West of Greenwich and south of the equator "
-                        + "are negative.";
                     return null;
                 }
                 r.Box = (w, s, e, n);
@@ -854,6 +863,7 @@ namespace WildlifeTools.OnlineData.Era5
         private void ShowPlan(Era5Plan plan, IEnumerable<string> warnings = null)
         {
             _plan = plan;
+            _planShownAt = DateTime.UtcNow;
             WaitText.Text = plan.WaitLine();
             List<string> notes = (warnings ?? Enumerable.Empty<string>()).Select(w => "Note: " + w).ToList();
             if (plan.Periods > 0 || notes.Count > 0)
@@ -874,6 +884,16 @@ namespace WildlifeTools.OnlineData.Era5
             if (!(sender is TabControl tabs) || !ReferenceEquals(e.OriginalSource, tabs) || tabs.SelectedIndex != 2)
             {
                 return;
+            }
+            // What the active map shows, and the features and the selection of a layer, change without a word to
+            // this window. So the look at such a study area is made again when the tab is opened (independent
+            // review, 25 December 2026: the check of the earlier area stayed). Not within some seconds of the
+            // last look: going back and forth between the tabs must not send Copernicus a run of questions.
+            var area = AreaBox.SelectedItem as AreaChoice;
+            if (!_busy && _plan != null && area != null && area.Kind != Era5Actions.KindTyped
+                && (DateTime.UtcNow - _planShownAt).TotalSeconds > 15)
+            {
+                ForgetPlan();
             }
             await LookQuietlyAsync();
         }
@@ -957,9 +977,26 @@ namespace WildlifeTools.OnlineData.Era5
             }
         }
 
+        /// <summary>What is wrong with a typed rectangle, or null. Its longitudes may run past 180
+        /// degrees: a rectangle across the 180th meridian is typed with an east edge past 180 (170 and
+        /// 190) or a west edge below -180 (-190 and -170), and a rectangle may be up to 360 degrees wide
+        /// (the rule of era5_climate.window_for_box; Jeff, 25 December 2026).</summary>
+        internal static string RectangleProblem(double w, double s, double e, double n)
+        {
+            if (w < -360 || e > 360 || e - w > 360 || s < -90 || n > 90 || !(w < e) || !(s < n))
+            {
+                return "The rectangle on tab 1 needs a west edge less than its east edge and a south edge less than its "
+                    + "north edge, the latitudes from -90 to 90. West of Greenwich and south of the equator are negative. "
+                    + "For a rectangle across the 180th meridian, type an east edge past 180: west 170 and east 190 run "
+                    + "from 170 E to 170 W. No longitude may be past 360 or below -360, and a rectangle may be up to 360 "
+                    + "degrees wide.";
+            }
+            return null;
+        }
+
         /// <summary>The question asked before a run that would replace files, or null when none of its
-        /// files exists. ArcGIS removes the output file itself when the run starts; the second file (the
-        /// ocean waves) is replaced by the tool when the run ends well.</summary>
+        /// files exists. The tool replaces a file only when the new one is complete (until 25 December
+        /// 2026 ArcGIS removed the output file when the run started).</summary>
         internal static string ReplaceQuestion(string output, string second)
         {
             bool first = !string.IsNullOrEmpty(output) && File.Exists(output);
@@ -972,8 +1009,9 @@ namespace WildlifeTools.OnlineData.Era5
             string text = "";
             if (first)
             {
-                text = "This file exists:" + nl + output + nl + nl + "ArcGIS removes it when the run starts, before anything is "
-                    + "asked of Copernicus. If the run then fails or is cancelled, the file is gone.";
+                text = "This file exists:" + nl + output + nl + nl + "It is replaced when the new file is complete. A run "
+                    + "that fails or is cancelled leaves it as it is. Layers of the project that show it are taken out of "
+                    + "their maps at that moment, and the new file's layers are added.";
             }
             if (other)
             {
@@ -1032,8 +1070,7 @@ namespace WildlifeTools.OnlineData.Era5
             SetBusy(true);
             try
             {
-                // The account first. ArcGIS removes an existing output file when the tool starts, before the
-                // tool's own code runs, so a run that is bound to be refused must not be started at all.
+                // The account first: a run that is bound to be refused is not started at all.
                 Step(1, "Asking Copernicus about the account...");
                 List<string> products = _catalog.Products(r.Dataset, r.TimeStep, chosen);
                 var cts = _workCts = new CancellationTokenSource();

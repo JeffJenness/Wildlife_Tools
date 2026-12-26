@@ -99,9 +99,12 @@ FIELDS = [
     ("gbifID", "GBIF record ID", "T", 20, "key", "gbifID",
      "GBIF's identifier of the occurrence record."),
     ("scientificName", "Scientific name", "T", 255, "scientificName", "scientificName",
-     "The scientific name GBIF assigned to the record, with its authorship."),
+     "The scientific name the record is filed under at GBIF, with its authorship. It can be an older name (a "
+     "synonym) of the record's species: the species field then holds the current name."),
     ("species", "Species", "T", 150, "species", "species",
-     "The species, without authorship (empty when the record is identified only to a higher rank)."),
+     "The species under the name GBIF now uses for it, without authorship (empty when the record is identified "
+     "only to a higher rank). A record filed under an older name has that name in scientificName and the "
+     "current one here, so this is the field to select or count a species by."),
     ("taxonRank", "Rank of the identification", "T", 30, "taxonRank", "taxonRank",
      "The taxonomic rank the record is identified to (species, subspecies, genus, ...)."),
     ("kingdom", "Kingdom", "T", 60, "kingdom", "kingdom", "Kingdom in the GBIF backbone taxonomy."),
@@ -198,13 +201,44 @@ LICENSE_URLS = {
 class GbifError(Exception):
     """A failure the user can act on; shown without a traceback."""
 
-    def __init__(self, message, status=0):
+    def __init__(self, message, status=0, retry_after=None):
         Exception.__init__(self, message)
         self.status = status
+        self.retry_after = retry_after       # the seconds GBIF asked to be left alone (Retry-After), or None
 
 
 class Cancelled(Exception):
     """The user cancelled the tool."""
+
+
+# A server that says how long to leave it alone (its Retry-After header) is waited for when that is no longer
+# than this, and asked nothing more in the run when it is longer (Jeff, 25 December 2026: a tool must not go
+# on asking a server that has said no).
+LONGEST_PAUSE = 300.0                 # seconds
+
+
+def retry_after(headers, now=None):
+    """The seconds a server asks to be left alone (its Retry-After header: a number of seconds, or a date),
+    or None when it does not say."""
+    try:
+        text = (headers.get("Retry-After") or "").strip()
+    except AttributeError:
+        return None
+    if not text:
+        return None
+    if text.isdigit():
+        return float(text)
+    try:
+        import email.utils
+        when = email.utils.parsedate_to_datetime(text).timestamp()
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    return max(0.0, when - (time.time() if now is None else now))
+
+
+def _passing(e):
+    """True for a failure that may pass: GBIF asks for a pause, is in trouble, or could not be reached."""
+    return e.status in (420, 429) or not e.status or e.status >= 500
 
 
 def n0(n):
@@ -333,6 +367,26 @@ def explain(status, body):
     return lead if not detail else lead + " " + detail
 
 
+class _OwnServerOnly(urllib.request.HTTPRedirectHandler):
+    """For the requests that carry the GBIF sign-in. Python follows a redirection (301, 302, 303) of such a
+    request with the same Authorization header, to whatever address the answer names: had GBIF's server
+    ever answered so, the user name and password would have gone to that address, and its answer would
+    have been taken for the download's key (independent review, 25 December 2026; never seen at GBIF).
+    A redirection to another server, or from https to anything else, is refused."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        here, there = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+        if there.netloc.lower() != here.netloc.lower() or (here.scheme == "https" and there.scheme != "https"):
+            raise GbifError("GBIF answered a request that carries the sign-in with a redirection to another "
+                            "address ({}). The sign-in is sent to GBIF's own server and nowhere else, so the "
+                            "tool did not follow it. Look at the account's downloads on GBIF.org before "
+                            "asking again.".format(there.netloc or newurl))
+        return urllib.request.HTTPRedirectHandler.redirect_request(self, req, fp, code, msg, headers, newurl)
+
+
+_SIGNED = urllib.request.build_opener(_OwnServerOnly)
+
+
 def _open(url, data=None, auth=None, accept="application/json", method=None, timeout=100):
     headers = {"User-Agent": USER_AGENT, "Accept": accept}
     if data is not None:
@@ -342,13 +396,15 @@ def _open(url, data=None, auth=None, accept="application/json", method=None, tim
         headers["Authorization"] = "Basic " + token
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
+        if auth:
+            return _SIGNED.open(req, timeout=timeout)
         return urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as e:
         try:
             body = e.read().decode("utf-8", "replace")
         except Exception:                                        # noqa: BLE001
             body = ""
-        raise GbifError(explain(e.code, body), e.code)
+        raise GbifError(explain(e.code, body), e.code, retry_after(getattr(e, "headers", None)))
     except urllib.error.URLError as e:
         raise GbifError("GBIF could not be reached ({}). Check the internet connection.".format(
             getattr(e, "reason", e)))
@@ -745,15 +801,128 @@ def split_list(text):
     return out
 
 
-def resolve_taxa(text, say):
+# GBIF's statuses for a name that is not the accepted one. Those in SHARED mean that the name has been used for
+# more than one species (a synonym "in part", an ambiguous synonym, a misapplied name); the run then says so,
+# and does not pretend to know which species was meant.
+SHARED = ("PROPARTE", "PRO_PARTE", "AMBIGUOUS", "MISAPPLIED")
+
+
+def is_older_name(status, synonym=None):
+    """True when GBIF's answer for a name says it is not the accepted name of its taxon."""
+    st = str(status or "").upper()
+    return synonym is True or "SYNONYM" in st or "MISAPPLIED" in st
+
+
+def synonym_words(name, key, accepted, accepted_key, status=None):
+    """What the run says of a name or key that GBIF treats as an older name (a synonym) of another.
+
+    The search is made under the ACCEPTED name's key, which returns the records filed under either name (Jeff,
+    2026-12-25: "a search for a species with synonyms should get all instances of the species"). Seen at GBIF
+    that day: the three records filed under Dendroica coronata in a rectangle at Flagstaff are all found under
+    the key of Setophaga coronata. Until then the search used the key of the name given, which finds only the
+    records filed under that name: Felis concolor wrote 0 points where Puma concolor wrote 9 (independent
+    review). ``accepted_key`` empty: GBIF did not say which name is the accepted one, and the key given is used."""
+    st = str(status or "").upper()
+    if not accepted_key:
+        return ("GBIF treats {0} as an older name (a synonym) but does not say of which name. The search uses the "
+                "key of the name given ({1}), which finds only the records that GBIF files under that name.".format(
+                    name, key))
+    acc = "{} (GBIF taxon key {})".format(accepted, accepted_key) if accepted else \
+        "the name of GBIF taxon key {}".format(accepted_key)
+    text = ("GBIF treats {0} as an older name (a synonym) of {1}. The search is made under {2}, which returns the "
+            "records filed under either name.".format(name, acc, accepted or "that key"))
+    if any(w in st for w in SHARED):
+        text += (" GBIF's status for {0} is \"{1}\": the name has been used for more than one species, so the "
+                 "records may not all be of the species you mean. GBIF's page for the name says what it has been "
+                 "used for: https://www.gbif.org/species/{2}".format(name, st.lower().replace("_", " "), key))
+    return text
+
+
+_AUTHOR_WORD = re.compile(r"[^\W\d_][^\W\d_\-\.']*", re.UNICODE)
+
+
+def names_after_commas(entry, authorship=""):
+    """The pieces of an entry that follow a comma and are NOT its author and year: most likely further names.
+
+    Names are separated by semicolons. Given "Puma concolor, Antilocapra americana", GBIF reads the first name,
+    calls it an exact match, and the second species was dropped without a word (independent review,
+    2026-12-25). A comma is also part of an authorship ("Felis concolor Linnaeus, 1771"; "Aus bus Smith, Jones
+    & Brown, 1990"), so a piece counts only when it has letters and its first word is not in the authorship
+    that GBIF gives for the name it matched."""
+    known = set(w.lower() for w in _AUTHOR_WORD.findall(authorship or ""))
+    out = []
+    for piece in entry.split(",")[1:]:
+        piece = piece.strip().strip("()[]").strip()
+        words = _AUTHOR_WORD.findall(piece)
+        if not words or words[0].lower() in known:
+            continue
+        out.append(piece)
+    return out
+
+
+def comma_words(entry, found, more):
+    """The refusal of an entry that holds further names after a comma (Jeff, 2026-12-25: stop, and say to use
+    semicolons). A warning was not enough: the run went on with the first name alone."""
+    return ("\"{0}\" seems to hold more than one name. Names are separated by semicolons, not by commas: GBIF "
+            "read this entry as {1} alone, so {2} not have been searched for. Give the names with semicolons "
+            "between them, such as \"{3}\", and run the tool again. Nothing was fetched.".format(
+                entry, found, "\"{}\" would".format(more[0]) if len(more) == 1
+                else ", ".join("\"{}\"".format(m_) for m_ in more) + " would",
+                "; ".join([found] + list(more))))
+
+
+def _taxon_by_key(key, warn):
+    """What GBIF says of a backbone taxon key: its name, rank and status, and for an older name the key and
+    (where the answer gives it) the name of the accepted one.
+
+    The look-up only supplies a label and says whether the name is an older one. On 24 December 2026, from
+    22:08 to 22:10, GBIF's version 2 taxon service answered 404 for the three keys the reviewers asked it
+    for (the next morning it answered them), and a key so answered, typed or sent by the window, was refused
+    as "not a taxon key in the GBIF backbone taxonomy". A key that service does not list is now looked up in
+    GBIF's version 1 species service: the run goes on with a key that service knows as a name of the backbone,
+    and says so; only a key that neither knows is refused. (The version 1 answer is read by the field names of
+    GBIF's documented name usage: key, datasetKey, scientificName, rank, taxonomicStatus, acceptedKey, accepted. No such
+    answer was seen when this was written; a field that is absent only costs the label or the older-name
+    note.)"""
+    try:
+        t = _json(V2 + "taxon/" + BACKBONE + "/" + urllib.parse.quote(key)) or {}
+        return {"name": t.get("scientificName"), "rank": t.get("taxonRank"), "status": t.get("taxonomicStatus"),
+                "accepted_key": str(t.get("acceptedNameUsageID") or ""), "accepted_name": None}
+    except GbifError as e:
+        if e.status != 404:
+            raise
+    no_key = "{} is not a taxon key in the GBIF backbone taxonomy.".format(key)
+    try:
+        t = _json(V1 + "species/" + urllib.parse.quote(key)) or {}
+    except GbifError as e:
+        if e.status == 404:
+            raise GbifError(no_key)
+        raise
+    if str(t.get("datasetKey") or BACKBONE).lower() != BACKBONE:
+        raise GbifError(no_key)                 # a name of another checklist: records are not filed under it
+    name = t.get("scientificName") or t.get("canonicalName")
+    warn("GBIF's taxon service did not list the key {} when it was asked just now, though GBIF's species "
+         "service knows it{}. The search goes on with the key.".format(key, " as " + name if name else ""))
+    return {"name": name, "rank": t.get("rank"), "status": t.get("taxonomicStatus"),
+            "accepted_key": str(t.get("acceptedKey") or ""), "accepted_name": t.get("accepted")}
+
+
+def resolve_taxa(text, say, warn=None, labels=None):
     """The GBIF backbone keys for a list of names and keys.
 
     Each entry is a GBIF taxon key ("2440902"), a scientific name
     ("Antilocapra americana"), or a name followed by its key in
     brackets ("Antilocapra americana (2440902)": the key is used and
     the name is only a label). A name is matched against the GBIF
-    backbone; a name GBIF cannot place stops the tool.
+    backbone; a name GBIF cannot place stops the tool, and so does an
+    entry that seems to hold several names between commas. A name or
+    key that GBIF treats as an older name (a synonym) of another is
+    searched under the ACCEPTED name's key, which returns the records
+    filed under either name, and the run says so (``warn``).
+    ``labels``, a list, receives the name searched for each key
+    returned, for the links in the output's metadata.
     """
+    warn = warn or say
     keys = []
     for entry in split_list(text):
         m = _KEY_TAIL.search(entry)
@@ -763,35 +932,71 @@ def resolve_taxa(text, say):
         elif entry.isdigit():
             key = entry
         if key is not None:
-            try:
-                t = _json(V2 + "taxon/" + BACKBONE + "/" + urllib.parse.quote(key))
-            except GbifError as e:
-                if e.status == 404:
-                    raise GbifError("{} is not a taxon key in the GBIF backbone taxonomy.".format(key))
-                raise
+            t = _taxon_by_key(key, warn)
+            label = t["name"] or entry
             say("Species or group: {} ({}; GBIF taxon key {}).".format(
-                (t or {}).get("scientificName") or entry,
-                ((t or {}).get("taxonRank") or "rank not given").lower(), key))
+                label, (t["rank"] or "rank not given").lower(), key))
+            status = t["status"]
+            if is_older_name(status):
+                accepted_key = t["accepted_key"]
+                if accepted_key == key:
+                    accepted_key = ""
+                accepted = t["accepted_name"]
+                if accepted_key and not accepted:
+                    try:
+                        accepted = _taxon_by_key(accepted_key, lambda _words: None)["name"]
+                    except GbifError:
+                        pass                        # the message then names the accepted key alone
+                warn(synonym_words(label, key, accepted, accepted_key, status))
+                if accepted_key:
+                    key, label = accepted_key, accepted or "GBIF taxon " + accepted_key
         else:
             r = _json(V2 + "species/match?scientificName=" + urllib.parse.quote(entry)) or {}
             usage = r.get("usage") or {}
             kind = (r.get("diagnostics") or {}).get("matchType") or "NONE"
             key = usage.get("key")
             found = usage.get("canonicalName") or usage.get("name")
+            if not key and str((r.get("diagnostics") or {}).get("note") or "").lower().startswith(
+                    "multiple equal matches"):
+                # GBIF knows the name, more than once, and cannot choose (its answer for "Morus" during the
+                # independent review of December 2026: no match, with the note "Multiple equal matches for
+                # Morus"). It was reported as a name GBIF does not know, with advice on spelling.
+                raise GbifError(
+                    "GBIF has more than one taxon named \"{}\" and cannot tell which one is meant (it is not "
+                    "a misspelling). Give the GBIF taxon key of the one you mean, alone or in brackets after the "
+                    "name. The GBIF Species Occurrences window finds the names with their keys, and so does "
+                    "a search for the name on GBIF.org.".format(entry))
             if not key or kind in ("NONE", "HIGHERRANK"):
                 raise GbifError(
                     "GBIF does not know the name \"{}\"{}. Give the scientific name as GBIF spells it, "
                     "or the GBIF taxon key (the GBIF Species Occurrences window finds both, "
-                    "from common names too).".format(
+                    "from common names too).{}".format(
                         entry, "" if kind != "HIGHERRANK" else
                         " (the closest it has is the {} {})".format(
-                            (usage.get("rank") or "taxon").lower(), found)))
+                            (usage.get("rank") or "taxon").lower(), found),
+                        " If this is more than one name, separate the names with semicolons, not commas."
+                        if "," in entry else ""))
             key = str(key)
+            more = names_after_commas(entry, usage.get("authorship") or "")
+            if more:
+                raise GbifError(comma_words(entry, found, more))
             note = "" if kind == "EXACT" else " The name given was \"{}\"; GBIF read it as this one.".format(entry)
             say("Species or group: {} ({}; GBIF taxon key {}).{}".format(
                 found, (usage.get("rank") or "rank not given").lower(), key, note))
+            label = found
+            if is_older_name(usage.get("status"), r.get("synonym")):
+                accepted = r.get("acceptedUsage") or {}
+                accepted_key = str(accepted.get("key") or "")
+                if accepted_key == key:
+                    accepted_key = ""
+                accepted_name = accepted.get("canonicalName") or accepted.get("name")
+                warn(synonym_words(found, key, accepted_name, accepted_key, usage.get("status")))
+                if accepted_key:
+                    key, label = accepted_key, accepted_name or "GBIF taxon " + accepted_key
         if key not in keys:
             keys.append(key)
+            if labels is not None:
+                labels.append(label)
     return keys
 
 
@@ -832,14 +1037,62 @@ def _to_wgs84(geom):
         ext = geom.extent
         step = max(ext.width, ext.height) / 200.0
         projected = sr is not None and getattr(sr, "type", "") == "Projected"
-        if step > 0 and (getattr(geom, "hasCurves", False) or (projected and geom.pointCount < 400)):
+        # EVERY projected shape, whatever its number of vertices. Until 2026-12-25 one with 400 vertices or more was
+        # taken to have short sides and left as it was: a polygon 400 km wide in UTM with 603 vertices and one
+        # straight north side lost a strip of 0.007 degrees along that side (independent review).
+        if step > 0 and (getattr(geom, "hasCurves", False) or projected):
             import wildlife_geom as _wg
             geom = _wg.densify_curves(geom, step)
     except Exception:                                            # noqa: BLE001
         pass
     if sr is not None and getattr(sr, "name", "") not in ("", "Unknown") and sr.factoryCode != 4326:
         geom = clip_tools.project_geometry(geom, wgs84)
+        geom = _rebuilt(geom, wgs84)
     return geom
+
+
+def _rebuilt(geom, sr):
+    """The same polygon made anew from its own vertices, in ``sr``.
+
+    A polygon that was densified and then projected can refuse to be merged: arcpy's ``union`` of two
+    such polygons raises ``ValueError: <geoprocessing describe geometry object ...>`` (two 500 m buffer
+    circles in Web Mercator, the usual output of Buffer in a geodatabase; the independent review of
+    25 December 2026, where a study area of separate buffers stopped the tool with an "unexpected
+    error"). Made anew from its vertices the same polygon merges. Holes and parts are kept (WKB holds
+    them); true curves are straight pieces already."""
+    import arcpy
+
+    try:
+        made = arcpy.FromWKB(geom.WKB, sr)
+        if made is not None and made.pointCount > 0 and made.type == "polygon":
+            return made
+    except Exception:                                            # noqa: BLE001
+        pass
+    return geom
+
+
+def wide_rectangle_words(extent):
+    """What to say of a rectangle in degrees that is more than 180 degrees of longitude wide, or None.
+
+    ArcGIS puts a rectangle's lesser longitude first, in the parameter's value and in its text alike: 170 to
+    -170 reaches every tool as -170 to 170, 340 degrees wide and without the 20 degrees that were meant
+    (measured in ArcGIS Pro 3.7, 7 and 25 December 2026). The tool cannot tell which was typed, so it takes
+    the rectangle as it is and says this, in the dialog and in the run. The words are those of the Weather
+    Station Data dialog (Jeff, 7 December 2026)."""
+    try:
+        sr = getattr(extent, "spatialReference", None)
+        degrees = (sr is None or (getattr(sr, "name", "") or "Unknown") == "Unknown"
+                   or getattr(sr, "type", "") in ("Geographic", "Unknown", ""))
+        x0, x1 = float(extent.XMin), float(extent.XMax)
+    except Exception:                                            # noqa: BLE001
+        return None
+    wide = x1 - x0
+    if not degrees or not 180.0 < wide < 360.0 or x0 < -180.0 or x1 > 180.0:
+        return None
+    return ("This rectangle is {:g} degrees of longitude wide, from {:g} to {:g}. If you meant the {:g} degrees "
+            "that lie across 180 degrees of longitude, give its longitudes as {:g} to {:g}. ArcGIS puts the "
+            "lesser longitude first, so that 170 to -170 is read as -170 to 170; a longitude counted past 180 "
+            "is kept as it is typed.".format(wide, x0, x1, 360.0 - wide, x1, x0 + 360.0))
 
 
 def study_area_polygons(layer=None, extent=None):
@@ -856,19 +1109,53 @@ def study_area_polygons(layer=None, extent=None):
                     geoms.append(g)
         if not geoms:
             raise GbifError("The study area has no polygons to use.")
+        # A layer with no coordinate system is read as degrees, as a rectangle with none is, and like the
+        # rectangle it is refused when its numbers cannot be degrees. Until 25 December 2026 a layer in
+        # meters with no coordinate system was asked for as "longitude 430000 to 180", and the run said
+        # that nothing matched (independent review of iNaturalist Observations; GBIF shares the code).
+        for g in geoms:
+            sr = g.spatialReference
+            if sr is None or getattr(sr, "name", "") in ("", "Unknown"):
+                e = g.extent
+                if not (-180 <= e.XMin and e.XMax <= 180 and -90 <= e.YMin and e.YMax <= 90):
+                    raise GbifError(
+                        "The study area layer has no coordinate system, and its coordinates are not degrees "
+                        "of longitude and latitude. Give the layer its coordinate system (the Define "
+                        "Projection tool) and run the tool again.")
     elif extent is not None:
         sr = getattr(extent, "spatialReference", None)
         if sr is None or getattr(sr, "name", "") in ("", "Unknown"):
-            if not (-180 <= extent.XMin <= 180 and -180 <= extent.XMax <= 180
+            if not (-360 <= extent.XMin <= 360 and -360 <= extent.XMax <= 360
                     and -90 <= extent.YMin <= 90 and -90 <= extent.YMax <= 90):
                 raise GbifError("The rectangle has no coordinate system and its numbers are not "
                                 "degrees of longitude and latitude.")
             sr = arcpy.SpatialReference(4326)
-        box = arcpy.Polygon(arcpy.Array([
-            arcpy.Point(extent.XMin, extent.YMin), arcpy.Point(extent.XMin, extent.YMax),
-            arcpy.Point(extent.XMax, extent.YMax), arcpy.Point(extent.XMax, extent.YMin),
-            arcpy.Point(extent.XMin, extent.YMin)]), sr)
-        geoms.append(box)
+        # A rectangle in degrees that is counted past 180 (170 to 190: the way to give one that lies across
+        # 180 degrees, since ArcGIS turns 170 to -170 into -170 to 170 before any tool sees it) is taken in
+        # its pieces on either side of 180. So is the extent of a Web Mercator map panned across 180, which
+        # runs past the projection's own edge. Until 25 December 2026 such a rectangle went to GBIF with a
+        # longitude past 180, or was refused as "not degrees" (the arithmetic of weather_stations.study_area_box).
+        pieces = [(extent.XMin, extent.XMax)]
+        edge = None
+        if getattr(sr, "factoryCode", 0) in (3857, 102100, 102113):
+            edge = 20037508.342789244
+        elif getattr(sr, "type", "") == "Geographic" and "degree" in str(
+                getattr(sr, "angularUnitName", "Degree") or "Degree").lower():
+            edge = 180.0
+        if edge is not None and (extent.XMin < -edge or extent.XMax > edge):
+            width = extent.XMax - extent.XMin
+            if width >= 2.0 * edge:
+                pieces = [(-edge, edge)]
+            else:
+                x0 = ((extent.XMin + edge) % (2.0 * edge)) - edge
+                pieces = [(x0, min(x0 + width, edge))]
+                if x0 + width > edge:
+                    pieces.append((-edge, x0 + width - 2.0 * edge))
+        for x0, x1 in pieces:
+            geoms.append(arcpy.Polygon(arcpy.Array([
+                arcpy.Point(x0, extent.YMin), arcpy.Point(x0, extent.YMax),
+                arcpy.Point(x1, extent.YMax), arcpy.Point(x1, extent.YMin),
+                arcpy.Point(x0, extent.YMin)]), sr))
     else:
         return []
 
@@ -881,8 +1168,13 @@ def study_area_polygons(layer=None, extent=None):
         raise GbifError("The study area has no polygons to use.")
     merged = projected[0]
     if len(projected) > 1:
-        merged = _union(projected)
-    polys = _rings_of(merged)
+        try:
+            merged = _union(projected)
+        except Exception:                                        # noqa: BLE001
+            # The merging is a tidying (polygons that overlap or adjoin become one). Unmerged, the same
+            # places are inside the study area, so a merge that fails never stops the tool.
+            merged = None
+    polys = _rings_of(merged) if merged is not None else [r for g in projected for r in _rings_of(g)]
     if not polys:
         raise GbifError("The study area has no polygons to use.")
     return polys
@@ -894,7 +1186,12 @@ def _union(geoms):
     while len(work) > 1:
         nxt = []
         for i in range(0, len(work) - 1, 2):
-            nxt.append(work[i].union(work[i + 1]))
+            try:
+                nxt.append(work[i].union(work[i + 1]))
+            except ValueError:
+                # (arcpy's union refuses some pairs by where they came from: see _rebuilt)
+                sr = work[i].spatialReference
+                nxt.append(_rebuilt(work[i], sr).union(_rebuilt(work[i + 1], sr)))
         if len(work) % 2:
             nxt.append(work[-1])
         work = nxt
@@ -977,10 +1274,25 @@ def records_from_search(results):
             elif not isinstance(v, str):
                 v = None                         # arrays and objects are not field values
             vals[name] = v
+        # GBIF says of each record which name it is filed under and which name is the accepted one
+        tk, ak = o.get("taxonKey"), o.get("acceptedTaxonKey")
+        if tk is not None and ak is not None:
+            vals["_older"] = str(tk) != str(ak)
+            vals["_now"] = o.get("acceptedScientificName") if isinstance(o.get("acceptedScientificName"), str) else None
         has = "decimalLongitude" in o and "decimalLatitude" in o
         lon = _to_float(o.get("decimalLongitude")) if isinstance(o.get("decimalLongitude"), str) else None
         lat = _to_float(o.get("decimalLatitude")) if isinstance(o.get("decimalLatitude"), str) else None
         yield (lon if lon is not None else 0.0, lat if lat is not None else 0.0, has, vals)
+
+
+def fields_without_column(columns, source_names=True):
+    """The tool's fields that a download's table has no column for. GBIF's Simple format lacks eight of them;
+    the first photograph, which comes from another table of a Darwin Core Archive, is the ninth. The name of
+    each record's source (datasetName) has no column there either, and is filled from GBIF's own titles of
+    the sources: it is listed only when those titles could not be had (``source_names`` False)."""
+    have = set(columns)
+    return [name for (name, _a, _k, _l, _s, csv, _d) in FIELDS if csv is not None and csv not in have
+            and not (name == "datasetName" and source_names)]
 
 
 class DownloadFile(object):
@@ -1070,6 +1382,9 @@ class DownloadFile(object):
         cols = [(name, index.get(csv)) for (name, _a, _k, _l, _s, csv, _d) in FIELDS if csv is not None]
         images = self.first_images()
         k_rec = index.get("gbifID")
+        # a Darwin Core Archive says which name each record is filed under and which is the accepted one; a
+        # Simple download does not, and filed_under_older_name then goes by the two name fields
+        k_tk, k_ak, k_an = index.get("taxonKey"), index.get("acceptedTaxonKey"), index.get("acceptedScientificName")
         for r in self.rows():
             lon = lat = None
             if self.has_coordinates:
@@ -1078,6 +1393,9 @@ class DownloadFile(object):
             has = lon is not None and lat is not None
             vals = {name: (r[i] if i is not None else None) for name, i in cols}
             vals["photoURL"] = images.get(r[k_rec]) if (images and k_rec is not None) else None
+            if k_tk is not None and k_ak is not None and r[k_tk] and r[k_ak]:
+                vals["_older"] = r[k_tk] != r[k_ak]
+                vals["_now"] = (r[k_an] or None) if k_an is not None else None
             yield (lon if lon is not None else 0.0, lat if lat is not None else 0.0, has, vals)
 
     def download_key(self):
@@ -1128,6 +1446,44 @@ class WriteResult(object):
         self.by_dataset = {}
         self.dataset_names = {}
         self.by_license = {}
+        self.older = {}                 # (name filed under, current name) -> records written under an older name
+        self.filed_under_older = 0
+
+
+def filed_under_older_name(vals):
+    """(True or False, the current name) for one record: is it filed at GBIF under an older name (a synonym)?
+
+    GBIF's own statement is used where the record carries it (its taxon key differs from its accepted taxon
+    key: the search service and a Darwin Core Archive). A Simple download carries neither, so there the two
+    name fields decide: scientificName is the name the record is filed under, with its authorship, and species
+    is the current name of its species, so a scientificName that does not begin with the species is an older
+    name. A record with no species (identified only to a genus or above) cannot be told that way and counts
+    as current."""
+    if vals.get("_older") is not None:
+        return bool(vals["_older"]), (vals.get("_now") or vals.get("species") or vals.get("genus") or "")
+    name = " ".join(str(vals.get("scientificName") or "").replace("\u00d7", " ").split()).lower()
+    species = " ".join(str(vals.get("species") or "").replace("\u00d7", " ").split()).lower()
+    if not name or not species:
+        return False, ""
+    return not (name == species or name.startswith(species + " ")), str(vals.get("species") or "").strip()
+
+
+def older_words(r, most=8):
+    """The alert for records filed under older names, or "" when there are none (Jeff, 2026-12-25: "The tool
+    should alert the user that some are named using older names for the species")."""
+    if not r.filed_under_older:
+        return ""
+    ranked = sorted(r.older.items(), key=lambda kv: (-kv[1], kv[0]))
+    items = ["{} ({}; now {})".format(old, n0(n) + (" record" if n == 1 else " records"), now or "another name")
+             for (old, now), n in ranked[:most]]
+    if len(ranked) > most:
+        items.append("and {} more names".format(n0(len(ranked) - most)))
+    return ("{} of the {} records written {} filed at GBIF under an older name (a synonym) of {} species or group: "
+            "{}. In each record the scientificName field holds the name the record is filed under and the species "
+            "field holds the name GBIF now uses for its species, so select, count or symbolize by the species "
+            "field to keep a species together.".format(
+                n0(r.filed_under_older), n0(r.written), "is" if r.filed_under_older == 1 else "are",
+                "its" if r.filed_under_older == 1 else "their", "; ".join(items)))
 
 
 def _convert(kind, length, text, result):
@@ -1144,10 +1500,35 @@ def _convert(kind, length, text, result):
         return None
     if kind == "D":
         return _to_float(text)
-    if len(text) > length:
+    # A geodatabase counts a text field's length in UTF-16 units, and a character outside the Basic
+    # Multilingual Plane (an emoji, some Chinese characters) is two of them. Cut by characters, a value of
+    # 500 characters with one emoji was 501 units: "Field length exceeded" stopped the whole run, and the
+    # records already fetched were lost (independent review, 25 December 2026).
+    text, cut = fit_text(text, length)
+    if cut:
         result.truncated += 1
-        return text[:length]
     return text
+
+
+def fit_text(text, length):
+    """(``text`` made to fit a text field of ``length``, True when it had to be cut). The length of a
+    geodatabase text field is counted in UTF-16 units. The other Online Data tools use this too."""
+    units = len(text) if text.isascii() else len(text.encode("utf-16-le", "surrogatepass")) // 2
+    if units > length:
+        return cut_utf16(text, length), True
+    return text, False
+
+
+def cut_utf16(text, length):
+    """``text`` cut to at most ``length`` UTF-16 units, never through the middle of a character."""
+    out, units = [], 0
+    for ch in text:
+        u = 2 if ord(ch) > 0xFFFF else 1
+        if units + u > length:
+            break
+        out.append(ch)
+        units += u
+    return "".join(out)
 
 
 def write_points(out_fc, records, keep=None, keep_unlocated=False, dataset_titles=None,
@@ -1231,6 +1612,11 @@ def _write_rows(arcpy, out_fc, records, keep, keep_unlocated, titles, kinds, res
                 row.append(_convert(kind, length, text, result))
             cur.insertRow(row)
             result.written += 1
+            older, now = filed_under_older_name(vals)
+            if older:
+                result.filed_under_older += 1
+                pair = (str(vals.get("scientificName") or "(no name)").strip(), str(now or "").strip())
+                result.older[pair] = result.older.get(pair, 0) + 1
             if not located:
                 result.written_without_location += 1
             if progress is not None and result.written % 1000 == 0:
@@ -1246,34 +1632,65 @@ def count_records(flt):
     return int(r.get("count") or 0)
 
 
-def fetch_search(flt, total, say, step, cancelled):
-    """All matching records from the search service, a page at a time."""
+def pages_words(total, different, repeats):
+    """The warning when the pages of a direct fetch do not add up to the records GBIF counted, or None.
+
+    GBIF's holdings change all the time. A record added while the pages are fetched shifts those after it, so
+    one record comes twice and another is passed over; pages that end early give fewer than were counted. Both
+    were written as a finished result with no word (independent review, 25 December 2026; neither was seen
+    at GBIF, both were made with made-up answers)."""
+    if not repeats and different >= total:
+        return None
+    return ("GBIF counted {} record{} that match{}, and its pages held {} different record{}{}. GBIF's holdings "
+            "change all the time, so during a direct fetch a record can come twice and another can be missed. "
+            "The feature class holds the different records that came. For a set of records fixed at one "
+            "moment, use the method \"{}\".".format(
+                n0(total), "" if total == 1 else "s", "es" if total == 1 else "", n0(different),
+                "" if different == 1 else "s",
+                ", with {} of them sent twice (each is written once)".format(n0(repeats)) if repeats else "",
+                METHOD_DOWNLOAD))
+
+
+def fetch_search(flt, total, say, step, cancelled, warn=None):
+    """All matching records from the search service, a page at a time. A record that comes twice is kept
+    once, and ``warn`` (else ``say``) is told when the pages do not add up to ``total`` (pages_words)."""
     keep = set(f[4] for f in FIELDS if f[4]) | {"decimalLongitude", "decimalLatitude", "key",
-                                               "issues", "media"}
+                                               "issues", "media",
+                                               # which name the record is filed under (filed_under_older_name)
+                                               "acceptedTaxonKey", "acceptedScientificName"}
     pred = flt.predicate()
     got = []
+    seen = set()                                     # the records' keys: one that comes again is not kept twice
+    repeats = 0
+    asked = 0                                        # records received, repeats and all: where the next page begins
     waits = 0
     t0 = time.time()
-    while len(got) < total:
+    while asked < total:
         if cancelled():
             raise Cancelled()
         # GBIF refuses a page that would reach past its limit ("Max offset of 100001 exceeded"), so the last
         # page asks for no more than is left: of the records that match, and of what the service will give
-        limit = min(MAX_PAGE, total - len(got), MAX_SEARCH - len(got))
+        limit = min(MAX_PAGE, total - asked, MAX_SEARCH - asked)
         if limit <= 0:
             break
-        body = json.dumps({"predicate": pred, "limit": limit, "offset": len(got)}).encode("utf-8")
+        body = json.dumps({"predicate": pred, "limit": limit, "offset": asked}).encode("utf-8")
         try:
             page = _json(V1 + "occurrence/search/predicate", data=body, raw_numbers=True, repeatable=True) or {}
         except GbifError as e:
             # GBIF asking for a pause, or failing for a while, does not throw away what has been fetched:
-            # the request is made again after a wait, up to five times in a row
-            passing = e.status in (420, 429) or not e.status or e.status >= 500
-            if passing and waits < 5:
+            # the request is made again after a wait, up to five times in a row. The wait is 30 seconds, or
+            # what GBIF asks for when that is longer; when it asks for more than LONGEST_PAUSE the run stops.
+            pause = max(30.0, e.retry_after or 0.0)
+            if _passing(e) and pause > LONGEST_PAUSE:
+                raise GbifError(
+                    "GBIF asked this computer to make no more requests for {}. {} of the {} records had been "
+                    "fetched, and nothing was written. Run the tool again after that time.".format(
+                        span(pause), n0(len(got)), n0(total)), e.status, e.retry_after)
+            if _passing(e) and waits < 5:
                 waits += 1
-                say(("GBIF asked this computer to slow down; waiting 30 seconds ({} of 5)." if e.status in (420, 429)
-                     else "GBIF did not answer; waiting 30 seconds and asking again ({} of 5).").format(waits))
-                _sleep(30, cancelled)
+                say(("GBIF asked this computer to slow down; waiting {} ({} of 5)." if e.status in (420, 429)
+                     else "GBIF did not answer; waiting {} and asking again ({} of 5).").format(span(pause), waits))
+                _sleep(pause, cancelled)
                 continue
             raise
         waits = 0                                    # the allowance is for one stretch of trouble, not for the run
@@ -1281,8 +1698,15 @@ def fetch_search(flt, total, say, step, cancelled):
         if not results:
             break
         for o in results:
+            asked += 1
+            k = o.get("key")
+            if k is not None:
+                if k in seen:
+                    repeats += 1
+                    continue
+                seen.add(k)
             got.append({k: v for k, v in o.items() if k in keep})
-        frac = min(1.0, len(got) / float(total))
+        frac = min(1.0, asked / float(total))
         left = (time.time() - t0) * (1 - frac) / frac if frac > 0.02 else None
         step(frac * 85, "Fetched {} of {} records{}".format(
             n0(len(got)), n0(total), "" if left is None else "; about {} left".format(span(left))))
@@ -1290,6 +1714,9 @@ def fetch_search(flt, total, say, step, cancelled):
             break
         time.sleep(0.15)                            # be polite to GBIF
     say("Fetched {} records in {}.".format(n0(len(got)), span(time.time() - t0)))
+    words = pages_words(total, len(got), repeats)
+    if words:
+        (warn or say)(words)
     return got
 
 
@@ -1303,12 +1730,19 @@ def source_titles(keys, cancelled):
         if len(todo) >= 2000:
             break
 
+    stopped = []                 # GBIF asked for a pause, is in trouble or cannot be reached: it is asked for no
+    #                              more titles (to 2026-12-25 every one of up to 2,000 sources was still asked)
+
     def one(key):
-        if cancelled():
+        if stopped or cancelled():
             return key, None
         try:
             d = _json(V1 + "dataset/" + urllib.parse.quote(key), tries=2) or {}
             return key, d.get("title")
+        except GbifError as e:
+            if _passing(e):
+                stopped.append(e)
+            return key, None
         except Exception:                                        # noqa: BLE001
             return key, None
 
@@ -1341,9 +1775,9 @@ def download_datasets(key):
     return titles
 
 
-def download_status(key):
+def download_status(key, tries=3):
     try:
-        return _json(V1 + "occurrence/download/" + urllib.parse.quote(key)) or {}
+        return _json(V1 + "occurrence/download/" + urllib.parse.quote(key), tries=tries) or {}
     except GbifError as e:
         if e.status == 404:
             raise GbifError("GBIF has no download with the key {}.".format(key))
@@ -1387,6 +1821,14 @@ def request_download(flt, account):
                 "GBIF did not accept the stored sign-in for the account \"{}\". Open the GBIF "
                 "Species Occurrences window, click Sign in on tab 4 and sign in again (the password "
                 "may have changed at GBIF).".format(account[0]), 401)
+        if e.status in (420, 429):
+            # (the general words for 429 end "or request a download instead": advice for a fetch)
+            raise GbifError(
+                "GBIF refused the request for a download on the account \"{}\" as one request too many (its "
+                "answer was {}). GBIF limits how many downloads an account can have in preparation at once. "
+                "Wait until a download on the account has finished, and run the tool again. "
+                "Tab 5 of the GBIF Species Occurrences window lists the account's downloads.".format(
+                    account[0], e.status), e.status, e.retry_after)
         raise
     return text.strip().strip('"')
 
@@ -1411,9 +1853,36 @@ def wait_for_download(key, max_wait_minutes, say, step, cancelled, first_delay=1
     or when the wait limit passes."""
     t0 = time.time()
     limit = max(1.0, float(max_wait_minutes or 60)) * 60.0
-    d = download_status(key)
-    while d.get("status") in RUNNING:
+    trouble = 0                      # questions in a row that GBIF could not answer
+    while True:
         waited = time.time() - t0
+        try:
+            d = download_status(key, tries=1)
+            trouble = 0
+        except GbifError as e:
+            # A short stretch of trouble at GBIF (502, 503, a time-out) ended a run that may have waited an
+            # hour, with an error that did not name the download, and trying again asked for a second one
+            # (independent review, 25 December 2026). The question is asked again at growing intervals (15,
+            # 30, 60 seconds, then every 2 minutes, or what GBIF asks for), one request each time, until the
+            # longest wait has passed.
+            if not _passing(e):
+                raise
+            trouble += 1
+            pause = max(min(120.0, first_delay * 2.0 ** (trouble - 1)), e.retry_after or 0.0)
+            why = " ".join(str(e).split())[:200].rstrip(".")
+            if waited + pause > limit:
+                raise GbifError(
+                    "GBIF could not be asked about download {0} for {1} (the last answer: {2}). The request is "
+                    "on the account, and GBIF may still be preparing it. To load it when it is ready, run this "
+                    "tool again with the method \"{3}\" and the existing download {0}. Do not request it "
+                    "again: that would make a second download.".format(key, span(waited), why, METHOD_LOAD),
+                    e.status, e.retry_after)
+            say("GBIF could not be asked about download {} just now ({}); asking again in {}.".format(
+                key, why, span(pause)))
+            _sleep(pause, cancelled)
+            continue
+        if d.get("status") not in RUNNING:
+            break
         if waited > limit:
             raise GbifError(
                 "GBIF had not finished download {} after {} (it is {}). The request is still running "
@@ -1425,17 +1894,22 @@ def wait_for_download(key, max_wait_minutes, say, step, cancelled, first_delay=1
              "GBIF is preparing the download ({}); waiting {}. Small requests take a few minutes; "
              "large ones can take much longer.".format(status_words(d.get("status")), span(waited)))
         _sleep(first_delay, cancelled)
-        d = download_status(key)
     if d.get("status") != "SUCCEEDED":
         raise GbifError("GBIF did not finish download {} (status: {}).".format(
             key, status_words(d.get("status"))))
     return d
 
 
-def fetch_download_file(d, zip_path, step, cancelled):
+def fetch_download_file(d, zip_path, step, cancelled, say=None):
     """Saves a finished download's zip file (through a .part file). A
     transfer that is cut off part way is tried once more. A file that
-    has not come whole is never kept: see ``promised_length``."""
+    has not come whole is never kept: see ``promised_length``; and what
+    came is tested as a zip file before it gets the file's name, since
+    an answer that states no length can end early with no fault to show
+    it (such a file replaced the good one an earlier run had kept;
+    independent review, 25 December 2026). A request for the file that
+    GBIF cannot answer just now is made again after a wait, up to five
+    times."""
     url = d.get("downloadLink") or (V1 + "occurrence/download/request/"
                                     + urllib.parse.quote(d.get("key")) + ".zip")
     tmp = zip_path + ".part"
@@ -1447,9 +1921,28 @@ def fetch_download_file(d, zip_path, step, cancelled):
         except OSError:
             pass
 
+    key = d.get("key") or ""
     cut = None
-    for _attempt in range(2):
-        resp = _open(url, accept="*/*", timeout=300)
+    attempts = waits = 0
+    while attempts < 2:
+        try:
+            resp = _open(url, accept="*/*", timeout=300)
+        except GbifError as e:
+            pause = max(30.0, e.retry_after or 0.0)
+            why = " ".join(str(e).split())[:300].rstrip(".")
+            if _passing(e) and waits < 5 and pause <= LONGEST_PAUSE:
+                waits += 1
+                if say is not None:
+                    say("GBIF did not send the file of download {} ({}); waiting {} and asking again ({} of "
+                        "5).".format(key, why, span(pause), waits))
+                _sleep(pause, cancelled)
+                continue
+            raise GbifError(
+                "The file of download {0} could not be fetched from GBIF ({1}). To try again later, run the tool "
+                "with the method \"{2}\" and that key; the download's page is "
+                "https://www.gbif.org/occurrence/download/{0}".format(key, why, METHOD_LOAD),
+                e.status, e.retry_after)
+        attempts += 1
         cut = None
         try:
             promised = promised_length(resp)
@@ -1469,6 +1962,8 @@ def fetch_download_file(d, zip_path, step, cancelled):
                              size_words(done), " of " + size_words(total) if total > 0 else ""))
             if promised is not None and done < promised:
                 cut = "{} of {} came".format(size_words(done), size_words(promised))
+            elif not zipfile.is_zipfile(tmp):
+                cut = "what came is not a whole zip file"
         except (http.client.HTTPException, TimeoutError, ConnectionError) as e:
             cut = str(e) or type(e).__name__
         except BaseException:
@@ -1509,6 +2004,31 @@ def downloads_folder(out_fc):
     folder = os.path.join(home, DOWNLOADS_FOLDER)
     os.makedirs(folder, exist_ok=True)
     return folder
+
+
+def kept_zip_path(folder, name, key):
+    """(where the file of the download ``key`` is kept, what ANOTHER file of that name is, or None).
+
+    GBIF's original zip is kept as <name>.zip, named after the output feature class. Two feature classes of one
+    name in two geodatabases share that file name: the second download replaced the first one's kept file,
+    without a word and also with overwriting switched off, while the first feature class's metadata went on
+    naming that path (independent review, 2026-12-25). A file there is replaced only when it is the file of
+    THIS download; any other file stays, and this download's file is named <name>_<key>.zip."""
+    path = os.path.join(folder, name + ".zip")
+    if not key or not os.path.isfile(path):
+        return path, None
+    try:
+        t = DownloadFile(path)
+        try:
+            other = t.download_key()
+        finally:
+            t.close()
+    except GbifError:
+        other = None
+    if other == key:
+        return path, None                                   # the same download, fetched again
+    what = "the file of another GBIF download ({})".format(other) if other else "which is not the file of this download"
+    return os.path.join(folder, "{}_{}.zip".format(name, key)), what
 
 
 # ---------------------------------------------------------------------------
@@ -1642,6 +2162,8 @@ def stamp_metadata(out_fc, summary, cite, messages=None, how=None, flt=None, r=N
             "<p>" + html_text(DESCRIPTION) + "</p>"
             + ("<p><b>Where these records came from.</b> " + html_text(how) + "</p>" if how else "")
             + ("<p><b>How to cite them.</b> " + html_text(cite) + "</p>" if cite else "")
+            + ("<p><b>Records filed under older names.</b> " + html_text(older_words(r)) + "</p>"
+               if r is not None and older_words(r) else "")
             + "<p><b>Links to the sources:</b></p>" + html_list(gbif_links(flt, r, key, doi)))
         md.credits = cite or "GBIF.org, the Global Biodiversity Information Facility (https://www.gbif.org)."
         if r is not None and r.by_license:
@@ -1816,6 +2338,8 @@ def _run(out_fc, method=METHOD_FETCH, taxa=None, study_area=None, extent=None, c
     flt.include_no_coordinates = bool(include_no_coordinates)
     polygons = study_area_polygons(study_area, extent)
     flt.polygons = polygons
+    if extent is not None and wide_rectangle_words(extent):
+        warn(wide_rectangle_words(extent))
     if polygons:
         say("The study area is {} with {} vertices in its outline.".format(
             "1 polygon" if len(polygons) == 1 else "{} polygons".format(n0(len(polygons))),
@@ -1829,8 +2353,9 @@ def _run(out_fc, method=METHOD_FETCH, taxa=None, study_area=None, extent=None, c
         return _run_load(out_fc, existing, flt, max_wait_minutes, out, summary_head,
                          area_words, say, warn, step, cancelled, messages)
 
-    flt.taxon_keys = resolve_taxa(taxa, say)
-    flt.taxon_labels = split_list(taxa)          # for the links in the output's metadata
+    labels = []
+    flt.taxon_keys = resolve_taxa(taxa, say, warn, labels)
+    flt.taxon_labels = labels                    # the names searched, for the links in the output's metadata
     flt.country = (country or "").strip().upper() or None
     flt.state_province = (state_province or "").strip() or None
     flt.year_from = int(year_from) if year_from not in (None, "") else None
@@ -1865,7 +2390,7 @@ def _run(out_fc, method=METHOD_FETCH, taxa=None, study_area=None, extent=None, c
         if total > MAX_SEARCH:
             raise GbifError("There are {} records, more than the 100,000 that can be fetched directly. "
                             "Choose the method \"{}\" instead.".format(n0(total), METHOD_DOWNLOAD))
-        results = fetch_search(flt, total, say, step, cancelled) if total > 0 else []
+        results = fetch_search(flt, total, say, step, cancelled, warn) if total > 0 else []
         step(87, "Looking up the names of the sources...")
         titles = source_titles([o.get("datasetKey") for o in results], cancelled)
         step(88, "Writing the points...")
@@ -1875,6 +2400,8 @@ def _run(out_fc, method=METHOD_FETCH, taxa=None, study_area=None, extent=None, c
             warn("No records matched, so the output feature class is empty. Widen the study area, "
                  "the dates or the kinds of record.")
         report_written(out_fc, r, say)
+        if older_words(r):
+            warn(older_words(r))
         if flt.excluded_dataset_keys:
             say("Sources left out at your request (GBIF dataset keys): {}.".format(
                 "; ".join(flt.excluded_dataset_keys)))
@@ -2025,9 +2552,12 @@ def _load(out_fc, d, zip_path, keep, keep_unlocated, out, summary_head, flt,
         # output feature class: it also holds the citation of every source,
         # the rights statements and the records exactly as GBIF supplied them.
         folder = downloads_folder(out_fc)
-        zip_path = os.path.join(folder, name + ".zip")
+        zip_path, others = kept_zip_path(folder, name, (d or {}).get("key"))
+        if others:
+            say("{} already holds a file named {}.zip, {}, and it was kept as it is. The file of this download is "
+                "named {}.".format(folder, name, others, os.path.basename(zip_path)))
         step(62, "Fetching the file...")
-        fetch_download_file(d, zip_path, step, cancelled)
+        fetch_download_file(d, zip_path, step, cancelled, say)
         fetched = True
     table = DownloadFile(zip_path)
     try:
@@ -2052,6 +2582,7 @@ def _load(out_fc, d, zip_path, keep, keep_unlocated, out, summary_head, flt,
         step(86, "Writing the points...")
         expect = max(1, int((d or {}).get("totalRecords") or 0))
         r = _write(out_fc, table.records(), keep, keep_unlocated, titles, expect, 86, 12, step, cancelled)
+        absent = fields_without_column(table.columns, bool(titles))
     finally:
         table.close()
     total = int((d or {}).get("totalRecords") or 0)
@@ -2062,10 +2593,24 @@ def _load(out_fc, d, zip_path, keep, keep_unlocated, out, summary_head, flt,
             ", including the {} outside the true study area that were left out of the feature class".format(
                 n0(r.skipped_outside_area)) if r.skipped_outside_area > 0 else ""))
     report_written(out_fc, r, say)
+    if r.written == 0:
+        # (the two other methods warn of an empty output; a load said only "Wrote 0 points")
+        left = [words.format(n0(n)) for n, words in (
+            (r.skipped_outside_area, "{} outside the study area given here"),
+            (r.skipped_no_coordinates, "{} without usable coordinates"),
+            (r.skipped_zero_zero, "{} at latitude 0, longitude 0")) if n]
+        warn("No record of the download was written, so the output feature class is empty: {} (the lines "
+             "above say more).".format(", ".join(left)) if left else
+             "The download holds no records, so the output feature class is empty.")
+    if older_words(r):
+        warn(older_words(r))
     if table.images_absent:
-        say("This download is in GBIF's Simple format, which does not carry the web addresses of photographs, "
-            "so the photoURL field is empty. The mediaType field still says which records have a photograph, "
-            "and each record's page (the recordURL field) shows it.")
+        empty = absent + ["photoURL"]
+        say("This download is in GBIF's Simple format, which does not carry everything this tool reads: {} "
+            "{} empty ({}). The mediaType field still says which records have a photograph, and each record's "
+            "page (the recordURL field) shows it.".format(
+                len(empty), "field is" if len(empty) == 1 else "fields are",
+                empty[0] if len(empty) == 1 else ", ".join(empty[:-1]) + " and " + empty[-1]))
     elif table.images_skipped:
         say("The download's table of photographs is larger than {}, too large to read into memory, so the "
             "photoURL field is empty. Each record's page (the recordURL field) shows its photographs.".format(
@@ -2082,6 +2627,12 @@ def _load(out_fc, d, zip_path, keep, keep_unlocated, out, summary_head, flt,
     elif not key:
         warn("The zip file does not say which GBIF download it is, so its DOI and citation could not "
              "be looked up.")
+    else:
+        # (GBIF out of reach, or it no longer lists the download: nothing said so, and the metadata's credit
+        # was the general line)
+        warn("The DOI and citation of GBIF download {0} could not be read from GBIF just now, so the messages "
+             "and the output's metadata carry neither. The download's page gives them: "
+             "https://www.gbif.org/occurrence/download/{0}".format(key))
     report_sources(r, say)
     stamp_metadata(out_fc, summary_head + "GBIF download {}{}; original file: {}. {} records written{}{}. "
                    "Licenses: {}.".format(

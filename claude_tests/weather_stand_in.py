@@ -198,6 +198,9 @@ S2_CSV = daily_csv("ZZ000000002", S2_ROWS, ["PRCP", "MDPR", "DAPR", "TMAX", "TMI
 PQ_COLUMNS = [
     ("STATION", pa.string()), ("DATE", pa.string()),
     ("temperature", pa.float64()), ("temperature_Quality_Code", pa.string()), ("temperature_Source_Code", pa.string()),
+    # (NOAA's files give every variable's report type; the tool reads these two to know which clock hours hold a
+    #  routine airport report, FM15: seen in its file of Flagstaff for 2026)
+    ("temperature_Report_Type", pa.string()), ("wind_speed_Report_Type", pa.string()),
     ("dew_point_temperature", pa.float64()),
     ("relative_humidity", pa.string()), ("relative_humidity_Measurement_Code", pa.string()),
     ("wind_direction", pa.string()), ("wind_direction_Measurement_Code", pa.string()),
@@ -206,6 +209,7 @@ PQ_COLUMNS = [
     ("wind_speed_Quality_Code", pa.string()), ("wind_speed_Source_Code", pa.string()),
     ("wind_gust", pa.float64()),
     ("precipitation", pa.float64()), ("precipitation_Measurement_Code", pa.string()),
+    ("precipitation_Source_Code", pa.string()),
     ("precipitation_Report_Type", pa.string()), ("precipitation_24_hour_Report_Type", pa.string()),
     ("precipitation_6_hour", pa.float64()), ("precipitation_12_hour", pa.float64()),
     ("precipitation_24_hour", pa.float64()), ("precipitation_24_hour_Measurement_Code", pa.string()),

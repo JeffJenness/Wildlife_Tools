@@ -33,6 +33,7 @@ import shutil
 import sys
 import tempfile
 import time
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -125,6 +126,22 @@ check("folder: the same is said when the default folder is the one given",
       W.folder_notes(W.HOW_GIVEN, W.default_folder()) == (note, False), W.folder_notes(W.HOW_GIVEN, W.default_folder()))
 check("folder: nothing is said of another folder that was given",
       W.folder_notes(W.HOW_GIVEN, os.path.join(work, "elsewhere")) == (None, False))
+# (independent review of PRISM Climate Data, 2026-12-25; the same function was here)
+_was, _made = W.remembered_folder(), not os.path.isdir(W.default_folder())
+os.makedirs(W.default_folder(), exist_ok=True)
+W.remember_folder(os.path.join(work, "unplugged_drive", "Climate", "NOAA"))
+check("folder: while the remembered folder cannot be found, the dialog is offered nothing, though the default folder is there",
+      W.choose_folder(None)[1] == W.HOW_LOST and os.path.isdir(W.default_folder()) and W.folder_to_offer() is None,
+      (W.choose_folder(None), W.folder_to_offer()))
+if _was:
+    W.remember_folder(_was)
+else:
+    try:
+        os.remove(W.settings_path())
+    except OSError:
+        pass
+if _made:
+    os.rmdir(W.default_folder())
 check("folder: a remembered folder is named, with no word of sharing (it was chosen)",
       "remembers" in W.folder_notes(W.HOW_REMEMBERED, os.path.join(work, "elsewhere"))[0]
       and "network" not in W.folder_notes(W.HOW_REMEMBERED, os.path.join(work, "elsewhere"))[0])
@@ -226,8 +243,12 @@ check("plan: every hourly record under another ID is a station of its own, also 
                                    "ZZM00011111"], [h.id for h in p.hourly])
 check("plan: no record is left out for being near another", p.left_out == [], p.left_out)
 p26 = W.plan(cat, area, W.STEP_HOURLY, "2026-11-01", "2026-11-30")
-check("plan: past the hourly inventory's end, a record active in its last month is taken to go on; one that "
-      "stopped is not", [h.id for h in p26.hourly] == ["ZZI0000FFFF"], [h.id for h in p26.hourly])
+# (to 2026-12-25 only a record active in the inventory's LAST month was taken to go on, here ZZI0000FFFF alone: records
+# whose reports reach the inventory late were dropped though NOAA's files held their data)
+check("plan: past the hourly inventory's end, a record that reported in the inventory's last twelve months is taken to "
+      "go on, and its file then says whether it does; one that stopped long before (ZZI0000DDDD, 1990) is not",
+      [h.id for h in p26.hourly] == ["ZZ000000001", "ZZI0000AAAA", "ZZI0000BBBB", "ZZI0000CCCC", "ZZI0000EEEE",
+                                     "ZZI0000FFFF", "ZZI0000GGGG", "ZZM00011111"], [h.id for h in p26.hourly])
 pm = W.plan(cat, area, W.STEP_MONTHLY, "2025-06-15", "2025-07-03")
 check("plan: months are whole", pm.d0 == D(2025, 6, 1) and pm.d1 == D(2025, 7, 31), (pm.d0, pm.d1))
 raises("plan: dates in the wrong order", W.StationError, lambda: W.plan(cat, area, W.STEP_DAILY, "2025-07-01",
@@ -447,7 +468,7 @@ class OneFile(object):
         self.asked.append(url)
         return os.path.getsize(S1_PQ), time.time()
 
-    def fetch(self, url, dest, cancelled=None):
+    def fetch(self, url, dest, cancelled=None, fault=None):
         self.fetched.append(url)
         shutil.copyfile(S1_PQ, dest)
         return os.path.getsize(dest)
@@ -498,6 +519,309 @@ res_nt.not_totals = 1
 check("not totals: one value, in the singular", W.not_totals_note(res_nt).startswith("1 value of NOAA's hourly "
                                                                                     "precipitation column was left out: it is"),
       W.not_totals_note(res_nt))
+
+# ---- an airport report filed after the hour's routine report belongs to the next hour -------------------------
+# (independent review, 2026-12-25) An airport's hourly precipitation is a running total that starts again after the
+# routine report near the end of the hour. "The last report of the clock hour" took a report filed in the minutes
+# after the routine one for the hour's total: Sheridan, Wyoming, 8 July 2026, 23:53 UTC 4.6 mm, 23:55 UTC 0.3 mm,
+# and the table said 0.3.
+check("routine minute: the minute most routine reports share, from ten reports on, at minute 45 or later",
+      (W.routine_minute([53] * 10), W.routine_minute([53] * 30 + [51] * 5 + [0] * 3), W.routine_minute([45] * 20)) == (53, 53, 45),
+      (W.routine_minute([53] * 10), W.routine_minute([53] * 30 + [51] * 5 + [0] * 3)))
+check("routine minute: none from fewer than ten reports, without a majority, or before minute 45",
+      (W.routine_minute([53] * 9), W.routine_minute([53] * 6 + [51] * 6), W.routine_minute([0] * 20), W.routine_minute([44] * 20),
+       W.routine_minute([])) == (None, None, None, None, None))
+RT = []
+for h in range(24):                # 10 August: a routine report at minute 53 of every hour but hour 11
+    if h != 11:
+        RT.append({"DATE": weather_stand_in.stamp(D(2025, 8, 10), h, 53), "precipitation_Report_Type": "FM15",
+                   "precipitation": {5: 4.6, 6: 0.8, 10: 0.0}.get(h, 1.0)})
+RT += [
+    # two minutes after the routine report of hour 5: the start of hour 6's running total (typed FM15, as NOAA's file has it)
+    {"DATE": weather_stand_in.stamp(D(2025, 8, 10), 5, 55), "precipitation": 0.3, "precipitation_Report_Type": "FM15"},
+    {"DATE": weather_stand_in.stamp(D(2025, 8, 10), 6, 18), "precipitation": 0.3, "precipitation_Report_Type": "FM16"},
+    # after the routine report of hour 10, and hour 11 has no report of its own
+    {"DATE": weather_stand_in.stamp(D(2025, 8, 10), 10, 55), "precipitation": 0.2, "precipitation_Report_Type": "FM16"},
+    {"DATE": weather_stand_in.stamp(D(2025, 8, 10), 10, 58), "precipitation": 0.5, "precipitation_Report_Type": "FM16"},
+    # the last hour of the year, with a report after its routine one
+    {"DATE": weather_stand_in.stamp(D(2025, 12, 31), 23, 53), "precipitation": 1.0, "precipitation_Report_Type": "FM15"},
+    {"DATE": weather_stand_in.stamp(D(2025, 12, 31), 23, 56), "precipitation": 0.2, "precipitation_Report_Type": "FM16"},
+]
+RT_PQ = os.path.join(files, "GHCNh_ZZI0000RTNE_2025.parquet")
+weather_stand_in.write_parquet(RT_PQ, "ZZI0000RTNE", RT)
+RT_NEXT = os.path.join(files, "GHCNh_ZZI0000RTNE_2026.parquet")
+weather_stand_in.write_parquet(RT_NEXT, "ZZI0000RTNE", [
+    {"DATE": weather_stand_in.stamp(D(2026, 1, 1), 0, 53), "precipitation": 2.0, "precipitation_Report_Type": "FM15"}])
+rt = W.HourStore("ZZI0000RTNE")
+rt.add_file(RT_NEXT)               # the later year first, as a run may read them
+rt.add_file(RT_PQ)
+r10 = W.day_ordinal(D(2025, 8, 10)) * 24
+check("after the routine report: the hour's total is the routine report's, not the report filed two minutes after it",
+      rt.prcp.get(r10 + 5) == 4.6 and rt.hour["precipitation"].get(r10 + 5) == 4.6, rt.prcp.get(r10 + 5))
+check("after the routine report: the later report belongs to the next hour, whose own reports then stand",
+      rt.prcp.get(r10 + 6) == 0.8, rt.prcp.get(r10 + 6))
+check("after the routine report: where the next hour has no report of its own, the last report carried into it stands for it",
+      rt.prcp.get(r10 + 10) == 0.0 and rt.prcp.get(r10 + 11) == 0.5, (rt.prcp.get(r10 + 10), rt.prcp.get(r10 + 11)))
+check("after the routine report: the day's 24 hourly totals add up to the routine reports' own (25.9 mm)",
+      W.precip_window(rt, r10 + 24)[1] == "24 hourly totals" and abs(W.precip_window(rt, r10 + 24)[0] - 25.9) < 1e-9,
+      W.precip_window(rt, r10 + 24))
+check("after the routine report: a report carried into an hour never replaces the value another file gave that hour",
+      rt.prcp.get(W.day_ordinal(D(2026, 1, 1)) * 24) == 2.0 and rt.prcp.get(W.day_ordinal(D(2025, 12, 31)) * 24 + 23) == 1.0,
+      (rt.prcp.get(W.day_ordinal(D(2026, 1, 1)) * 24), rt.prcp.get(W.day_ordinal(D(2025, 12, 31)) * 24 + 23)))
+FEW = [{"DATE": weather_stand_in.stamp(D(2025, 8, 10), h, 53), "precipitation": 1.0, "precipitation_Report_Type": "FM15"}
+       for h in range(5)]
+FEW.append({"DATE": weather_stand_in.stamp(D(2025, 8, 10), 2, 55), "precipitation": 0.3, "precipitation_Report_Type": "FM16"})
+FEW_PQ = os.path.join(files, "GHCNh_ZZI0000FEWR_2025.parquet")
+weather_stand_in.write_parquet(FEW_PQ, "ZZI0000FEWR", FEW)
+few = W.HourStore("ZZI0000FEWR")
+few.add_file(FEW_PQ)
+check("after the routine report: a file that shows no routine minute (five routine reports) is read as before, the last "
+      "report of the clock hour", few.prcp.get(r10 + 2) == 0.3 and few.prcp.get(r10 + 3) == 1.0, (few.prcp.get(r10 + 2), few.prcp.get(r10 + 3)))
+
+# ---- two outputs that are one dataset (independent review, 2026-12-25) --------------------------------------------
+# Given one name for the station feature class and the table, the table replaced the stations and the run still said
+# it had written both; in a folder, Weather.dbf beside Weather.shp left no shapefile.
+import mahalanobis as _MH  # noqa: E402
+_same = [(r"D:\a\x.gdb\Weather", r"d:/A/X.GDB/weather", True), (r"D:\a\x.gdb\fds\Weather", r"D:\a\x.gdb\Weather", True),
+         (r"D:\a\x.gdb\Weather", r"D:\a\x.gdb\Weather_table", False), (r"D:\a\x.gdb\Weather", r"D:\a\y.gdb\Weather", False),
+         (r"D:\a\Weather.shp", r"D:\a\Weather.dbf", True), (r"D:\a\Weather", r"D:\a\weather.DBF", True),
+         (r"D:\a\Weather.shp", r"D:\a\Weather.csv", False), (r"D:\a\Weather.shp", r"D:\b\Weather.dbf", False),
+         (r"memory\Weather", r"memory\weather", True), (r"D:\a\My.gdb_exports\W.shp", r"D:\a\My.gdb_exports\V.dbf", False),
+         ("", r"D:\a\x.gdb\W", False), (None, None, False)]
+check("same dataset: one name in one geodatabase (also inside a feature dataset), or a shapefile and the dBASE table of its "
+      "name in one folder; not another name, another place or a .csv",
+      [_MH.same_dataset(a_, b_) for a_, b_, _w in _same] == [w_ for _a, _b, w_ in _same],
+      [(a_, b_) for a_, b_, w_ in _same if _MH.same_dataset(a_, b_) != w_])
+
+# ---- kept files that NOAA could not be asked about (independent review, 2026-12-25) --------------------------------
+class Refusing(object):
+    """A service that answers every question with a refusal (as NOAA's with 429)."""
+    def __init__(self):
+        self.asked = 0
+
+    def head(self, url, cancelled=None):
+        self.asked += 1
+        raise W.StationError("NOAA's server answered 429 (too many requests).")
+
+    def fetch(self, url, dest, cancelled=None, fault=None):
+        raise AssertionError("nothing is fetched when the question itself was refused")
+
+
+_ref_dir = os.path.join(work, "refused")
+os.makedirs(_ref_dir)
+_ref_a, _ref_b, _ref_new = (os.path.join(_ref_dir, n) for n in ("a.csv", "b.csv", "new.csv"))
+for _f, _age in ((_ref_a, 80.0), (_ref_b, 130.0), (_ref_new, 0.5)):
+    open(_f, "w").write("kept")
+    os.utime(_f, (time.time() - _age * 3600.0,) * 2)
+_ref, _ref_res = Refusing(), W.Result(pi, W.CLOCK_UTC, False)
+check("refused: a run that asked NOAA nothing, or was answered, says nothing of unchecked files", W.unchecked_note(_ref_res) is None)
+_got = [W.ensure_file(_ref, "x/" + os.path.basename(_f), _f, _ref_res.downloads) for _f in (_ref_a, _ref_b, _ref_new)]
+check("refused: NOAA refuses the question about two old kept files: both are used as kept, the one checked half an hour "
+      "ago is not asked about, and nothing is fetched",
+      _got == [_ref_a, _ref_b, _ref_new] and _ref.asked == 2 and _ref_res.downloads.kept == 3 and _ref_res.downloads.fetched == 0
+      and [os.path.basename(f) for f, _m in _ref_res.downloads.unchecked] == ["a.csv", "b.csv"], (_ref.asked, _ref_res.downloads.unchecked))
+_note = W.unchecked_note(_ref_res) or ""
+_d_old = datetime.date.fromtimestamp(time.time() - 130.0 * 3600.0).isoformat()
+_d_new = datetime.date.fromtimestamp(time.time() - 80.0 * 3600.0).isoformat()
+check("refused: the run WARNS of it, with how many files, what the server said, and the days of the kept copies; the same "
+      "words go into the metadata",
+      _note.startswith("NOAA'S SERVER COULD NOT BE ASKED whether 2 kept files are still current (NOAA's server answered 429 "
+                       "(too many requests)), so they were used as kept: copies last fetched or checked between %s and %s."
+                       % (_d_old, _d_new))
+      and "may be older than NOAA's files of today" in _note and (_note, True) in W.report_lines(_ref_res), _note)
+_ref_one = W.Result(pi, W.CLOCK_UTC, False)
+W.ensure_file(Refusing(), "x/a.csv", _ref_a, _ref_one.downloads)
+check("refused: one file, in the singular", (W.unchecked_note(_ref_one) or "").startswith(
+    "NOAA'S SERVER COULD NOT BE ASKED whether 1 kept file is still current (NOAA's server answered 429 (too many requests)), "
+    "so it was used as kept: a copy last fetched or checked on %s." % _d_new), W.unchecked_note(_ref_one))
+
+# ---- IDs that NOAA spells with small letters (independent review, 2026-12-25) -------------------------------------
+check("IDs: an ID that NOAA spells with small letters is known however it was typed, and is named in NOAA's spelling; "
+      "an ID in neither list is still said to be unknown",
+      W.ids_in_catalog(W.parse_ids("us10adam008, US10ADAM010 zznosuch001 USW00003103"), {"US10adam008", "US10adam010", "USW00003103"})
+      == (["ZZNOSUCH001"], ["US10adam008", "US10adam010", "USW00003103"]),
+      W.ids_in_catalog(W.parse_ids("us10adam008, US10ADAM010 zznosuch001 USW00003103"), {"US10adam008", "US10adam010", "USW00003103"}))
+check("IDs: with no list of chosen stations every ID is unknown, and nothing fails", W.ids_in_catalog(["A"], None) == (["A"], []))
+
+# ---- an hourly record after the end of NOAA's inventory ---------------------------------------------------------
+# (independent review, 2026-12-25) The inventory ends in February 2026. A record whose last month in it is December
+# 2025 was taken to have ended, and a run for June 2026 dropped it, though NOAA's file of 2026 held its data.
+def _hourly_record(sid, months):
+    st_ = W.Station(sid, 35.0, -111.7, 1500.0, "AZ", "MADE UP", "", "", W.KIND_HOURLY)
+    for (y_, m_), n_ in months.items():
+        st_.months.setdefault(y_, [0] * 12)[m_ - 1] = n_
+    return st_
+
+
+_june = (D(2026, 6, 1), D(2026, 6, 30))
+_dec = _hourly_record("ZZI0000INVD", {(2025, 11): 700, (2025, 12): 720})
+_feb25 = _hourly_record("ZZI0000INVF", {(2025, 1): 700, (2025, 2): 650})
+_mar25 = _hourly_record("ZZI0000INVM", {(2025, 2): 650, (2025, 3): 700})
+check("after the inventory's end: the number of months a record may be behind", W.STILL_REPORTING_MONTHS == 12)
+check("after the inventory's end: a record that last reported two months before it is presumed to go on",
+      _dec.has_data(*_june, inventory_end=(2026, 2)) is True)
+check("after the inventory's end: so is one that last reported eleven months before it, and not one of twelve months before",
+      _mar25.has_data(*_june, inventory_end=(2026, 2)) is True and _feb25.has_data(*_june, inventory_end=(2026, 2)) is False)
+check("inside the inventory: a month without reports is a month without data, as before",
+      _dec.has_data(D(2026, 1, 1), D(2026, 2, 28), inventory_end=(2026, 2)) is False
+      and _dec.has_data(D(2025, 12, 1), D(2025, 12, 31), inventory_end=(2026, 2)) is True)
+
+# ---- the hour at which built precipitation days end, when the dates pass the end of the record ----------------
+# (independent review, 2026-12-25) Every hour of 1 to 20 June has a total, and the record ends at noon of the 21st on
+# the station's clock (UTC-8). Midnight (08:00 UTC) gives 19 whole days of the 2nd to the 21st; an hour after midnight
+# gives 20, because its 24 hours for the 21st end early in that day. Counted so, all the precipitation was dated one
+# day late.
+EH = W.HourStore("ZZI0000ENDH")
+_eh0 = W.day_ordinal(D(2025, 6, 1)) * 24 + 8                  # 1 June, 00:00 on the station's clock, as a UTC hour key
+_eh1 = W.day_ordinal(D(2025, 6, 21)) * 24 + 8 + 12            # 21 June, noon
+for _h in range(_eh0, _eh1):
+    EH.prcp[_h] = 1.0 if (_h - _eh0) // 24 == 3 else 0.0      # it rains through 4 June, and on no other day
+EH.first_minute, EH.last_minute, EH.files = _eh0 * 60 + 53, (_eh1 - 1) * 60 + 53, 1
+_eh_days = W._days(D(2025, 6, 2), D(2025, 6, 21))
+_eh_end = W.choose_end_hour(EH, _eh_days, -8)
+check("end hour: dates that pass the end of the record still end the days at the station's own midnight (08:00 UTC)",
+      _eh_end == 8, _eh_end)
+check("end hour: the rain of 4 June is written under 4 June, not a day late",
+      W.precip_window(EH, W.window_end(D(2025, 6, 4), -8, _eh_end))[0] == 24.0
+      and W.precip_window(EH, W.window_end(D(2025, 6, 5), -8, _eh_end))[0] == 0.0,
+      (W.precip_window(EH, W.window_end(D(2025, 6, 4), -8, _eh_end or 0)), W.precip_window(EH, W.window_end(D(2025, 6, 5), -8, _eh_end or 0))))
+check("end hour: the same hour for dates inside the record", W.choose_end_hour(EH, W._days(D(2025, 6, 2), D(2025, 6, 19)), -8) == 8)
+# an hour other than midnight still wins where it truly gives more whole days: a record of 24-hour totals at 12 UTC
+ET = W.HourStore("ZZI0000ENDT")
+for _d in W._days(D(2025, 6, 1), D(2025, 6, 21)):
+    ET.totals[24][W.day_ordinal(_d) * 24 + 12] = 2.0
+ET.first_minute, ET.last_minute, ET.files = W.day_ordinal(D(2025, 5, 30)) * 24 * 60, (W.day_ordinal(D(2025, 6, 21)) * 24 + 12) * 60, 1
+check("end hour: a record of 24-hour totals reported at 12 UTC still ends its days at 12 UTC",
+      W.choose_end_hour(ET, W._days(D(2025, 6, 2), D(2025, 6, 21)), -8) == 12)
+# a span too short to hold a day inside the record is counted over all its days, as before
+check("end hour: with no day wholly inside the record, all the days are counted",
+      W.choose_end_hour(EH, [D(2025, 6, 21)], -8) is not None and W.choose_end_hour(W.HourStore("ZZI0000NONE"), _eh_days, -8) is None)
+
+# ---- the seam: the first built day after a GHCN-Daily record ---------------------------------------------------
+# (independent review, 2026-12-25, and Jeff's decisions of that day) A built day's 24 hours of precipitation end at
+# one UTC hour (12 UTC at Flagstaff, five in the morning), so the first built day after a station's daily record
+# begins before that record's last day ended, and its rain was written under both days. Now the first built day
+# holds only the rain after NOAA's day ended, added up from the hourly totals of those hours; where that cannot be
+# done it keeps its 24-hour total, says how many of its hours are shared, and a month's total leaves it out when
+# more than half are (12 hours or fewer: counted).
+_L = D(2025, 9, 10)                                            # the last day of the daily record (made up)
+_X = W.day_ordinal(D(2025, 9, 11)) * 24                        # 11 September, 00:00 UTC, as an hour key
+check("seam: a GHCN-Daily day ends at the observation time NOAA gives with it, on the station's local standard time: "
+      "2400 is the day's own midnight, and so is no time at all",
+      W.daily_day_end(_L, -7, "2400") == _X + 7 and W.daily_day_end(_L, -7, None) == _X + 7
+      and W.daily_day_end(_L, -7, "") == _X + 7 and W.daily_day_end(_L, -7, "junk") == _X + 7
+      and W.daily_day_end(_L, 0, "2400") == _X and W.daily_day_end(_L, -7, "0700") == _X - 24 + 7 + 7,
+      (W.daily_day_end(_L, -7, "2400") - _X, W.daily_day_end(_L, -7, "0700") - _X))
+
+
+def seam_store(routine=True, lacking=(), carries=True):
+    """A made-up record on a clock 7 hours behind UTC: a routine report in every hour of 10 and 11 September but
+    those ``lacking``; 30 mm in the hours of the 10th (NOAA's day), 1.5 and 0.25 mm in two hours after it ended;
+    24-hour totals at 12 UTC and at 18 and 19 UTC of the 11th."""
+    st_ = W.HourStore("ZZI0000SEAM")
+    if routine:
+        st_.routine = set(h_ for h_ in range(_X - 24, _X + 30) if h_ not in lacking)
+    st_.prcp_routine = carries
+    st_.prcp.update({_X - 3: 10.0, _X + 2: 20.0, _X + 8: 1.5, _X + 10: 0.25})
+    st_.totals[24].update({_X + 12: 36.3, _X + 18: 4.0, _X + 19: 5.0})
+    st_.first_minute, st_.last_minute, st_.files = (_X - 48) * 60, (_X + 48) * 60, 1
+    return st_
+
+
+def seam_day(store, end_hour=12):
+    row_ = W.day_from_hours(store, "ZZI0000SEAM", D(2025, 9, 11), -7, end_hour, collections.Counter())
+    got_ = W.seam_precip(store, row_, W.window_end(D(2025, 9, 11), -7, end_hour), W.daily_day_end(_L, -7, "2400"))
+    return row_, got_
+
+
+_plain = W.day_from_hours(seam_store(), "ZZI0000SEAM", D(2025, 9, 11), -7, 12, collections.Counter())
+check("seam: as every built day, the first one has the 24-hour total that ends at 12 UTC, most of which fell on the "
+      "day before", _plain.values.get("PRCP") == 36.3 and _plain.prcp_how == "24-hour total", (_plain.values, _plain.prcp_how))
+_row, _got = seam_day(seam_store())
+check("seam: the first built day holds ONLY the rain after NOAA's day ended: the hourly totals of its 5 hours, a "
+      "routine report without precipitation counting as a dry hour",
+      _row.values.get("PRCP") == 1.75 and _got == (W.SEAM_HOURS, 5, 19, True) and not _row.month_skip,
+      (_row.values.get("PRCP"), _got))
+check("seam: the row says how its precipitation was made, in words that fit the column, and when its hours end",
+      _row.prcp_how == "5 hourly totals after the daily record" and _row.prcp_end == "12:00 UTC"
+      and len(_row.prcp_how) <= dict((f_[0], f_[3]) for f_ in W._table_fields(types.SimpleNamespace(
+          step=W.STEP_DAILY, codes=set(), keep_flagged=False)))["Prcp_How"], (_row.prcp_how, _row.prcp_end))
+_row, _got = seam_day(seam_store(lacking=(_X + 9,)))
+check("seam: where one of those hours lacks its routine report the hours are NOT added up: the day keeps its 24-hour "
+      "total, the row says that 19 of its hours are also in the day before, and a month leaves it out",
+      _row.values.get("PRCP") == 36.3 and _got == (W.SEAM_TOTAL, 5, 19, False) and _row.month_skip
+      and _row.prcp_how == "24-hour total, 19 h also in the day before", (_row.values.get("PRCP"), _got, _row.prcp_how))
+_row, _got = seam_day(seam_store(carries=False))
+check("seam: a record whose routine reports do not carry the hour's precipitation is not taken to be dry in those "
+      "hours: the 24-hour total is kept and the overlap said",
+      _row.values.get("PRCP") == 36.3 and _got == (W.SEAM_TOTAL, 5, 19, False), (_row.values.get("PRCP"), _got))
+_row, _got = seam_day(seam_store(routine=False), end_hour=19)
+check("seam: with exactly 12 of the 24 hours shared the total is COUNTED in the month (Jeff: count it at exactly 12 hours)",
+      _got == (W.SEAM_TOTAL, 12, 12, True) and not _row.month_skip and _row.values.get("PRCP") == 5.0
+      and _row.prcp_how == "24-hour total, 12 h also in the day before", (_got, _row.prcp_how))
+_row, _got = seam_day(seam_store(routine=False), end_hour=18)
+check("seam: with 13 of the 24 hours shared it is left out of the month", _got == (W.SEAM_TOTAL, 11, 13, False) and _row.month_skip,
+      _got)
+_own = seam_store()
+_own.totals[24][_X + 31] = 7.0
+_row, _got = seam_day(_own, end_hour=7)
+check("seam: a record whose days end at the station's own midnight shares no hour with NOAA's last day, and nothing "
+      "is changed", _got is None and _row.values.get("PRCP") == 7.0 and _row.prcp_how == "24-hour total", (_got, _row.values))
+_none = seam_store(routine=False)
+_none.totals[24].clear()
+_row, _got = seam_day(_none)
+check("seam: a first built day that has no precipitation value and whose hours cannot be added up stays without one",
+      _got is None and "PRCP" not in _row.values and _row.prcp_how is None, (_got, _row.values))
+# the month: a day that is left out adds nothing to the total and is not a missing day
+_sep = {}
+for _d in W._days(D(2025, 9, 1), D(2025, 9, 30)):
+    _sep[_d] = W.DayRow("ZZI0000SEAM", "ZZI0000SEAM", _d, W.SOURCE_DAILY if _d <= _L else W.SOURCE_HOURS)
+    _sep[_d].values["PRCP"] = 1.0
+_sep[D(2025, 9, 11)].values["PRCP"] = 36.3
+_m_in = W.month_from_days("ZZI0000SEAM", _sep, 2025, 9, {"PRCP"})
+_sep[D(2025, 9, 11)].month_skip = True
+_m_out = W.month_from_days("ZZI0000SEAM", _sep, 2025, 9, {"PRCP"})
+check("seam, months: a first built day that is left out adds nothing to the month's total and is not a missing day; "
+      "one that is counted adds its value",
+      _m_in.values.get("PRCP") == 29 + 36.3 and _m_out.values.get("PRCP") == 29.0 and _m_out.missing.get("PRCP") == 0
+      and _m_out.days == 30, (_m_in.values.get("PRCP"), _m_out.values.get("PRCP"), _m_out.missing.get("PRCP")))
+# what the run says
+_res = types.SimpleNamespace(step=W.STEP_DAILY, seams=[("ZZ000000001", D(2025, 9, 11), W.SEAM_HOURS, 5, 19, True)])
+_say = W.seam_note(_res)
+check("seam: the run says that the first built day holds only the rain after NOAA's day ended, with the station, the "
+      "day and the hours", _say is not None and "holds only the rain after NOAA's day ended" in _say
+      and "ZZ000000001 2025-09-11 (5 hours)" in _say and "BOTH days" not in _say, _say)
+_res.seams = [("ZZ000000002", D(2025, 9, 11), W.SEAM_TOTAL, 5, 19, False)]
+_say = W.seam_note(_res)
+check("seam: where the hours could not be added up the run says that the rain of the shared hours is under both days, "
+      "with the hours shared, and that a sum of the daily rows counts it twice",
+      _say is not None and "written under BOTH days: ZZ000000002 2025-09-11 (19 of its 24 hours are also in the day before)" in _say
+      and "A sum of the daily rows counts that rain twice." in _say, _say)
+_res.step = W.STEP_MONTHLY
+_say = W.seam_note(_res)
+check("seam, months: the run says whether the day was counted in the month's total, and the rule",
+      _say is not None and "(19 of its 24 hours are also in the day before: left out of the month's total)" in _say
+      and "counts such a day when half or less of its 24 hours are shared" in _say, _say)
+check("seam: a run without such a day says nothing of it", W.seam_note(types.SimpleNamespace(step=W.STEP_DAILY, seams=[])) is None)
+# the store itself: which hours hold a routine report, read from a file
+SM = []
+for h in range(24):
+    SM.append({"DATE": weather_stand_in.stamp(D(2025, 9, 11), h, 53), "temperature": 15.0, "temperature_Quality_Code": "1",
+               "temperature_Source_Code": "313", "temperature_Report_Type": "FM15" if h != 9 else "FM16"})
+    if h in (3, 8):
+        SM.append({"DATE": weather_stand_in.stamp(D(2025, 9, 11), h, 53), "precipitation": 1.5, "precipitation_Report_Type": "FM15"})
+for h in range(24):                # ... and enough routine reports with precipitation to show the routine minute
+    SM.append({"DATE": weather_stand_in.stamp(D(2025, 9, 12), h, 53), "precipitation": 0.0, "precipitation_Report_Type": "FM15"})
+SM_PQ = os.path.join(files, "GHCNh_ZZI0000SEAM_2025.parquet")
+weather_stand_in.write_parquet(SM_PQ, "ZZI0000SEAM", SM)
+sm = W.HourStore("ZZI0000SEAM")
+sm.add_file(SM_PQ)
+check("seam: the store knows which clock hours hold a routine airport report, with or without precipitation, and that "
+      "this record's routine reports carry the hour's precipitation",
+      all(_X + h in sm.routine for h in range(24) if h != 9) and _X + 9 not in sm.routine and sm.prcp_routine is True
+      and sm.prcp.get(_X + 8) == 1.5 and _X + 7 not in sm.prcp, (sorted(h - _X for h in sm.routine)[:30], sm.prcp_routine))
+check("seam: a record without routine reports of precipitation is not taken to carry it",
+      nt.prcp_routine in (True, False) and W.HourStore("ZZI0000NONE").prcp_routine is False and rt.prcp_routine is True)
 
 # ===========================================================================================================
 #  5. GHCN-Daily files and months (NOAA's monthly rules)
@@ -616,6 +940,36 @@ with pointed_at(web):
           [r.source for r in s1[:20]] == [W.SOURCE_DAILY] * 20 and s1[20].day == D(2025, 6, 21)
           and s1[20].source == W.SOURCE_HOURS and s1[20].station == "ZZ000000001" and s1[-1].day == D(2025, 7, 31)
           and len(s1) == 61, [(r.day, r.source, r.station) for r in s1[18:22]])
+    # the seam through a whole run. The made-up daily file gives 0700 as the observation time of its precipitation,
+    # and the station's clock is an hour ahead of UTC: NOAA's 20 June ends at 06:00 UTC of the 20th, where the 24
+    # hours of the first built day begin. They share no hour, and nothing is changed.
+    check("seam, a whole run: a daily record whose days end where the first built day's 24 hours begin shares no hour "
+          "with it: the observation time is read from NOAA's file, and nothing is changed",
+          s1[19].prcp_obs == "0700" and res.seams == [] and s1[20].prcp_how == "24-hour total" and s1[20].values.get("PRCP") == 21.0
+          and W.seam_note(res) is None, (res.seams, s1[19].prcp_obs, s1[20].prcp_how))
+    # the same run with the daily record's days ending at the station's own midnight, as NOAA's airport records do
+    _real_end = W.daily_day_end
+    with pointed(W, daily_day_end=lambda day, offset, obs=None: _real_end(day, offset, "2400")):
+        res_seam = W.collect(p, folder, clock=W.CLOCK_UTC, service=svc)
+        resm_seam = W.collect(pm, folder, clock=W.CLOCK_UTC, service=svc)
+    s1s = [r for r in res_seam.rows if r.series == "ZZ000000001"]
+    check("seam, a whole run: with days that end at the station's midnight the first built day shares 17 of its 24 hours "
+          "with NOAA's last day; this record has no routine hourly precipitation, so the day keeps its total and the row "
+          "says the hours shared",
+          res_seam.seams == [("ZZ000000001", D(2025, 6, 21), W.SEAM_TOTAL, 7, 17, False)]
+          and s1s[20].values.get("PRCP") == 21.0 and s1s[20].prcp_how == "24-hour total, 17 h also in the day before"
+          and s1s[21].prcp_how == "24-hour total", (res_seam.seams, s1s[20].prcp_how, s1s[21].prcp_how))
+    check("seam, a whole run: the run WARNS of it", any(w and "written under BOTH days: ZZ000000001 2025-06-21 (17 of its 24 "
+                                                        "hours are also in the day before)" in t
+                                                        for t, w in W.report_lines(res_seam)), W.report_lines(res_seam))
+    jun_seam = next(r for r in resm_seam.rows if r.series == "ZZ000000001" and r.month == 6)
+    jun_plain = next(r for r in W.collect(pm, folder, clock=W.CLOCK_UTC, service=svc).rows
+                     if r.series == "ZZ000000001" and r.month == 6)
+    check("seam, a whole run of months: June's total leaves that day's 21 mm out (17 of 24 hours are in the day before), "
+          "the day is not a missing one, and the run says so",
+          abs(jun_plain.values["PRCP"] - jun_seam.values["PRCP"] - 21.0) < 1e-9 and jun_seam.missing.get("PRCP") == jun_plain.missing.get("PRCP")
+          and any("left out of the month's total" in t for t, _w in W.report_lines(resm_seam)),
+          (jun_plain.values.get("PRCP"), jun_seam.values.get("PRCP"), jun_seam.missing.get("PRCP")))
     check("collect: station 2 is GHCN-Daily only; the records 2 km from it and 4 km from station 1 are asked for "
           "under their own IDs and joined to no one", res.used["ZZ000000002"].hours_from is None
           and web.asked("GHCNh_ZZI0000BBBB") and web.asked("GHCNh_ZZM00011111")
@@ -698,6 +1052,7 @@ with pointed_at(web):
     web.answer("GHCNh_ZZI0000CCCC", status=429)
     raises("server: too many requests, three times -> says what NOAA answered", W.StationError,
            lambda: sv.fetch(url, probe), "429")
+    sv = W.Service(pause=0.0)       # (a server that refused at every try is asked nothing more by that run)
     web.forget()
     web.answer("GHCNh_ZZI0000CCCC", status=403)
     raises("server: forbidden is not tried again", W.StationError, lambda: sv.fetch(url, probe), "403")
@@ -708,16 +1063,29 @@ with pointed_at(web):
     web.fail("GHCNh_ZZI0000CCCC", "refuse")
     raises("server: the connection refused -> 'could not be reached'", W.StationError,
            lambda: sv.fetch(url, probe), "could not be reached")
+    sv = W.Service(pause=0.0)
     web.forget()
     web.fail("GHCNh_ZZI0000CCCC", "silence", seconds=3.0)
     with pointed(W, TIMEOUT=0.5):
         raises("server: silence -> a time-out in plain words", W.StationError, lambda: sv.fetch(url, probe))
+    sv = W.Service(pause=0.0)
     web.forget()
-    # a web page where a parquet file should be
+    # a web page where a parquet file should be: nothing of it is kept (to 2026-12-25 it was kept under the file's
+    # name, and replaced a kept copy)
     bad_folder = os.path.join(work, "bad_downloads")
     web.answer("GHCNh_ZZI0000CCCC_2025", body="<html><body>Service unavailable</body></html>")
     noaa = FakeNoaa(web)
-    raises("server: a web page in place of a file -> says which file, and how to get it afresh", W.StationError,
+    raises("server: a web page in place of a file -> the run stops, says which file, and keeps nothing of it",
+           W.StationError,
+           lambda: W._store_for(sv, bad_folder, cat.hourly["ZZI0000CCCC"], [2025], W.Result(ph, W.CLOCK_UTC, False),
+                                False, None, W.datetime.date(2025, 1, 1), W.datetime.date(2025, 12, 31), 0),
+           "Nothing was kept of it")
+    check("server: a web page in place of a file: no file of that name is left",
+          not os.path.exists(W.hourly_path(bad_folder, "ZZI0000CCCC", 2025)), bad_folder)
+    # a KEPT file that is a web page (an earlier version kept one): says which file, and how to get it afresh
+    os.makedirs(os.path.dirname(W.hourly_path(bad_folder, "ZZI0000CCCC", 2025)), exist_ok=True)
+    open(W.hourly_path(bad_folder, "ZZI0000CCCC", 2025), "w").write("<html><body>Service unavailable</body></html>")
+    raises("kept file that is a web page -> says which file, and how to get it afresh", W.StationError,
            lambda: W._store_for(sv, bad_folder, cat.hourly["ZZI0000CCCC"], [2025], W.Result(ph, W.CLOCK_UTC, False),
                                 False, None, W.datetime.date(2025, 1, 1), W.datetime.date(2025, 12, 31), 0), "Delete it")
     # a kept file older than a day: asked about, fetched again only when NOAA's copy is newer
@@ -765,6 +1133,24 @@ import arcpy  # noqa: E402
 gdb = os.path.join(work, "out.gdb")
 arcpy.management.CreateFileGDB(work, "out.gdb")
 
+# ---- a projected study area of many vertices with one long straight side (independent review, 2026-12-25) ----------
+# 400 km wide in UTM zone 12, 604 vertices, 600 of them along the south side: the straight north side bows north
+# when it is unprojected. Shapes of 400 vertices or more were not given vertices along their sides before.
+utm12_ = arcpy.SpatialReference(26912)
+many_ = arcpy.Polygon(arcpy.Array([arcpy.Point(300000, 4000000), arcpy.Point(700000, 4000000)]
+                                  + [arcpy.Point(700000 - 400000.0 * i_ / 600, 3960000) for i_ in range(601)]), utm12_)
+mid_ = arcpy.PointGeometry(arcpy.Point(500000, 4000000), utm12_).projectAs(arcpy.SpatialReference(4326)).firstPoint
+end_ = arcpy.PointGeometry(arcpy.Point(300000, 4000000), utm12_).projectAs(arcpy.SpatialReference(4326)).firstPoint
+many_gdb_ = arcpy.management.CreateFileGDB(work, "many_vertices.gdb")[0]
+many_fc_ = arcpy.management.CreateFeatureclass(many_gdb_, "many", "POLYGON", spatial_reference=utm12_)[0]
+with arcpy.da.InsertCursor(many_fc_, ["SHAPE@"]) as cur_:
+    cur_.insertRow([many_])
+box_ = W.study_area_box(many_fc_, None)
+check("study area: a projected polygon of 604 vertices with a straight side 400 km long: the rectangle reaches the "
+      "latitude of the side's middle, which lies %.4f degrees north of its ends" % (mid_.Y - end_.Y),
+      mid_.Y - end_.Y > 0.005 and box_[3] >= mid_.Y - 1e-4, (box_, mid_.Y, end_.Y))
+
+
 
 class Messages(object):
     def __init__(self):
@@ -783,6 +1169,21 @@ with pointed_at(web):
     msgs = Messages()
     ext = arcpy.Extent(10.0, 40.0, 10.5, 40.5)
     ext.spatialReference = arcpy.SpatialReference(4326)
+    # two outputs that are one dataset are refused before anything is asked or written (review, 2026-12-25)
+    _asked = len(web.requests)
+    raises("same dataset: the run refuses one name for both outputs, in words that say why",
+           W.StationError, lambda: W._run(os.path.join(gdb, "Weather"), os.path.join(gdb, "weather"), extent=ext,
+                                          date_from="2025-06-01", date_to="2025-06-03", download_folder=folder,
+                                          messages=Messages(), service=svc),
+           "The station feature class and the table of values have the same name in the same geodatabase")
+    raises("same dataset: and a shapefile with the dBASE table of its own name",
+           W.StationError, lambda: W._run(os.path.join(work, "Weather.shp"), os.path.join(work, "Weather.dbf"), extent=ext,
+                                          date_from="2025-06-01", date_to="2025-06-03", download_folder=folder,
+                                          messages=Messages(), service=svc),
+           "a shapefile named Weather keeps its attributes in Weather.dbf")
+    check("same dataset: refused before NOAA is asked anything, and nothing is written",
+          len(web.requests) == _asked and not arcpy.Exists(os.path.join(gdb, "Weather"))
+          and not os.path.exists(os.path.join(work, "Weather.dbf")), len(web.requests) - _asked)
     out = W._run(os.path.join(gdb, "stations"), os.path.join(gdb, "station_values"), extent=ext, time_step=W.STEP_DAILY,
                  date_from="2025-06-01", date_to="2025-07-31", clock=W.CLOCK_UTC, download_folder=folder,
                  messages=msgs, service=svc)
@@ -1148,11 +1549,11 @@ with pointed_at(web):
     seen_files = []
 
     class Stopping(W.Service):
-        def fetch(self, url, dest, cancelled=None):
+        def fetch(self, url, dest, cancelled=None, fault=None):
             if "GHCNh" in url:
                 seen_files.extend(sorted(os.listdir(os.path.join(stop_dir, "daily"))))
                 raise W.Cancelled()
-            return W.Service.fetch(self, url, dest, cancelled)
+            return W.Service.fetch(self, url, dest, cancelled, **({} if fault is None else {"fault": fault}))
 
     raises("not kept, cancelled: the run stops", W.Cancelled,
            lambda: W._run(os.path.join(gdb, "st_x"), os.path.join(gdb, "val_x"), extent=ext2, time_step=W.STEP_DAILY,
@@ -1167,6 +1568,381 @@ with pointed_at(web):
     meant.add("/hourly/access/by-year/2025/parquet/GHCNh_ZZM00011111_2025.parquet")   # its own station, without a file
     check("stand-in: the only requests not answered are the year files NOAA is meant not to have",
           set(q.path for q in web.unanswered) <= meant, sorted(set(q.path for q in web.unanswered) - meant))
+
+# ===========================================================================================================
+#  8. the minor faults of the independent review (25 December 2026)
+# ===========================================================================================================
+def tried(fn):
+    """(what fn returns, None), or (None, the exception it raised)."""
+    try:
+        return fn(), None
+    except Exception as e_:                                      # noqa: BLE001
+        return None, e_
+
+
+def kept_pair(name_):
+    """A folder with two kept files, 80 and 130 hours old, and the path of a third that is not kept."""
+    dir_ = os.path.join(work, name_)
+    os.makedirs(dir_)
+    a_, b_ = os.path.join(dir_, "a.csv"), os.path.join(dir_, "b.csv")
+    for f_, age_ in ((a_, 80.0), (b_, 130.0)):
+        open(f_, "w").write("kept")
+        os.utime(f_, (time.time() - age_ * 3600.0,) * 2)
+    return a_, b_, os.path.join(dir_, "c.csv")
+
+
+def ask_both(sv_, dl_, a_, b_):
+    return [tried(lambda f_=f_: W.ensure_file(sv_, web.url + "access/" + os.path.basename(f_), f_, dl_)) for f_ in (a_, b_)]
+
+
+stamp = weather_stand_in.stamp
+with pointed_at(web):
+    # ---- a server that refuses, or cannot be reached, is asked nothing more in the run -----------------------------
+    # (three requests for EVERY kept file, 10 and 30 seconds apart, whatever the server said of how long to wait)
+    web.forget()
+    web.answer("/access/", status=429, headers={"Retry-After": "3600"})
+    a_, b_, c_ = kept_pair("down_429_long")
+    sv_, dl_ = W.Service(pause=0.0), W.Downloads()
+    got_ = ask_both(sv_, dl_, a_, b_)
+    check("server down: 429 with 'Retry-After: 3600' is not tried again, and the next kept file is not asked about: one "
+          "request for two kept files, both used as kept and both named as unchecked",
+          len(web.asked("/access/")) == 1 and [g_[0] for g_ in got_] == [a_, b_]
+          and [os.path.basename(f_) for f_, _m in dl_.unchecked] == ["a.csv", "b.csv"] and "429" in dl_.unchecked_why
+          and "60 minutes" in dl_.unchecked_why, (len(web.asked("/access/")), got_, dl_.unchecked_why))
+    new_, err_ = tried(lambda: W.ensure_file(sv_, web.url + "access/c.csv", c_, dl_))
+    check("server down: a file with no kept copy then fails at once, in words that say the server was asked nothing more "
+          "and why",
+          isinstance(err_, W.StationError) and "429" in str(err_) and "nothing more" in str(err_) and "c.csv" in str(err_)
+          and len(web.asked("/access/")) == 1 and not os.path.exists(c_), (err_, len(web.asked("/access/"))))
+    check("server down: the state is the run's own: the service of a new run asks again",
+          bool(getattr(sv_, "down", None)) and getattr(W.Service(pause=0.0), "down", "x") is None, getattr(sv_, "down", None))
+    web.forget()
+    web.answer("/access/", status=429)
+    a_, b_, c_ = kept_pair("down_429")
+    sv_, dl_ = W.Service(pause=0.0), W.Downloads()
+    ask_both(sv_, dl_, a_, b_)
+    check("server down: 429 with no word of how long: the first file is asked for three times, as before, and the "
+          "second not at all", len(web.asked("/access/")) == 3 and len(dl_.unchecked) == 2, len(web.asked("/access/")))
+    web.forget()
+    web.fail("/access/", "refuse")
+    a_, b_, c_ = kept_pair("down_refused")
+    sv_, dl_ = W.Service(pause=0.0), W.Downloads()
+    ask_both(sv_, dl_, a_, b_)
+    check("server down: a server that cannot be reached: three tries at the first file, none at the second",
+          len(web.asked("/access/")) == 3 and len(dl_.unchecked) == 2 and "could not be reached" in dl_.unchecked_why,
+          (len(web.asked("/access/")), dl_.unchecked_why))
+    web.forget()
+    web.answer("/access/", status=500)
+    a_, b_, c_ = kept_pair("not_down_500")
+    sv_, dl_ = W.Service(pause=0.0), W.Downloads()
+    ask_both(sv_, dl_, a_, b_)
+    check("server down: an error of the server's own (500) may be one file's: the next file is still asked about",
+          len(web.asked("/access/")) == 6 and len(dl_.unchecked) == 2 and not getattr(sv_, "down", None),
+          len(web.asked("/access/")))
+    web.forget()
+    web.answer("/access/", status=503, headers={"Retry-After": "1"}, times=1)
+    web.answer("/access/", body="x", headers={"Last-Modified": "Sat, 05 Dec 2020 11:19:52 GMT"})
+    sv_ = W.Service(pause=0.0)
+    t0_ = time.time()
+    got_ = tried(lambda: sv_.head(web.url + "access/a.csv"))
+    check("server busy: a short 'Retry-After' (1 second) is waited for, and the request is then made again",
+          got_[1] is None and len(web.asked("/access/")) == 2 and time.time() - t0_ >= 0.95
+          and not getattr(sv_, "down", None), (got_, len(web.asked("/access/")), time.time() - t0_))
+    check("server busy: how long a server asks to be left alone, read from seconds or from a date",
+          tried(lambda: (W.retry_after({"Retry-After": "120"}), W.retry_after({"Retry-After": "soon"}), W.retry_after({}),
+                         round(W.retry_after({"Retry-After": "Thu, 01 Jan 1970 00:10:00 GMT"}, now=0.0))))[0]
+          == (120.0, None, None, 600), tried(lambda: W.retry_after({"Retry-After": "120"})))
+
+    # ---- NOAA breaks off while a kept file is refreshed: the kept copy is whole, and is used ------------------------
+    web.forget()
+    web.fail("GHCNh_ZZI0000CCCC", "cut", method="GET")
+    noaa = FakeNoaa(web)
+    noaa.modified = "Sun, 06 Dec 2099 03:55:43 GMT"
+    brk_ = os.path.join(work, "broken_refresh", "GHCNh_ZZI0000CCCC_2025.parquet")
+    os.makedirs(os.path.dirname(brk_))
+    shutil.copyfile(OWN_PQ, brk_)
+    os.utime(brk_, (time.time() - 50 * 3600.0,) * 2)
+    url_ = web.url + "hourly/access/by-year/2025/parquet/GHCNh_ZZI0000CCCC_2025.parquet"
+    res_b = W.Result(pi, W.CLOCK_UTC, False)
+    got_, err_ = tried(lambda: W.ensure_file(W.Service(pause=0.0), url_, brk_, res_b.downloads))
+    check("refresh breaks off: the run goes on with the kept copy, which is whole and untouched, and counts it as kept, "
+          "not as refreshed",
+          err_ is None and got_ == brk_ and open(brk_, "rb").read() == open(OWN_PQ, "rb").read()
+          and res_b.downloads.kept == 1 and res_b.downloads.refreshed == 0 and res_b.downloads.fetched == 0
+          and [f_ for f_, _m in getattr(res_b.downloads, "stale", [])] == [brk_], (err_, vars(res_b.downloads)))
+    note_ = getattr(W, "stale_note", lambda r_: None)(res_b) or ""
+    check("refresh breaks off: the run WARNS that NOAA has a newer copy which could not be fetched, with what happened; "
+          "the same words go into the metadata",
+          note_.startswith("NOAA HAS A NEWER COPY of 1 kept file, but it could not be fetched (") and "part way" in note_
+          and "so the kept copy was used" in note_ and (note_, True) in W.report_lines(res_b), note_)
+    check("refresh breaks off: no part of the new file is left in the folder",
+          os.listdir(os.path.dirname(brk_)) == [os.path.basename(brk_)], os.listdir(os.path.dirname(brk_)))
+    raises("refresh breaks off: a file with no kept copy still stops the run", W.StationError,
+           lambda: W.ensure_file(W.Service(pause=0.0), url_, os.path.join(work, "broken_new", "f.parquet"), W.Downloads()),
+           "part way")
+    check("refresh: a run with no such file says nothing of it",
+          getattr(W, "stale_note", lambda r_: "x")(W.Result(pi, W.CLOCK_UTC, False)) is None)
+
+    # ---- the version of GHCN-Daily that the citation names is as new as the data ------------------------------------
+    web.forget()
+    noaa = FakeNoaa(web)
+    noaa.files["/daily/ghcnd-version.txt"] = b"GHCN Daily 3.99-upd-2026122418\n"
+    noaa.modified = "Sun, 06 Dec 2099 03:55:43 GMT"
+    for name_ in os.listdir(W.catalog_folder(folder)):
+        os.utime(os.path.join(W.catalog_folder(folder), name_), None)
+    ver_ = os.path.join(W.catalog_folder(folder), "ghcnd-version.txt")
+    os.utime(ver_, (time.time() - 30 * 3600.0,) * 2)
+    W.ensure_catalog(folder, W.Service(pause=0.0), W.Downloads())
+    check("version: the kept version file is asked about after 20 hours, as the data files are (it waited a week, and the "
+          "citation could name an older version than the data); the station lists still wait a week",
+          sorted(set(q.path for q in web.requests)) == ["/daily/ghcnd-version.txt"]
+          and W.read_version(ver_) == "3.99-upd-2026122418",
+          ([q.method + q.path for q in web.requests], W.read_version(ver_)))
+
+    # ---- a layer and a distance: the rectangle that pre-selects stations is wide enough at its poleward edge -------
+    tall_ = arcpy.management.CreateFeatureclass(gdb, "tall_points", "POINT", spatial_reference=arcpy.SpatialReference(4326))[0]
+    with arcpy.da.InsertCursor(tall_, ["SHAPE@XY"]) as cur_:
+        cur_.insertRow([(-104.0, 35.0)])
+        cur_.insertRow([(-104.0, 49.0)])
+    la_ = W.LayerArea(tall_, 150000.0)
+    w_lat, w_lon = offset_km(49.0, -104.0, 0.0, -143.5)
+    s_lat, s_lon = offset_km(35.0, -104.0, 0.0, -143.5)
+    la_.prepare([(w_lat, w_lon), (s_lat, s_lon), (49.0, -107.5)])
+    check("layer and distance: points at 35 and 49 degrees north with 150 km: a station 143.5 km west of the northern "
+          "point is within the distance and is taken (the rectangle was padded for the middle latitude and ended east of "
+          "it); one 256 km west is not",
+          W.Area.in_box(la_, w_lat, w_lon) and la_.contains(w_lat, w_lon) and la_.contains(s_lat, s_lon)
+          and not la_.contains(49.0, -107.5), (la_.box, (w_lat, w_lon)))
+
+    # ---- a daily file that is empty or a web page ---------------------------------------------------------------------
+    dmg_ = os.path.join(work, "damaged")
+    os.makedirs(dmg_)
+    empty_, page_ = os.path.join(dmg_, "empty.csv"), os.path.join(dmg_, "page.csv")
+    open(empty_, "w").close()
+    open(page_, "w").write("<html><body>Service unavailable</body></html>\n")
+    e1_, e2_ = (tried(lambda f_=f_: W.read_daily_csv(f_, "X", D(2025, 6, 1), D(2025, 6, 30)))[1] for f_ in (empty_, page_))
+    check("damaged daily file: an empty file and a web page are refused when read, in words that say what is wrong (they "
+          "were read as a station with no days)", e1_ is not None and "empty" in str(e1_) and e2_ is not None
+          and "STATION and DATE" in str(e2_), (e1_, e2_))
+    check("damaged daily file: a real file is read as before", tried(lambda: W.read_daily_csv(
+        W.daily_path(folder, "ZZ000000002"), "ZZ000000002", D(2025, 6, 1), D(2025, 6, 30)))[1] is None)
+    dmg_dl = os.path.join(work, "damaged_downloads")
+    shutil.copytree(W.catalog_folder(folder), W.catalog_folder(dmg_dl))
+    os.makedirs(os.path.dirname(W.daily_path(dmg_dl, "ZZ000000002")), exist_ok=True)
+    open(W.daily_path(dmg_dl, "ZZ000000002"), "w").close()
+    web.forget()
+    noaa = FakeNoaa(web)
+    _o, err_ = tried(lambda: W._run(os.path.join(gdb, "st_dmg"), os.path.join(gdb, "val_dmg"), station_ids="ZZ000000002",
+                                    time_step=W.STEP_DAILY, date_from="2025-06-01", date_to="2025-06-30",
+                                    download_folder=dmg_dl, messages=Messages(), service=W.Service(pause=0.0)))
+    check("damaged daily file: a run stops and names the file and how to get it afresh (it said the station had no "
+          "values)", isinstance(err_, W.StationError) and W.daily_path(dmg_dl, "ZZ000000002") in str(err_)
+          and "Delete it" in str(err_), err_)
+    # NOAA's server sends a web page where a daily file should be
+    web.forget()
+    web.answer("/access/ZZ000000002.csv", body="<html><body>Service unavailable</body></html>",
+               headers={"Last-Modified": "Sun, 06 Dec 2099 03:55:43 GMT"})
+    noaa = FakeNoaa(web)
+    keep_ = os.path.join(work, "page_sent", "ZZ000000002.csv")
+    os.makedirs(os.path.dirname(keep_))
+    shutil.copyfile(W.daily_path(folder, "ZZ000000002"), keep_)
+    os.utime(keep_, (time.time() - 50 * 3600.0,) * 2)
+    dl_ = W.Downloads()
+    fault_ = getattr(W, "daily_file_fault", None)
+    got_, err_ = tried(lambda: W.ensure_file(W.Service(pause=0.0), web.url + "access/ZZ000000002.csv", keep_, dl_,
+                                             fault=fault_))
+    check("a web page sent in place of a daily file never replaces the kept copy: the copy is used, and the run warns",
+          err_ is None and got_ == keep_
+          and open(keep_, "rb").read() == open(W.daily_path(folder, "ZZ000000002"), "rb").read()
+          and len(getattr(dl_, "stale", [])) == 1 and "STATION and DATE" in getattr(dl_, "stale_why", ""),
+          (err_, vars(dl_)))
+    none_ = os.path.join(work, "page_sent", "new.csv")
+    got_, err_ = tried(lambda: W.ensure_file(W.Service(pause=0.0), web.url + "access/ZZ000000002.csv", none_,
+                                             W.Downloads(), fault=fault_))
+    check("a web page sent in place of a daily file, with no kept copy: the run stops, says so, and keeps nothing of it",
+          isinstance(err_, W.StationError) and "Nothing was kept of it" in str(err_) and not os.path.exists(none_)
+          and os.listdir(os.path.dirname(keep_)) == ["ZZ000000002.csv"], (err_, os.listdir(os.path.dirname(keep_))))
+    check("what the tool takes for a daily file and for a parquet file",
+          tried(lambda: (W.daily_file_fault(W.daily_path(folder, "ZZ000000002")), bool(W.daily_file_fault(page_)),
+                         bool(W.daily_file_fault(empty_)), W.hourly_file_fault(OWN_PQ), bool(W.hourly_file_fault(page_)),
+                         bool(W.hourly_file_fault(empty_))))[0] == (None, True, True, None, True, True))
+    # an ID that is asked for, is in NOAA's lists for the year, and has no value between the dates
+    web.forget()
+    noaa = FakeNoaa(web)
+    msgs_id = Messages()
+    out_id, err_ = tried(lambda: W._run(os.path.join(gdb, "st_ids"), os.path.join(gdb, "val_ids"),
+                                        station_ids="ZZ000000001 ZZ000000002", time_step=W.STEP_DAILY,
+                                        date_from="2025-01-01", date_to="2025-01-31", clock=W.CLOCK_UTC,
+                                        download_folder=folder, messages=msgs_id, service=svc))
+    silent_ = [t_ for k_, t_ in msgs_id.lines if k_ == "w" and "no values" in t_]
+    check("IDs: an ID that is asked for and has no value between the dates is named in a warning (it was left out of both "
+          "outputs in silence), and the warning is in the metadata", err_ is None and len(silent_) == 1
+          and silent_[0].startswith("1 of the IDs given has no values from 2025-01-01 to 2025-01-31 in NOAA's files, and "
+                                    "is in neither output: ZZ000000001.")
+          and "is in neither output" in (arcpy.metadata.Metadata(out_id["table"]).description or ""),
+          (err_, silent_ or msgs_id.lines))
+
+    # ---- singular forms ------------------------------------------------------------------------------------------------
+    r1_ = W.Result(pi, W.CLOCK_UTC, False)
+    r1_.prcp_built = [1, 1]
+    check("wording: one built day, in the singular", (W.precipitation_note(r1_) or "").startswith(
+        "Of the 1 day built from hourly reports, 1 has precipitation."), W.precipitation_note(r1_))
+    r1_.prcp_built = [2, 5]
+    check("wording: several built days, as before", (W.precipitation_note(r1_) or "").startswith(
+        "Of the 5 days built from hourly reports, 2 have precipitation."), W.precipitation_note(r1_))
+    _o, err_ = tried(lambda: W._run(os.path.join(gdb, "st_big"), os.path.join(gdb, "val_big"), station_ids="ZZ000000002",
+                                    time_step=W.STEP_DAILY, date_from="2025-06-01", date_to="2025-06-30",
+                                    download_folder=os.path.join(work, "none_kept"), max_download_gb=1e-9,
+                                    messages=Messages(), service=svc))
+    check("wording: the largest download with one station, in the singular", isinstance(err_, W.StationError)
+          and "(1 station)" in str(err_), err_)
+
+    # ---- hourly precipitation values whose measurement code says they are not the total of their hours -------------
+    # (GHCNh documentation, Table 2. They were left out of days but written in the hourly table; and the code of the
+    #  hourly precipitation stations, source 382, is a number of hours, which was read digit by digit)
+    d9_ = D(2025, 9, 1)
+    MC = [
+        {"DATE": stamp(d9_, 0, 0), "precipitation": 5.0, "precipitation_Measurement_Code": "4",        # the end of a
+         "precipitation_Source_Code": "347"},                                                           # longer period
+        {"DATE": stamp(d9_, 1, 0), "precipitation": 0.0, "precipitation_Measurement_Code": "2",        # a trace
+         "precipitation_Source_Code": "347"},
+        {"DATE": stamp(d9_, 2, 0), "precipitation": 7.0, "precipitation_Measurement_Code": "02",       # two hours
+         "precipitation_Source_Code": "382"},
+        {"DATE": stamp(d9_, 3, 0), "precipitation": 1.0, "precipitation_Measurement_Code": "01",       # one hour
+         "precipitation_Source_Code": "382"},
+        {"DATE": stamp(d9_, 4, 0), "precipitation": 3.0, "precipitation_Measurement_Code": "13",       # thirteen hours
+         "precipitation_Source_Code": "382"},
+        {"DATE": stamp(d9_, 5, 0), "precipitation": 2.0, "precipitation_Measurement_Code": "g",
+         "precipitation_Source_Code": "382"},
+        {"DATE": stamp(d9_, 6, 0), "precipitation_24_hour": 9.0, "precipitation_24_hour_Measurement_Code": "1"},
+        {"DATE": stamp(d9_, 7, 0), "precipitation": 4.0, "precipitation_Measurement_Code": "I",        # incomplete
+         "precipitation_Source_Code": "223"},
+        {"DATE": stamp(d9_, 8, 0), "precipitation": 0.5},
+    ]
+    MC_PQ = os.path.join(files, "GHCNh_ZZI0000MCOD_2025.parquet")
+    weather_stand_in.write_parquet(MC_PQ, "ZZI0000MCOD", MC)
+    mc_ = W.HourStore("ZZI0000MCOD")
+    mc_.add_file(MC_PQ)
+    h9_ = W.day_ordinal(d9_) * 24
+    in_table_ = {W.time_of_hour(h_).hour: v_ for h_, v_, _f, _w in W.hour_rows(mc_, "x", d9_, d9_, 0)}
+    good_ = {1: 0.0, 3: 1.0, 5: 2.0, 8: 0.5}
+    check("measurement codes: a value that is not the total of its hours (impossible, incomplete, the end of a longer "
+          "period, or two and thirteen hours at a station of source 382) is in neither the hourly table nor a day; a "
+          "trace, one hour and a plain value are in both",
+          {k_: v_["PRCP"] for k_, v_ in in_table_.items() if "PRCP" in v_} == good_
+          and not any("PRCP_24H" in v_ for v_ in in_table_.values())
+          and {h_ - h9_: v_ for h_, v_ in mc_.prcp.items()} == good_ and mc_.totals[24] == {},
+          (in_table_, mc_.prcp, mc_.totals[24]))
+    check("measurement codes: the values left out are counted", getattr(mc_, "prcp_coded", None) == 5,
+          getattr(mc_, "prcp_coded", None))
+    codes_ = [("", "347", False), (None, None, False), ("2", "347", False), ("T", "343", False), ("1", "313", True),
+              ("4", "223", True), ("I", "223", True), ("J;", "347", True), ("3", "220", True), ("6", "220", False),
+              ("E", "348", False), ("02", "382", True), ("24", "382", True), ("06", "382", True), ("01", "382", False),
+              ("1", "382", False), ("g", "382", False), ("", "382", False)]
+    check("measurement codes: read as GHCNh's Table 2 says, source by source",
+          tried(lambda: [(c_, s_) for c_, s_, want_ in codes_ if W.prcp_not_a_total(c_, s_) != want_])[0] == [],
+          tried(lambda: [(c_, s_) for c_, s_, want_ in codes_ if W.prcp_not_a_total(c_, s_) != want_]))
+    res_mc = W.Result(pi, W.CLOCK_UTC, False)
+    note_fn = getattr(W, "coded_note", lambda r_: "no such note")
+    check("measurement codes: a run that left none out says nothing of them", note_fn(res_mc) is None, note_fn(res_mc))
+    res_mc.prcp_coded = 5
+    note_ = note_fn(res_mc) or ""
+    check("measurement codes: the run says how many values it left out, and why",
+          note_.startswith("5 values of NOAA's hourly precipitation columns were left out: their measurement code says")
+          and "not the total of" in note_ and (note_, False) in W.report_lines(res_mc), note_)
+    res_mc.prcp_coded = 1
+    check("measurement codes: one value, in the singular", (note_fn(res_mc) or "").startswith(
+        "1 value of NOAA's hourly precipitation columns was left out: its measurement code says"), note_fn(res_mc))
+
+    # ---- a variable wind that NOAA's file gives no code for ---------------------------------------------------------
+    # (from April 2026 the airport reports come from a source that fills in no measurement code: 4,227 of the 4,229
+    #  reports with a speed, no direction and no code in the reviewers' kept files say VRB in the report's own text)
+    d2_ = D(2025, 9, 2)
+    VR = [
+        {"DATE": stamp(d2_, 0), "wind_speed": 2.6, "REM": "KCMR 271735Z AUTO VRB05G16KT 10SM CLR 23/M07 A3030 RMK AO2"},
+        {"DATE": stamp(d2_, 1), "wind_speed": 3.1, "wind_direction": "999",
+         "REM": "MET078METAR KSEZ 020615Z AUTO VRB04KT 10SM SCT011 05/04 A3020 RMK AO2="},
+        {"DATE": stamp(d2_, 2), "wind_speed": 1.5, "REM": "BUFR_BINARY_RECORD"},
+        {"DATE": stamp(d2_, 3), "wind_speed": 2.0, "wind_direction": "270", "REM": "KSEZ 020315Z 27004KT 10SM CLR"},
+        {"DATE": stamp(d2_, 4), "wind_speed": 0.0, "REM": "KSEZ 020415Z 00000KT 10SM CLR"},
+        {"DATE": stamp(d2_, 5), "wind_speed": 2.0, "REM": "KSEZ 020515Z /////KT 10SM CLR RMK WIND VRB"},
+        {"DATE": stamp(d2_, 6), "wind_speed": 2.5, "wind_direction": "999", "wind_direction_Measurement_Code": "V",
+         "wind_speed_Measurement_Code": "V"},
+        {"DATE": stamp(d2_, 7), "wind_speed": 4.0},
+        {"DATE": stamp(d2_, 8, 10), "wind_speed": 3.0, "REM": "KSEZ 020810Z VRB06KT 10SM CLR"},
+        {"DATE": stamp(d2_, 8, 50), "wind_speed": 3.0, "wind_direction": "180", "REM": "KSEZ 020850Z 18006KT 10SM CLR"},
+    ]
+    VR_PQ = os.path.join(files, "GHCNh_ZZI0000VRBW_2025.parquet")
+    weather_stand_in.write_parquet(VR_PQ, "ZZI0000VRBW", VR)
+    vr_ = W.HourStore("ZZI0000VRBW")
+    vr_.add_file(VR_PQ)
+    vr_rows = {W.time_of_hour(h_).hour: (v_.get("WSPD"), v_.get("WDIR"), w_) for h_, v_, _f, w_ in
+               W.hour_rows(vr_, "x", d2_, d2_, 0)}
+    check("variable wind: a speed with no direction and no code is 'variable' when the report's own text says VRB where "
+          "the wind belongs; a report with no such text, or with VRB elsewhere in it, has no code; a calm, a coded "
+          "variable wind and a wind with a direction are read as before; the hour's last report decides",
+          vr_rows == {0: (2.6, None, "variable"), 1: (3.1, None, "variable"), 2: (1.5, None, ""), 3: (2.0, 270.0, ""),
+                      4: (0.0, None, "calm"), 5: (2.0, None, ""), 6: (2.5, None, "variable"), 7: (4.0, None, ""),
+                      8: (3.0, 180.0, "")}, vr_rows)
+    import pyarrow as pa_  # noqa: E402
+    import pyarrow.parquet as pq_  # noqa: E402
+    NR_PQ = os.path.join(files, "GHCNh_ZZI0000NREM_2025.parquet")
+    pq_.write_table(pa_.table({"STATION": ["ZZI0000NREM"], "DATE": [stamp(d2_, 0)],
+                               "wind_speed": pa_.array([2.6], type=pa_.float64())}), NR_PQ)
+    nr_ = W.HourStore("ZZI0000NREM")
+    err_ = tried(lambda: nr_.add_file(NR_PQ))[1]
+    check("variable wind: a file with no column of report text is read as before", err_ is None
+          and nr_.wind_code.get(W.day_ordinal(d2_) * 24) == "" and nr_.hour["wind_speed"].get(W.day_ordinal(d2_) * 24) == 2.6,
+          (err_, nr_.wind_code))
+
+    # ---- a study area layer with no coordinate system ---------------------------------------------------------------
+    # (its numbers were taken as degrees: UTM coordinates gave "No station ... has data", and coordinates that are
+    #  degrees stopped in ArcGIS's Near tool with ERROR 000523)
+    no_utm = arcpy.management.CreateFeatureclass(gdb, "no_cs_utm", "POLYGON")[0]
+    with arcpy.da.InsertCursor(no_utm, ["SHAPE@"]) as cur_:
+        cur_.insertRow([arcpy.Polygon(arcpy.Array([arcpy.Point(400000, 3900000), arcpy.Point(450000, 3900000),
+                                                   arcpy.Point(450000, 3950000), arcpy.Point(400000, 3900000)]))])
+    no_deg = arcpy.management.CreateFeatureclass(gdb, "no_cs_deg", "POINT")[0]
+    with arcpy.da.InsertCursor(no_deg, ["SHAPE@XY"]) as cur_:
+        cur_.insertRow([(10.30, 40.30)])
+    errs_ = [tried(lambda fc_=fc_: W.study_area_box(fc_))[1] for fc_ in (no_utm, no_deg)]
+    check("no coordinate system: a study area layer without one is refused, whatever its numbers, in words that say "
+          "what to do", all(isinstance(e_, W.StationError) and "no coordinate system" in str(e_)
+                           and "Define Projection" in str(e_) for e_ in errs_), errs_)
+    web.forget()
+    noaa = FakeNoaa(web)
+    runs_ = [tried(lambda fc_=fc_, m_=m_: W._run(os.path.join(gdb, "st_nocs"), os.path.join(gdb, "val_nocs"), layer=fc_,
+                                                 distance_m=m_, time_step=W.STEP_DAILY, date_from="2025-06-01",
+                                                 date_to="2025-06-30", download_folder=folder, messages=Messages(),
+                                                 service=svc))[1] for fc_, m_ in ((no_utm, 0.0), (no_deg, 3000.0))]
+    check("no coordinate system: a run says so (it said that no station has data, or stopped inside an ArcGIS tool), and "
+          "writes nothing", all(isinstance(e_, W.StationError) and "no coordinate system" in str(e_) for e_ in runs_)
+          and not arcpy.Exists(os.path.join(gdb, "st_nocs")), runs_)
+
+    # ---- the fields' definitions ----------------------------------------------------------------------------------------
+    st_defs = {f_[0]: f_ for f_ in W.STATION_FIELDS}
+    nets_ = [W.Station(i_, 0, 0, 0, "", "N", "", "", W.KIND_HOURLY).network
+             for i_ in ("KEA0000HKJK", "KEI0000HKJK", "USL000KSEZ0", "ZZU00000001", "USW00003103", "US1AZCN0003")]
+    check("Network: the four letters of GHCNh's IDs that had no name (16,577 of its 38,870 records), in NOAA's words; the "
+          "field holds the longest, and its definition names GHCNh's documentation",
+          nets_ == ["Retired WMO identifier used by the USAF 14th Weather Squadron",
+                    "International Civil Aviation Organization (ICAO) identifier",
+                    "U.S. National Weather Service Location Identifier (NWSLI)", "unspecified", "WBAN number", "CoCoRaHS"]
+          and all(len(v_) <= st_defs["Network"][3] for v_ in W.NETWORKS.values()) and "GHCNh" in st_defs["Network"][4],
+          (nets_, st_defs["Network"]))
+    check("First_Row and Last_Row: the definitions say that an hourly table gives the day of its first and last hour",
+          all("the day of" in st_defs[n_][4] and "hour" in st_defs[n_][4] and "day clock" in st_defs[n_][4]
+              for n_ in ("First_Row", "Last_Row")), (st_defs["First_Row"][4], st_defs["Last_Row"][4]))
+    day_defs = {f_[0]: f_[4] for f_ in W._table_fields(W.Result(p, W.CLOCK_UTC, False))}
+    hour_defs = {f_[0]: f_[4] for f_ in W._table_fields(W.Result(ph, W.CLOCK_UTC, False))}
+    check("M_Flags: H is defined for precipitation as GHCN-Daily's readme defines it (it was called a total from hourly "
+          "reports)", "reported as 0" in day_defs["M_Flags"] and "could not be calculated" in day_defs["M_Flags"]
+          and "highest or lowest hourly temperature" in day_defs["M_Flags"]
+          and "precipitation total from hourly reports" not in day_defs["M_Flags"], day_defs["M_Flags"])
+    check("Wind_Code: the definition says where 'variable' is read from, and that a speed with no direction can have "
+          "no code", "VRB" in hour_defs["Wind_Code"] and "no code" in hour_defs["Wind_Code"], hour_defs["Wind_Code"])
+    check("stand-in, the minor faults: every request was answered", web.unanswered == [],
+          sorted(set(q.path for q in web.unanswered)))
 
 web.close()
 check("the real settings file was not touched", REAL_BEFORE == (

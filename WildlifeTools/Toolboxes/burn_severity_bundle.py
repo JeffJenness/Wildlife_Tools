@@ -121,10 +121,18 @@ def unpack(source, home):
     if not zipfile.is_zipfile(src):
         raise BundleError("{} is not a zip file. Give the zip file that the Burn Severity Portal's email "
                           "links to, or the folder it was unzipped into.".format(src))
-    folder = os.path.join(home, FOLDER, os.path.splitext(os.path.basename(src))[0])
-    os.makedirs(folder, exist_ok=True)
-    root = os.path.abspath(folder)
+    base = os.path.join(home, FOLDER, os.path.splitext(os.path.basename(src))[0])
     with zipfile.ZipFile(src) as z:
+        # Two bundles saved under one file name must not share a folder: a folder that holds bundle files
+        # this zip does not hold is another bundle's, and this one is unpacked beside it. (Before
+        # 2026-12-25 the files of both were mixed, and a fire of the earlier bundle was loaded again.)
+        names = set(os.path.basename(i.filename).lower() for i in z.infolist() if not i.is_dir())
+        folder, n = base, 1
+        while os.path.isdir(folder) and _holds_another_bundle(folder, names):
+            n += 1
+            folder = "{}_{}".format(base, n)
+        os.makedirs(folder, exist_ok=True)
+        root = os.path.abspath(folder)
         for info in z.infolist():
             if info.is_dir():
                 continue
@@ -133,7 +141,11 @@ def unpack(source, home):
                 raise BundleError("The zip file holds an entry outside its own folder ({}), so it was not "
                                   "unpacked.".format(info.filename))
             os.makedirs(os.path.dirname(target), exist_ok=True)
-            if os.path.isfile(target) and os.path.getsize(target) == info.file_size:
+            # A file already there is kept only when it IS the zip's file: the same size and the same
+            # checksum. Size alone kept the earlier bundle's perimeter beside the later one's projection
+            # file, which put the fire thousands of kilometers away.
+            if (os.path.isfile(target) and os.path.getsize(target) == info.file_size
+                    and _crc_of(target) == info.CRC):
                 continue
             with z.open(info) as srcf, open(target, "wb") as dst:
                 while True:
@@ -144,11 +156,65 @@ def unpack(source, home):
     return folder, True
 
 
+def _crc_of(path):
+    """The CRC-32 of a file, as a zip file records it. None when the file cannot be read."""
+    import zlib
+
+    crc = 0
+    try:
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                crc = zlib.crc32(chunk, crc)
+    except OSError:
+        return None
+    return crc & 0xFFFFFFFF
+
+
+def _holds_another_bundle(folder, names):
+    """True when ``folder`` holds a bundle's own raster or perimeter (a .tif or .shp named in the
+    portal's way) that is not among ``names``, the lower-case file names of the zip being unpacked."""
+    for _base, _dirs, files in os.walk(folder):
+        for f in files:
+            stem, ext = os.path.splitext(f)
+            if ext.lower() in (".tif", ".shp") and NAME.match(stem) and f.lower() not in names:
+                return True
+    return False
+
+
 def find_fires(folder):
     """{(program, fire id, map id): {"perimeter": path, "rasters":
     {product: path}, "pre": date, "post": date}} for the bundle files
-    under a folder."""
+    under a folder.
+
+    A folder may hold the same assessment twice, in two folders with
+    files of the same names (a bundle in the UTM projection and one in
+    Albers, unzipped side by side). The two were read as one fire: each
+    file of the second took the place of its namesake, half the rasters
+    were loaded under names with a date in them, and the run said of the
+    other folder that it held nothing this tool reads (independent review,
+    2026-12-25). Such a fire is now read from ONE of its folders, the one
+    with the most files this tool reads, or the first by name where they
+    hold as many; the others are listed under "twice", for the run to
+    name."""
     fires = {}
+    places = {}                                # key -> {folder: [names of its files, in lower case]}
+    for base, _dirs, files in os.walk(folder):
+        for f in files:
+            stem, ext = os.path.splitext(f)
+            if ext.lower() in (".tif", ".shp"):
+                m = NAME.match(stem)
+                if m:
+                    key = (m.group("prog").upper(), m.group("event").upper(), m.group("map"))
+                    places.setdefault(key, {}).setdefault(base, []).append(f.lower())
+    twice = {}                                 # key -> (the folder that is read, [the folders that are not])
+    for key, dirs in places.items():
+        names = sorted(dirs, key=lambda d_: (-len(dirs[d_]), d_.lower()))
+        again = [d_ for d_ in names[1:] if set(dirs[d_]) & set(dirs[names[0]])]
+        if again:
+            twice[key] = (names[0], again)
     for base, _dirs, files in os.walk(folder):
         for f in files:
             stem, ext = os.path.splitext(f)
@@ -162,7 +228,11 @@ def find_fires(folder):
             dates = [t for t in tokens if re.match(r"^\d{8}$", t)]
             product = "_".join(t for t in tokens if not re.match(r"^\d{8}$", t)).lower()
             key = (m.group("prog").upper(), m.group("event").upper(), m.group("map"))
+            if key in twice and base in twice[key][1]:
+                continue                                     # the fire's other copy: not read (see above)
             d = fires.setdefault(key, {"perimeter": None, "rasters": {}, "pre": None, "post": None})
+            if key in twice:
+                d["twice"] = twice[key]
             if dates:
                 d["pre"] = dates[0] if len(dates) > 1 else d["pre"]
                 d["post"] = dates[-1]
@@ -200,6 +270,9 @@ def untar(path):
     plain files only, each by its own name (no folders, no links)."""
     out = os.path.splitext(path)[0] + "_unpacked"
     try:
+        # a file unpacked BEFORE the archive was last written came from an earlier archive of that name
+        # (two bundles saved under one file name): its size alone does not make it this archive's file
+        written = os.path.getmtime(path)
         with tarfile.open(path) as t:
             for m in t.getmembers():
                 name = os.path.basename(m.name.replace("\\", "/"))
@@ -207,7 +280,8 @@ def untar(path):
                     continue
                 os.makedirs(out, exist_ok=True)
                 target = os.path.join(out, name)
-                if os.path.isfile(target) and os.path.getsize(target) == m.size:
+                if (os.path.isfile(target) and os.path.getsize(target) == m.size
+                        and os.path.getmtime(target) >= written):
                     continue
                 src = t.extractfile(m)
                 with open(target, "wb") as dst:
@@ -296,6 +370,34 @@ def find_older(folder, fires):
     return added
 
 
+def empty_numbers(shapefile):
+    """The names (in upper case) of the number fields that hold NO value in
+    the last row of a bundle's perimeter shapefile.
+
+    arcpy's cursor gives an empty dBASE number as 0, so a fire whose
+    bundle gives no standard deviation or no threshold was written with 0
+    there (independent review, 2026-12-25: six such numbers in the four
+    bundles looked at). GDAL tells an empty number from 0. An empty set
+    when the file cannot be read that way: the values are then as arcpy
+    gives them."""
+    try:
+        from osgeo import ogr
+
+        ds = ogr.Open(shapefile)
+        layer = ds.GetLayer(0)
+        defn = layer.GetLayerDefn()
+        numbers = [i for i in range(defn.GetFieldCount())
+                   if defn.GetFieldDefn(i).GetType() in (ogr.OFTInteger, ogr.OFTInteger64, ogr.OFTReal)]
+        empty = set()
+        for feature in layer:
+            empty = set(defn.GetFieldDefn(i).GetName().upper() for i in numbers
+                        if not feature.IsFieldSetAndNotNull(i))
+        ds = None
+        return empty
+    except Exception:                                            # noqa: BLE001
+        return set()
+
+
 def catalog_perimeter(feature, arcpy):
     """(attributes named as a bundle's perimeter shapefile names them,
     polygon in WGS 84) of a feature of the portal's fire catalog."""
@@ -325,6 +427,8 @@ def find_unread(folder, fires):
                 read.add(os.path.normcase(os.path.dirname(p)))
         for p in d.get("dirs") or ():
             read.add(os.path.normcase(p))
+        for p in (d.get("twice") or (None, ()))[1]:
+            read.add(os.path.normcase(p))                # the fire's other copy: the run says so itself
     out = []
     for base, _dirs, files in os.walk(folder):
         files = [f for f in files if not f.startswith(".")]
@@ -491,7 +595,8 @@ def stamp_perimeters(fc, source, count, from_catalog, field_names, today, messag
         md.description = (
             "<p>The perimeters of the fires of a Burn Severity Portal data bundle, one row for each fire, with "
             "what the bundle says of the fire: its name, dates and area, and for MTBS the dNBR thresholds the "
-            "analyst chose.</p>"
+            "analyst chose. A number that the bundle's perimeter leaves empty is empty here, and so is a "
+            "threshold of 9999 or 999, the programs' marks for no value.</p>"
             + ("<p>" + G.html_text(
                 "{} of fires whose bundle came in the portal's older form, which holds no perimeter. {} taken "
                 "from the fire catalog of the Burn Severity Portal on {}.".format(
@@ -573,6 +678,12 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
     home = os.path.dirname(ws) if in_gdb else ws
     if out_perimeters and not _mh.in_gdb_container(out_perimeters):
         raise BundleError("Put the output perimeters in a file geodatabase.")
+    # A feature class inside a feature dataset takes the dataset's coordinate system, so the perimeters were
+    # not in WGS 84 as the help says (independent review, 2026-12-25). The three tools that fetch refuse it
+    # too, in these words.
+    if out_perimeters and not _mh.is_gdb_workspace(os.path.dirname(
+            str(out_perimeters).strip().replace("/", "\\").rstrip("\\"))):
+        raise BundleError("Put the output perimeters directly in the geodatabase, not inside a feature dataset.")
     # (the summary's column names and its empty values do not fit a dBASE table; comma-separated text holds
     # them as a geodatabase table does: Jeff, 2 December 2026)
     if out_summary and not (_mh.in_gdb_container(out_summary) or _mh.is_csv_table(out_summary)):
@@ -605,10 +716,17 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
              "{}. The files are in {}.".format(
                  "1 folder" if len(unread) == 1 else "{} folders".format(n0(len(unread))),
                  "was" if len(unread) == 1 else "were", unread_words(), folder))
+    for key in sorted(k for k in fires if fires[k].get("twice")):
+        kept, others = fires[key]["twice"]
+        warn("{} fire {} (map ID {}) is in this bundle {}, in folders that hold files of the same names. It was "
+             "loaded from {}. The files in {} were NOT LOADED. To load that copy, run the tool on that folder "
+             "alone, with another output place: in the same place its rasters would replace these.".format(
+                 key[0], key[1], key[2], "twice" if len(others) == 1 else "{} times".format(len(others) + 1),
+                 os.path.relpath(kept, folder), "; ".join(os.path.relpath(o, folder) for o in others)))
     catalog = {}
     if older:
         say("{} of the {} came in the portal's older form: rasters in ERDAS Imagine (.img) format, some inside a "
-            "tar archive, named differently for each fire. Such a bundle holds the first map of the fire (BARC), "
+            "tar archive, named differently for each fire. Such a bundle holds the first classification of the fire (BARC), "
             "its dNBR and the satellite images, and no soil burn severity raster and no perimeter. All of its "
             "rasters are loaded, under the names their files have, and the perimeter is taken from the fire "
             "catalog of the Burn Severity Portal.".format(
@@ -623,6 +741,11 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
                 warn("The fire catalog could not be read ({}), so the fires in the older form have no perimeter "
                      "and no name here, and their continuous rasters are summarized over their whole rectangle "
                      "and not the burned area alone.".format(str(e).rstrip(".")))
+                if getattr(e, "status", None) == 429:
+                    # A catalog that says requests are limited is not asked for the next program's fires
+                    # (the rule of the independent review, 2026-12-25: a server that has said no is not
+                    # asked again in the run).
+                    break
         lost = [k[1] for k in older if (k[0], k[1]) not in catalog]
         if lost and catalog:
             warn("The fire catalog has no {} fire with the ID {}, so {} no perimeter and no name here.".format(
@@ -637,8 +760,10 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
     unnamed = []
     todo = sum(len(d["rasters"]) for d in fires.values()) or 1
     done = 0
-    for key in sorted(fires):
-        program, event, map_id = key
+
+    def facts_of(key):
+        """(attributes, shape, name, year) of one fire of the bundle."""
+        program, event, _map_id = key
         d = fires[key]
         attrs = {}
         shape = None
@@ -649,12 +774,32 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
                     part = row[0]
                     shape = part if shape is None else shape.union(part)
                     attrs = dict(zip([n.upper() for n in names if n.upper() not in ("FID", "SHAPE")], row[1:]))
+            for n in empty_numbers(d["perimeter"]):
+                if n in attrs:
+                    attrs[n] = None                        # empty in the bundle, not 0 (see empty_numbers)
         if d.get("older") and (program, event) in catalog:
             attrs, shape = catalog_perimeter(catalog[(program, event)], arcpy)
         fire_name = str(attrs.get("INCID_NAME") or event)
         ig = str(attrs.get("IG_DATE") or "")
         m = re.match(r"(\d{4})", ig) or re.search(r"(\d{4})\d{4}$", event)
-        year = int(m.group(1)) if m else None
+        return attrs, shape, fire_name, int(m.group(1)) if m else None
+
+    # What a raster is named (see burn_severity.choose_raster_name): program_name_year_product in the ordinary
+    # case, and with the fire ID where that name could be taken for another fire's. Two FIRES of one name and
+    # year both get their ID (before 2026-12-25 the second was numbered ..._2); two assessments of ONE fire
+    # share its ID, and the later one's rasters carry its map ID.
+    facts = dict((key, facts_of(key)) for key in sorted(fires))
+    by_name = {}
+    for key in sorted(fires):
+        by_name.setdefault(B.raster_name(key[0], facts[key][2], facts[key][3], "x").lower(), set()).add(
+            (key[0], str(key[1]).upper()))
+    shared = set(k for ks in by_name.values() if len(ks) > 1 for k in ks)
+    named_with_id = []
+    had = set()                       # (program, fire ID, product) already written in this run
+    for key in sorted(fires):
+        program, event, map_id = key
+        d = fires[key]
+        attrs, shape, fire_name, year = facts[key]
         say("{} {} {} ({}{}): {}.".format(
             program, fire_name, year or "", event, ", older form" if d.get("older") else "",
             ", ".join(sorted(d["rasters"])) or "no rasters"))
@@ -668,16 +813,17 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
             src = d["rasters"][product]
             a, nodata, cell_m2, is_byte, np, bands = describe_raster(src)
             kind, classes, long_name = classify_product(product, a, nodata, is_byte, np)
-            base = B.safe_name("{}_{}_{}_{}".format(program, fire_name, year or "", product), 60)
-            name = base
-            k = 2
-            while name.lower() in used:
-                name = "{}_{}".format(base, k)
-                k += 1
-            used.add(name.lower())
+            fire = (program, str(event).upper(), str(product).lower())
+            name, why = B.choose_raster_name(ws, in_gdb, program, fire_name, year, product, event,
+                                             (program, str(event).upper()) in shared, used,
+                                             extra=map_id if fire in had else None)
+            had.add(fire)
             final = os.path.join(ws, name if in_gdb else name + ".tif")
-            if arcpy.Exists(final):
-                arcpy.management.Delete(final)
+            if why:
+                named_with_id.append((os.path.basename(final), why))
+            # (a raster of that name from an earlier run OF THE SAME FIRE is replaced by copy_raster_in, once the
+            # scratch copy is whole, and not before: a bundle file that cannot be read then leaves the earlier
+            # one alone. A raster of that name that is another fire's is never replaced: see above.)
             # A scratch copy gets its statistics and histogram here, and Copy Raster carries them into
             # the output: ArcGIS Pro never has to calculate them. The copy also declares the "no data"
             # value the cells really use, where the bundle's file does not.
@@ -765,6 +911,10 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
                                  float(np.median(vals)), float(vals.max()), final])
     say("Copied {} {} into {}, each in its fire's own projection with its true cells.".format(
         n0(len(all_rasters)), "raster" if len(all_rasters) == 1 else "rasters", ws))
+    programs = sorted(set(k[0] for k in fires))
+    id_words = B.named_with_id_words(named_with_id, programs[0] if len(programs) == 1 else "program")
+    if id_words:
+        say(id_words)
     if unnamed:
         warn("{} classified {} of a kind this tool does not know, so {} attribute table has values without "
              "names: {}.".format(n0(len(unnamed)), "raster is" if len(unnamed) == 1 else "rasters are",
@@ -786,10 +936,11 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
                 ("greenness_t", "LONG", None, "INCGREEN_T"), ("low_t", "LONG", None, "LOW_T"),
                 ("moderate_t", "LONG", None, "MOD_T"), ("high_t", "LONG", None, "HIGH_T"),
                 ("pre_scene", "TEXT", 40, "PRE_ID"), ("post_scene", "TEXT", 40, "POST_ID"),
-                ("comment", "TEXT", 255, "COMMENT"), ("map_id", "LONG", None, "MAP_ID")]
+                ("comment", "TEXT", 2000, "COMMENT"), ("map_id", "LONG", None, "MAP_ID")]
         # all the fields in ONE call: Add Field once for each of them is slow inside ArcGIS Pro
         arcpy.management.AddFields(out_perimeters, [[nm, kind, None, length if kind == "TEXT" else None]
                                                     for nm, kind, length, _src in spec])
+        was_cut = {}
         with arcpy.da.InsertCursor(out_perimeters, ["SHAPE@"] + [s[0] for s in spec]) as cur:
             for key, attrs, shape, fire_name, year in perims:
                 # across datums only through the suite's helper: a bare projectAs applies no datum
@@ -803,7 +954,10 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
                     if v is None or (isinstance(v, str) and v.strip() in ("", "None", "NULL")):
                         v = None
                     elif kind == "TEXT":
-                        v = str(v)[:length]
+                        # (by the UTF-16 units a geodatabase counts, not by characters)
+                        v, cut_ = G.fit_text(str(v), length)
+                        if cut_:
+                            was_cut.setdefault(nm, [0, length])[0] += 1
                         day = re.match(r"\d{4}-\d{2}-\d{2}", v) if nm == "ignition_date" else None
                         if day:
                             v = day.group(0)       # a shapefile gives the date with a time, the catalog with a Z
@@ -812,12 +966,15 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
                             v = float(v) if kind == "DOUBLE" else int(float(v))
                         except (TypeError, ValueError):
                             v = None
-                        if v is not None and kind == "LONG" and nm.endswith("_t") and abs(v) >= 9999:
+                        # the programs' marks for "no value" in a threshold: 9999 and, in some, 999
+                        if v is not None and kind == "LONG" and nm.endswith("_t") and (abs(v) >= 9999 or abs(v) == 999):
                             v = None
                     row.append(v)
                 cur.insertRow(row)
         say("Wrote {} {} to {}.".format(n0(len(perims)), "perimeter" if len(perims) == 1 else "perimeters",
                                         out_perimeters))
+        if B.cut_note(was_cut):
+            warn(B.cut_note(was_cut))
         stamp_perimeters(out_perimeters, source, len(perims),
                          sum(1 for k, _a, _s, _n, _y in perims if fires[k].get("older")),
                          [s[0] for s in spec], today, messages)
@@ -839,7 +996,7 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
             with arcpy.da.InsertCursor(build, [f[0] for f in SUMMARY_FIELDS]) as cur:
                 for row in rows:
                     row = list(row)
-                    row[-1] = str(row[-1])[:255]
+                    row[-1] = G.fit_text(str(row[-1]), 255)[0]
                     cur.insertRow(row)
         except Exception:
             target.discard()

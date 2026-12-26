@@ -50,6 +50,7 @@ import datetime
 import gzip
 import http.client
 import json
+import math
 import os
 import re
 import tempfile
@@ -116,11 +117,13 @@ FIELDS = [
     ("inatID", "iNaturalist observation ID", "T", 20,
      "iNaturalist's number of the observation."),
     ("scientificName", "Scientific name", "T", 255,
-     "The scientific name of the taxon the iNaturalist community identifies the observation as."),
+     "The scientific name of the taxon the iNaturalist community identifies the observation as. For an "
+     "observation that nobody has identified (its taxonID field is empty) this holds the observer's own words "
+     "for what it is, which need not be a scientific name."),
     ("commonName", "Common name", "T", 255,
      "iNaturalist's preferred English common name of that taxon, where it has one."),
     ("species", "Species", "T", 150,
-     "The species (empty when the observation is identified only to a higher rank)."),
+     "The species (empty when the observation is identified only to a higher rank, or to a hybrid)."),
     ("taxonRank", "Rank of the identification", "T", 30,
      "The taxonomic rank the observation is identified to (species, subspecies, genus, ...)."),
     ("iconicTaxon", "Broad group", "T", 30,
@@ -170,11 +173,33 @@ FIELDS = [
     ("captive", "Captive or cultivated", "T", 3,
      "Yes when the organism is where it is because people put it there (a pet, a zoo animal, a "
      "garden plant)."),
-    ("idCount", "Identifications", "I", 0, "Number of identifications the observation has received."),
+    # (independent review, 2026-12-25: these said "the identifications the observation has received". In 927
+    # recorded observations identifications_count is num_identification_agreements + num_identification_disagreements
+    # in every one; an observation with two current identifications, one the observer's own, has 1; one whose only
+    # identification is another person's has 0. The three descriptions follow iNaturalist's published source code
+    # (github.com/inaturalist/inaturalist, commit 34e593b6a6ea27d144cb0f6ef523e10c72077e63 of 23 December 2026:
+    # update_stats and num_identifications_by_others in app/models/observation.rb, the search index in
+    # app/es_indices/observation_index.rb) and quote its own descriptions (config/locales/en.yml), which name the
+    # observer's identification where the code uses the observation's taxon. Jeff, 2026-12-25: "look for
+    # iNaturalist's own definition and cite it".)
+    ("idCount", "Identifications counted", "I", 0,
+     "iNaturalist's identifications_count: the sum of idAgree and idDisagree. It is NOT the number of all the "
+     "identifications an observation has: see those two fields for what each counts. An observation with one "
+     "current identification or none shows 0."),
     ("idAgree", "Identifications that agree", "I", 0,
-     "Number of identifications that agree with the observation's taxon."),
+     "iNaturalist's num_identification_agreements. By iNaturalist's published code it counts the current "
+     "identifications of the observation's taxon or of a taxon within it, less one when the observer's own "
+     "current identification is of that very taxon, and it is 0 when the observation has one current "
+     "identification or none. iNaturalist's own description of the field reads: \"Number of identifications "
+     "associated with taxa that match or are contained by the taxon from the observer's identification\". The "
+     "two differ where the observation's taxon is not the taxon of the observer's identification."),
     ("idDisagree", "Identifications that disagree", "I", 0,
-     "Number of identifications that disagree with the observation's taxon."),
+     "iNaturalist's num_identification_disagreements. By iNaturalist's published code it counts the current "
+     "identifications of a taxon outside the branch of the observation's taxon, and those of a taxon above it "
+     "that were made as an explicit disagreement, and it is 0 when the observation has one current "
+     "identification or none. iNaturalist's own description of the field reads: \"Number of identifications "
+     "associated with taxa that do not match and are not contained by the taxon from the observer's "
+     "identification\"."),
     ("lifeStage", "Life stage", "T", 60, "Annotation: adult, juvenile, larva, egg and so on."),
     ("sex", "Sex", "T", 60, "Annotation: female, male or cannot be determined."),
     ("aliveOrDead", "Alive or dead", "T", 60, "Annotation: alive, dead or cannot be determined."),
@@ -225,9 +250,10 @@ span = G.span
 class INatError(Exception):
     """A failure the user can act on; shown without a traceback."""
 
-    def __init__(self, message, status=0):
+    def __init__(self, message, status=0, retry_after=None):
         Exception.__init__(self, message)
         self.status = status
+        self.retry_after = retry_after   # the seconds iNaturalist asked to be left alone (Retry-After), or None
 
 
 # ---------------------------------------------------------------------------
@@ -282,8 +308,9 @@ def _json(url, tries=3):
                 body = e.read().decode("utf-8", "replace")
             except Exception:                                    # noqa: BLE001
                 body = ""
-            last = INatError(explain(e.code, body), e.code)
-            if e.code < 500:
+            last = INatError(explain(e.code, body), e.code, G.retry_after(getattr(e, "headers", None)))
+            # (a server that asks to be left alone for longer than the tool waits is not asked again)
+            if e.code < 500 or (last.retry_after or 0) > G.LONGEST_PAUSE:
                 raise last
         except urllib.error.URLError as e:
             last = INatError("iNaturalist could not be reached ({}). Check the internet connection.".format(
@@ -352,15 +379,22 @@ def resolve_taxa(text, say):
                                                    (t.get("matched_term") or "").lower())]
             if len(exact) != 1:
                 shown = exact or got
+                # Several taxa that bear the very scientific name that was typed (Quercus: the genus, and a
+                # subgenus, a section and a subsection of it): "give the scientific name" cannot help
+                # (independent review, 25 December 2026). The ids are listed, and the id is the cure.
+                same = len(exact) > 1 and all((t.get("name") or "").lower() == low for t in exact)
                 raise INatError(
-                    "iNaturalist {} \"{}\".{} Give the scientific name, or the iNaturalist taxon id (the "
-                    "iNaturalist Observations window finds both).".format(
+                    "iNaturalist {} \"{}\".{} {}".format(
                         "has more than one taxon named" if exact else "has no taxon named exactly", name,
-                        "" if not shown else " The closest are: " + "; ".join(
+                        "" if not shown else (" They are: " if same else " The closest are: ") + "; ".join(
                             "{} ({}{}, id {})".format(
                                 t.get("name"), t.get("rank"),
                                 ", " + t["preferred_common_name"] if t.get("preferred_common_name") else "",
-                                t.get("id")) for t in shown[:8]) + "."))
+                                t.get("id")) for t in shown[:8]) + ".",
+                        "Give the iNaturalist taxon id of the one you mean (the ids are in that list), alone or "
+                        "in brackets after the name." if same else
+                        "Give the scientific name, or the iNaturalist taxon id (the iNaturalist Observations "
+                        "window finds both)."))
             t = exact[0]
         tid = str(t.get("id"))
         say("Species or group: {}{} ({}; iNaturalist taxon id {}).".format(
@@ -372,8 +406,58 @@ def resolve_taxa(text, say):
     return ids, labels
 
 
-def resolve_place(text, say):
-    """(place id, display name) for an iNaturalist place name or id."""
+PLACE_KINDS = {0: "country", 10: "state or province", 20: "county", 30: "town"}
+
+
+def _rough_km(km):
+    return n0(int(round(km, -1))) if km >= 100 else n0(int(round(km))) if km >= 10 else \
+        "{:.1f}".format(km) if km >= 1 else "less than 1"
+
+
+def place_facts(p):
+    """What tells one place from another of the same name: its kind, its center and its rough size.
+
+    From what iNaturalist's place answers carry (seen in the recorded answer for "Georgia", 2026-12-25):
+    admin_level (0 a country, 10 a state or province, 20 a county, 30 a town, none for any other place),
+    location ("latitude,longitude" of its center) and bounding_box_geojson (the rectangle around it)."""
+    level = p.get("admin_level")
+    parts = [PLACE_KINDS.get(level) or ("other kind of place" if level is None
+                                        else "administrative level {}".format(level))]
+    try:
+        lat, lon = [float(v) for v in str(p.get("location") or "").split(",")[:2]]
+        parts.append("center {:.2f} {}, {:.2f} {}".format(abs(lat), "N" if lat >= 0 else "S",
+                                                          abs(lon), "E" if lon >= 0 else "W"))
+    except (TypeError, ValueError):
+        lat = None
+    try:
+        box = p.get("bounding_box_geojson")
+        if isinstance(box, str):
+            box = json.loads(box)
+        ring = box["coordinates"][0]
+        xs, ys = [float(c[0]) for c in ring], [float(c[1]) for c in ring]
+        mid = lat if lat is not None else (min(ys) + max(ys)) / 2.0
+        parts.append("about {} km east to west and {} km north to south".format(
+            _rough_km((max(xs) - min(xs)) * 111.32 * math.cos(math.radians(mid))),
+            _rough_km((max(ys) - min(ys)) * 111.32)))
+    except (TypeError, ValueError, KeyError, IndexError):
+        pass                                     # no rectangle given: the kind and the center are enough
+    return "; ".join(parts)
+
+
+def place_line(p):
+    """One place as it is to be GIVEN to the tool ("Georgia, US (23)"), then what tells it from its namesakes."""
+    return "{} ({}): {}".format(p.get("display_name") or p.get("name") or "place", p.get("id"), place_facts(p))
+
+
+def resolve_place(text, say, warn=None):
+    """(place id, display name) for an iNaturalist place name or id.
+
+    A name that SEVERAL places bear stops the tool, and the error lists each of them as it is to be given, with
+    its kind, its center and its rough size, so that the one meant can be chosen (Jeff, 2026-12-25: "Stop and
+    list the places instead ... Each identical name should include some information to help the user make the
+    correct choice"). Until then such a name went to the place of the highest administrative level: "Georgia"
+    to the country, over the state of the United States and a town in Vermont. ``warn`` is kept for the callers
+    that pass it."""
     entry = (text or "").strip().strip("'\"").strip()
     if not entry:
         return None, None
@@ -395,24 +479,22 @@ def resolve_place(text, say):
         low = name.lower()
         exact = [p for p in got if low in ((p.get("name") or "").lower(), (p.get("display_name") or "").lower())]
         if len(exact) > 1:
-            # a country outranks a state, a state a county, a county a town
-            official = [p for p in exact if p.get("admin_level") is not None]
-            if official:
-                top = min(p["admin_level"] for p in official)
-                best = [p for p in official if p["admin_level"] == top]
-                if len(best) == 1:
-                    exact = best
-        if len(exact) != 1:
-            shown = exact or got
             raise INatError(
-                "iNaturalist {} \"{}\".{} Give the place's name as iNaturalist writes it, or its place id.".format(
-                    "has more than one place named" if exact else "has no place named exactly", name,
-                    "" if not shown else " The closest are: " + "; ".join(
-                        "{} (id {})".format(p.get("display_name") or p.get("name"), p.get("id"))
-                        for p in shown[:8]) + "."))
+                "iNaturalist has {} places named \"{}\", so the tool cannot tell which one is meant, and nothing "
+                "was fetched. Give one of them as it is written at the start of its line here, with its id in "
+                "brackets:\n{}{}".format(
+                    len(exact), name, "\n".join(place_line(p) for p in exact[:12]),
+                    "\nand {} more: type more of the name to see them.".format(len(exact) - 12)
+                    if len(exact) > 12 else ""))
+        if not exact:
+            raise INatError(
+                "iNaturalist has no place named exactly \"{}\".{} Give the place's name as iNaturalist writes "
+                "it, or the name with its id in brackets.".format(
+                    name, "" if not got else " The closest are:\n" + "\n".join(
+                        place_line(p) for p in got[:8]) + "\n"))
         p = exact[0]
     label = p.get("display_name") or p.get("name") or str(p.get("id"))
-    say("Place: {} (iNaturalist place id {}).".format(label, p.get("id")))
+    say("Place: {} (iNaturalist place id {}): {}.".format(label, p.get("id"), place_facts(p)))
     return str(p.get("id")), label
 
 
@@ -436,6 +518,8 @@ class Query(object):
         self.taxon_ids = []
         self.place_id = None
         self.box = None                 # (west, south, east, north), WGS 84
+        self.boxes = None               # two such rectangles, for a study area on both sides of 180 degrees
+        self.box_counts = None          # what iNaturalist counted in each of them (set by count)
         self.polygons = []              # the true study area, for the cut
         self.grades = list(GRADE_DEFAULT)
         self.exclude_captive = True
@@ -479,7 +563,7 @@ class Query(object):
         if self.photos_only:
             q["photos"] = "true"
         if self.max_uncertainty_m is not None:
-            q["acc_below"] = G._num(self.max_uncertainty_m)
+            q["acc_below"] = acc_below(self.max_uncertainty_m)
         if self.exclude_obscured:
             q["geoprivacy"] = "open"
             q["taxon_geoprivacy"] = "open"
@@ -493,6 +577,13 @@ class Query(object):
             q["project_id"] = self.project
         return q
 
+    def only(self, box):
+        """This request for one rectangle alone."""
+        import copy
+        one = copy.copy(self)
+        one.box, one.boxes, one.box_counts = box, None, None
+        return one
+
     def contains(self, lon, lat):
         f = G.GbifFilter()
         f.polygons = self.polygons
@@ -500,19 +591,72 @@ class Query(object):
         return f.contains(lon, lat)
 
 
+def acc_below(limit_m):
+    """What is sent as iNaturalist's acc_below for "stated accuracy no more than ``limit_m`` meters".
+    acc_below takes the observations whose accuracy is LESS than the number, and an accuracy is a whole number
+    of meters (every one of 674 in the recorded answers of the independent review), so the number sent is the
+    next whole number above the limit: 6 for a limit of 5 or of 5.5. Until 2026-12-25 the limit itself was
+    sent, and the observations stating exactly the limit were left out though the label says "no more than"."""
+    return str(int(math.floor(float(limit_m))) + 1)
+
+
+def boxes_for(polygons):
+    """The rectangle of longitude and latitude to ask iNaturalist for, as a list of one (west, south, east,
+    north); or of two, one on each side of 180 degrees, when the study area lies across it.
+
+    iNaturalist searches by rectangle. One rectangle around a study area on both sides of 180 degrees (Alaska
+    with the western Aleutians) runs from -180 to 180, the whole band of latitude round the world: in the
+    independent review of December 2026 iNaturalist counted 27,527,353 research-grade observations in that
+    band against 783,078 in the rectangle from 172 across 180 to -130, so the run was refused for its size,
+    or took many times longer than it need. The study area is taken as lying across 180 when the widest
+    stretch of longitude that holds none of it is elsewhere than there; each side then has the rectangle
+    around its own polygons."""
+    spans = []
+    for poly in polygons:
+        xs = [p[0] for p in poly[0]]
+        ys = [p[1] for p in poly[0]]
+        spans.append((max(-180.0, min(xs)), max(-90.0, min(ys)), min(180.0, max(xs)), min(90.0, max(ys))))
+
+    def around(some):
+        return (min(b[0] for b in some), min(b[1] for b in some), max(b[2] for b in some),
+                max(b[3] for b in some))
+
+    arcs = []                                        # the stretches of longitude that hold some of it
+    for w, e in sorted((b[0], b[2]) for b in spans):
+        if arcs and w <= arcs[-1][1]:
+            arcs[-1][1] = max(arcs[-1][1], e)
+        else:
+            arcs.append([w, e])
+    across = arcs[0][0] + 360.0 - arcs[-1][1]         # the empty stretch that holds 180 degrees
+    widest = max(((arcs[i + 1][0] - arcs[i][1], arcs[i][1], arcs[i + 1][0]) for i in range(len(arcs) - 1)),
+                 default=None)
+    if widest is None or widest[0] <= across:
+        return [around(spans)]
+    return [around([b for b in spans if b[0] >= widest[2]]), around([b for b in spans if b[2] <= widest[1]])]
+
+
 def count(query):
+    if query.boxes:
+        query.box_counts = [count(query.only(b)) for b in query.boxes]
+        return sum(query.box_counts)
     q = query.params()
     q["per_page"] = 0
-    try:
-        r = _json(API1 + "observations?" + urllib.parse.urlencode(q)) or {}
-    except INatError as e:
-        if e.status == 422 and (query.observer or query.project):
-            raise INatError("iNaturalist does not know {}. Check the spelling.".format(
-                " or ".join(w for w in ("the observer \"{}\"".format(query.observer) if query.observer else "",
-                                        "the project \"{}\"".format(query.project) if query.project else "")
-                            if w)))
-        raise
-    return int(r.get("total_results") or 0)
+    r = None
+    for _attempt in range(3):
+        try:
+            r = _json(API1 + "observations?" + urllib.parse.urlencode(q))
+        except INatError as e:
+            if e.status == 422 and (query.observer or query.project):
+                raise INatError("iNaturalist does not know {}. Check the spelling.".format(
+                    " or ".join(w for w in ("the observer \"{}\"".format(query.observer) if query.observer else "",
+                                            "the project \"{}\"".format(query.project) if query.project else "")
+                                if w)))
+            raise
+        if isinstance(r, dict) and r.get("total_results") is not None:
+            return int(r["total_results"])
+    # an answer with no count in it is not "nothing matches" (independent review, 2026-12-25)
+    raise INatError("iNaturalist's answer to the count of matching observations held no count. Nothing was "
+                    "fetched. Try again.")
 
 
 def seconds_to_fetch(total):
@@ -528,8 +672,21 @@ def fetch(query, total, say, step, cancelled, spool, share=80.0):
     millions of observations needs disk space, not memory. Returns
     (the number fetched, {taxon id: taxon} for the taxa among them).
     """
+    t0 = time.time()
     with gzip.open(spool, "wt", encoding="utf-8") as f:
-        return _fetch(query, total, say, step, cancelled, f, share)
+        if not query.boxes:
+            n, taxa = _fetch(query, total, say, step, cancelled, f, share)
+        else:
+            # a study area on both sides of 180 degrees: one rectangle after the other
+            n, taxa = 0, {}
+            counts = query.box_counts or [count(query.only(b)) for b in query.boxes]
+            for b, part in zip(query.boxes, counts):
+                if part > 0:
+                    got, more = _fetch(query.only(b), part, say, step, cancelled, f, share, n, total)
+                    n += got
+                    taxa.update(more)
+    say("Fetched {} observations in {}.".format(n0(n), span(time.time() - t0)))
+    return n, taxa
 
 
 def spooled(spool):
@@ -540,36 +697,74 @@ def spooled(spool):
                 yield o
 
 
-def _fetch(query, total, say, step, cancelled, f, share):
+class Patience(object):
+    """Requests that are not thrown away by passing trouble. A long request is hours of work: iNaturalist
+    asking for a pause (429), failing for a while (5xx), not answering, or answering without the list of
+    results that the answer should hold (an empty answer, or an error sent as a good answer) does not end it.
+    The request is made again after 60 seconds, up to five times in a row; the allowance is for one stretch
+    of trouble, not for the run. When iNaturalist says how long to leave it alone (Retry-After), the wait is
+    that long if it is longer; and when it asks for more than five minutes (G.LONGEST_PAUSE) the run stops
+    and asks nothing more (Jeff, 25 December 2026: a tool must not go on asking a server that has said
+    no)."""
+
+    def __init__(self, say, cancelled):
+        self.say, self.cancelled, self.waits = say or (lambda text: None), cancelled, 0
+
+    def results(self, url):
+        while True:
+            if self.cancelled():
+                raise Cancelled()
+            try:
+                root = _json(url)
+                if not (isinstance(root, dict) and isinstance(root.get("results"), list)):
+                    raise INatError("iNaturalist returned something that is not the expected data.")
+            except INatError as e:
+                passing = e.status == 429 or not e.status or e.status >= 500
+                asked = getattr(e, "retry_after", None) or 0
+                if passing and asked > G.LONGEST_PAUSE:
+                    raise INatError(
+                        "iNaturalist asked this computer to make no more requests for {}. The tool stopped "
+                        "there and asked nothing more; nothing was written. Run it again after that "
+                        "time.".format(span(asked)), e.status, asked)
+                if passing and self.waits < 5:
+                    self.waits += 1
+                    pause = 60 if asked <= 60 else asked
+                    words = "60 seconds" if pause == 60 else span(pause)
+                    self.say(("iNaturalist asked this computer to slow down; waiting {} ({} of 5)."
+                              if e.status == 429 else
+                              "iNaturalist did not answer; waiting {} and asking again ({} of 5).").format(
+                                  words, self.waits))
+                    G._sleep(pause, self.cancelled)
+                    continue
+                raise
+            self.waits = 0
+            return root["results"]
+
+
+def _fetch(query, total, say, step, cancelled, f, share, before=0, whole=None):
+    """The observations of one rectangle (or of a request with none). ``before`` and ``whole``: the number
+    fetched for an earlier rectangle of the same run, and the count of all of them, for the progress."""
     q = query.params()
     q.update(per_page=PAGE, order_by="id", order="asc", fields=OBSERVATION_FIELDS)
     n = 0
     taxa = {}
     last_id = None
-    waits = 0
+    patience = Patience(say, cancelled)
+    again = False
     t0 = time.time()
     while True:
         if cancelled():
             raise Cancelled()
         if last_id is not None:
             q["id_above"] = last_id
-        try:
-            page = _json(API + "observations?" + urllib.parse.urlencode(q)) or {}
-        except INatError as e:
-            # A long request is hours of work. iNaturalist asking for a pause, or failing for a while, does
-            # not throw it away: the request is made again after a wait, up to five times in a row.
-            passing = e.status == 429 or not e.status or e.status >= 500
-            if passing and waits < 5:
-                waits += 1
-                say(("iNaturalist asked this computer to slow down; waiting 60 seconds ({} of 5)." if e.status == 429
-                     else "iNaturalist did not answer; waiting 60 seconds and asking again ({} of 5).").format(waits))
-                G._sleep(60, cancelled)
-                continue
-            raise
-        waits = 0                                    # the allowance is for one stretch of trouble, not for the run
-        results = _results(page)
+        results = patience.results(API + "observations?" + urllib.parse.urlencode(q))
         if not results:
+            # No more, says iNaturalist. Short of what it counted, that is asked once more before it is believed.
+            if n < total and not again:
+                again = True
+                continue
             break
+        again = False
         f.write(json.dumps(results, separators=(",", ":")) + "\n")
         n += len(results)
         for o in results:
@@ -579,18 +774,51 @@ def _fetch(query, total, say, step, cancelled, f, share):
                                  "ancestor_ids": t.get("ancestor_ids")}
         last_id = results[-1].get("id")
         frac = min(1.0, n / float(max(1, total)))
-        left = (time.time() - t0) * (1 - frac) / frac if frac > 0.02 else None
-        step(frac * share, "Fetched {} of {} observations{}".format(
-            n0(n), n0(total), "" if left is None else "; about {} left".format(span(left))))
-        if len(results) < PAGE or last_id is None:
+        left = (time.time() - t0) * (1 - frac) / frac if frac > 0.02 and whole is None else None
+        step(min(1.0, (before + n) / float(max(1, whole or total))) * share,
+             "Fetched {} of {} observations{}".format(
+                 n0(before + n), n0(whole or total), "" if left is None else "; about {} left".format(span(left))))
+        if last_id is None:
             break
-        if n > total * 1.1 + 10 * PAGE:
+        if len(results) < PAGE and n >= total:
+            break                                    # (a short answer SHORT OF THE COUNT is not the last one)
+        if ran_away(n, total):
             break                                    # never run away from the count
-    say("Fetched {} observations in {}.".format(n0(n), span(time.time() - t0)))
     return n, taxa
 
 
-def lineages(taxa, step, cancelled, base=80.0, width=7.0):
+def ran_away(fetched, total):
+    """True when a fetch has gone well past what iNaturalist counted, where it is stopped."""
+    return fetched > total * 1.1 + 10 * PAGE
+
+
+def short_words(fetched, total):
+    """What a run warns of when it fetched another number of observations than iNaturalist counted, or None.
+    Until 2026-12-25 the two numbers were never compared: 400 of 5,000 were written as a finished result after
+    one empty answer in the middle of the fetch (independent review)."""
+    if fetched < total:
+        lacking = total - fetched
+        return ("iNaturalist counted {} observations that match, and its answers ended after {}: {} {} NOT in "
+                "the output. An answer may have been cut short, or observations may have been removed since "
+                "the count was made, at the start of the run. Run the tool again to have them all.".format(
+                    n0(total), n0(fetched), n0(lacking), "is" if lacking == 1 else "are"))
+    if ran_away(fetched, total):
+        return ("The fetch was stopped at {} observations, well past the {} that iNaturalist counted at the "
+                "start of the run. There may be more that match than the output holds. Run the tool "
+                "again.".format(n0(fetched), n0(total)))
+    return None
+
+
+class LineagesLost(INatError):
+    """The classification could not be read to its end. ``partial`` is what lineages would have returned with
+    what it had read by then, and ``lacking`` the number of taxa whose higher ranks are not all known."""
+
+    def __init__(self, error, partial, lacking):
+        INatError.__init__(self, str(error), getattr(error, "status", 0))
+        self.partial, self.lacking = partial, lacking
+
+
+def lineages(taxa, step, cancelled, base=80.0, width=7.0, say=None):
     """{taxon id: {rank: name}} for the taxa of the observations
     ({taxon id: taxon}, as fetch returns them).
 
@@ -610,6 +838,9 @@ def lineages(taxa, step, cancelled, base=80.0, width=7.0):
     todo = sorted(taxa.values(), key=lambda t: -len(t.get("ancestor_ids") or []))
     asked = 0
     i = 0
+    # the same waiting as the fetch has: until 2026-12-25 one refusal here threw away a fetch of hours
+    patience = Patience(say, cancelled)
+    lost = None
     while i < len(todo):
         batch = []
         while i < len(todo) and len(batch) < TAXA_PER_REQUEST:
@@ -620,12 +851,24 @@ def lineages(taxa, step, cancelled, base=80.0, width=7.0):
             break
         if cancelled():
             raise Cancelled()
-        r = _json(API + "taxa/" + ",".join(str(t["id"]) for t in batch)
-                  + "?fields=(id:!t,ancestors:(id:!t,name:!t,rank:!t))&per_page={}".format(TAXA_PER_REQUEST))
-        for t in _results(r):
+        try:
+            got = patience.results(API + "taxa/" + ",".join(str(t["id"]) for t in batch)
+                                   + "?fields=(id:!t,ancestors:(id:!t,name:!t,rank:!t))&per_page={}".format(
+                                       TAXA_PER_REQUEST))
+        except INatError as e:
+            lost = e
+            break
+        for t in got:
             for a in t.get("ancestors") or []:
                 if a.get("id") is not None:
                     known[a["id"]] = (a.get("rank") or "", a.get("name") or "")
+        # An ancestor that the answer does not name has been asked about all the same. The root of
+        # iNaturalist's taxonomy (id 48460 in the recordings of the independent review) is in every list of
+        # ancestors and in no answer, so until 25 December 2026 no taxon was ever "known" and every one of
+        # them was asked for: 4 requests for 92 taxa where 3 would do.
+        for t in batch:
+            for a in t.get("ancestor_ids") or []:
+                known.setdefault(a, ("", ""))
         asked += 1
         step(base + width * min(1.0, i / float(max(1, len(todo)))),
              "Reading the classification of {} taxa: {} of them done".format(n0(len(todo)), n0(i)))
@@ -637,6 +880,8 @@ def lineages(taxa, step, cancelled, base=80.0, width=7.0):
             if rank in RANK_FIELDS and name:
                 line[rank] = name
         out[tid] = line
+    if lost is not None:
+        raise LineagesLost(lost, (out, len(taxa), asked), sum(1 for t in taxa.values() if missing(t)))
     return out, len(taxa), asked
 
 
@@ -796,10 +1041,11 @@ def _write_rows(arcpy, out_fc, records, keep, kinds, r, progress, cancelled):
                     except (TypeError, ValueError):
                         row.append(None)
                 else:
-                    s = str(v)
-                    if len(s) > length:
+                    # (by UTF-16 units, as a geodatabase counts: notes of 1,000 characters with one emoji
+                    # stopped the run with "Field length exceeded"; 25 December 2026)
+                    s, was_cut = G.fit_text(str(v), length)
+                    if was_cut:
                         r.truncated += 1
-                        s = s[:length]
                     row.append(s)
             cur.insertRow(row)
             r.written += 1
@@ -954,7 +1200,9 @@ def describe(query, taxa_labels, place_label, area_words):
 def citation(taxa_labels, place_label, area_words, query, today):
     """The form iNaturalist's help gives for records exported from it."""
     what = "; ".join(taxa_labels) if taxa_labels else "all taxa"
-    where = place_label or area_words or "the whole world"
+    # (a place and a study area together: both, since the output holds only what is in both)
+    where = ("{} within {}".format(area_words, place_label) if place_label and area_words
+             else place_label or area_words or "the whole world")
     when = ""
     if query.date_from or query.date_to:
         when = " observed between {} and {}".format(query.date_from or "the earliest date",
@@ -1074,12 +1322,19 @@ def _run(out_fc, taxa=None, study_area=None, extent=None, place=None, quality_gr
     q.project = (project or "").strip() or None
 
     polygons = G.study_area_polygons(study_area, extent)
+    if extent is not None and G.wide_rectangle_words(extent):
+        warn(G.wide_rectangle_words(extent))
     cut = False
     tilted = False
+    two = False                      # the study area lies on both sides of 180 degrees: two rectangles
+    rectangle = None                 # the words for a rectangle given as the study area, with its numbers
     if polygons:
-        xs = [p[0] for poly in polygons for p in poly[0]]
-        ys = [p[1] for poly in polygons for p in poly[0]]
-        q.box = (max(-180.0, min(xs)), max(-90.0, min(ys)), min(180.0, max(xs)), min(90.0, max(ys)))
+        boxes = boxes_for(polygons)
+        two = len(boxes) > 1
+        if two:
+            q.boxes = boxes
+        else:
+            q.box = boxes[0]
         q.polygons = polygons
         cut = study_area is not None
         if not cut:
@@ -1087,32 +1342,55 @@ def _run(out_fc, taxa=None, study_area=None, extent=None, place=None, quality_gr
             # latitude: its sides lean and curve. iNaturalist can only be asked for the longitude-latitude
             # rectangle around it, so the observations are cut to the rectangle itself afterwards.
             inside = sum(abs(G.signed_area(poly[0])) for poly in polygons)
-            around = (max(xs) - min(xs)) * (max(ys) - min(ys))
+            around = sum((b[2] - b[0]) * (b[3] - b[1]) for b in boxes)
             tilted = cut = around > 0 and inside < around * (1.0 - 1e-6)
+
+        def numbers(b):
+            return "longitude {} to {}, latitude {} to {}".format(
+                G._num(b[0]), G._num(b[2]), G._num(b[1]), G._num(b[3]))
+
+        both = "; and ".join(numbers(b) for b in boxes)
+        if extent is not None:
+            # the rectangle's own numbers go into the citation and the metadata (they were only in a message)
+            south, north = min(b[1] for b in boxes), max(b[3] for b in boxes)
+            span_words = "longitude {} {} {}, latitude {} to {}".format(
+                G._num(boxes[0][0]), "across 180 degrees to" if two else "to", G._num(boxes[-1][2]),
+                G._num(south), G._num(north))
+            rectangle = ("a rectangle in a projected coordinate system (inside {})".format(span_words) if tilted
+                         else "a rectangle ({})".format(span_words))
         if tilted:
             say("The rectangle is not square to the lines of longitude and latitude (it was given in a projected "
                 "coordinate system), and iNaturalist searches only by rectangles that are. The observations are "
-                "asked for in the longitude-latitude rectangle around it (longitude {} to {}, latitude {} to {}) "
-                "and cut to the rectangle itself when they are written.".format(
-                    G._num(q.box[0]), G._num(q.box[2]), G._num(q.box[1]), G._num(q.box[3])))
+                "asked for in the longitude-latitude rectangle{} around it ({}) "
+                "and cut to the rectangle itself when they are written.".format("s" if two else "", both))
+        elif cut and two:
+            say("iNaturalist searches by rectangle, not by polygon, and the study area lies on both sides of 180 "
+                "degrees of longitude. The observations are asked for in two rectangles, one around the "
+                "polygons on each side ({}), and cut to the study area's polygons when they are "
+                "written.".format(both))
         elif cut:
             say("iNaturalist searches by rectangle, not by polygon. The observations are asked for in the "
-                "rectangle around the study area (longitude {} to {}, latitude {} to {}) and cut to the "
-                "study area's polygons when they are written.".format(
-                    G._num(q.box[0]), G._num(q.box[2]), G._num(q.box[1]), G._num(q.box[3])))
+                "rectangle around the study area ({}) and cut to the "
+                "study area's polygons when they are written.".format(both))
+        elif two:
+            say("The rectangle lies across 180 degrees of longitude. The observations are asked for in its two "
+                "parts, one on each side ({}).".format(both))
 
     q.taxon_ids, taxa_labels = resolve_taxa(taxa, say)
-    q.place_id, place_label = resolve_place(place, say)
-    if not (q.taxon_ids or q.place_id or q.box or q.observer or q.project):
+    q.place_id, place_label = resolve_place(place, say, warn)
+    if not (q.taxon_ids or q.place_id or q.box or q.boxes or q.observer or q.project):
         raise INatError("Choose at least one species or group, a study area, an iNaturalist place, an "
                         "observer or a project. With none of them, the request is every observation "
                         "iNaturalist holds.")
     area = area_words or ("a rectangle" if (tilted or (polygons and not cut)) else "a polygon layer" if cut else None)
+    if rectangle and area == "a rectangle":
+        area = rectangle
     choices = describe(q, taxa_labels, place_label, area)
 
     step(0, "Counting...")
     total = count(q)
-    where = (" in the longitude-latitude rectangle around the rectangle given" if tilted
+    where = (" in the longitude-latitude rectangle{} around the rectangle given".format("s" if two else "") if tilted
+             else " in the two rectangles around the study area" if cut and two
              else " in the rectangle around the study area" if cut else "")
     say("iNaturalist has no observations that match{}.".format(where) if total == 0 else
         "iNaturalist has 1 observation that matches{}.".format(where) if total == 1 else
@@ -1142,10 +1420,22 @@ def _run(out_fc, taxa=None, study_area=None, extent=None, place=None, quality_gr
 
     handle, spool = tempfile.mkstemp(prefix="inaturalist_", suffix=".jsonl.gz")
     os.close(handle)
+    source = None
     try:
         fetched, taxa_found = fetch(q, total, say, step, cancelled, spool) if total > 0 else (0, {})
         step(80, "Reading the classification...")
-        lines, n_taxa, n_asked = lineages(taxa_found, step, cancelled) if fetched else ({}, 0, 0)
+        note = short_words(fetched, total)
+        if note:
+            warn(note)
+        try:
+            lines, n_taxa, n_asked = lineages(taxa_found, step, cancelled, say=say) if fetched else ({}, 0, 0)
+        except LineagesLost as e:
+            # the observations are not thrown away for it: the points are written, with what is known
+            (lines, n_taxa, n_asked) = e.partial
+            warn("iNaturalist's classification of the taxa could not be read to its end ({}). The points are "
+                 "written all the same, but for {} of the {} taxa the fields of the ranks (kingdom, phylum, "
+                 "class, order, family, genus, species) are empty or incomplete. Every other field is "
+                 "complete. Run the tool again to have the ranks.".format(e, n0(e.lacking), n0(n_taxa)))
         labels = {}
         if fetched:
             try:
@@ -1155,12 +1445,18 @@ def _run(out_fc, taxa=None, study_area=None, extent=None, place=None, quality_gr
                      "fields (life stage, sex and so on) are empty.".format(e))
         step(88, "Writing the points...")
         expect = max(1, fetched)
+        source = spooled(spool)
         r = write_points(
-            out_fc, rows(spooled(spool), lines, labels), keep=q.contains if cut else None,
+            out_fc, rows(source, lines, labels), keep=q.contains if cut else None,
             progress=lambda n: step(88 + 10 * min(1.0, n / float(expect)),
                                     "Writing the points: {}".format(n0(n))),
             cancelled=cancelled)
     finally:
+        # When the writing fails or is cancelled part-way, the file is still open in the reader, and
+        # Windows does not remove an open file: until 25 December 2026 such a run left its spool file in
+        # the temporary folder (58 KB after a run of the independent review; large for a long fetch).
+        if source is not None:
+            source.close()
         try:
             os.remove(spool)
         except OSError:
@@ -1186,9 +1482,12 @@ def _run(out_fc, taxa=None, study_area=None, extent=None, place=None, quality_gr
                                        sorted(r.by_grade.items(), key=lambda kv: -kv[1]))))
     unverified = sum(v for k, v in r.by_grade.items() if k != "research")
     if unverified:
-        warn("{} of the points are not research grade: nobody has confirmed their identification, or "
-             "they lack what is needed to check it. Use the qualityGrade, idAgree and idDisagree fields "
-             "to judge them.".format(n0(unverified)))
+        # ("nobody has confirmed their identification" until 25 December 2026: untrue of many of them. Of
+        # 58 Needs ID observations in the recordings of the independent review, 33 had one or more agreeing
+        # identifications from other people.)
+        warn("{} of the points are not research grade: the community has not yet agreed on their "
+             "identification, or they lack what is needed to check it. Use the qualityGrade, idAgree and "
+             "idDisagree fields to judge them.".format(n0(unverified)))
     if r.obscured:
         warn("{} of the points have an OBSCURED location (the obscured field is Yes): iNaturalist shows a "
              "random point within about 0.2 degrees of latitude and longitude of the true one, which can be "

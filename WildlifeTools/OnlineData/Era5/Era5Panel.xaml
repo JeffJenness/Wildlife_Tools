@@ -73,16 +73,16 @@
             <TextBlock x:Name="AreaNote" Style="{StaticResource Note}" />
             <StackPanel x:Name="BoxPanel" Orientation="Horizontal" Margin="0,6,0,0" Visibility="Collapsed">
               <TextBlock Text="West" VerticalAlignment="Center" />
-              <TextBox x:Name="WestBox" Width="76" Height="24" Margin="6,0,14,0" VerticalContentAlignment="Center"
-                       ToolTip="The west edge, in decimal degrees of longitude. West of Greenwich is negative: -112.5" />
+              <TextBox x:Name="WestBox" Width="76" Height="24" TextChanged="OnRequestTextChanged" Margin="6,0,14,0" VerticalContentAlignment="Center"
+                       ToolTip="The west edge, in decimal degrees of longitude. West of Greenwich is negative: -112.5. It must be less than the east edge." />
               <TextBlock Text="South" VerticalAlignment="Center" />
-              <TextBox x:Name="SouthBox" Width="76" Height="24" Margin="6,0,14,0" VerticalContentAlignment="Center"
+              <TextBox x:Name="SouthBox" Width="76" Height="24" TextChanged="OnRequestTextChanged" Margin="6,0,14,0" VerticalContentAlignment="Center"
                        ToolTip="The south edge, in decimal degrees of latitude. South of the equator is negative." />
               <TextBlock Text="East" VerticalAlignment="Center" />
-              <TextBox x:Name="EastBox" Width="76" Height="24" Margin="6,0,14,0" VerticalContentAlignment="Center"
-                       ToolTip="The east edge, in decimal degrees of longitude. West of Greenwich is negative: -111.0" />
+              <TextBox x:Name="EastBox" Width="76" Height="24" TextChanged="OnRequestTextChanged" Margin="6,0,14,0" VerticalContentAlignment="Center"
+                       ToolTip="The east edge, in decimal degrees of longitude. West of Greenwich is negative: -111.0. For a rectangle across the 180th meridian, type an east edge past 180: west 170 and east 190 run from 170 E to 170 W." />
               <TextBlock Text="North" VerticalAlignment="Center" />
-              <TextBox x:Name="NorthBox" Width="76" Height="24" Margin="6,0,0,0" VerticalContentAlignment="Center"
+              <TextBox x:Name="NorthBox" Width="76" Height="24" TextChanged="OnRequestTextChanged" Margin="6,0,0,0" VerticalContentAlignment="Center"
                        ToolTip="The north edge, in decimal degrees of latitude." />
             </StackPanel>
 
@@ -107,7 +107,7 @@
               <TextBlock Style="{StaticResource Head}" Margin="0,14,0,4" Text="The clock the days run on" />
               <ComboBox x:Name="ClockBox" Height="24" Width="460" HorizontalAlignment="Left"
                         SelectionChanged="OnClockChanged"
-                        ToolTip="ERA5 is kept by the hour, on the clock of UTC. A day here is 24 of those hours, from midnight to midnight of the clock you choose, and its values are worked out from them by this tool. The local standard time is arithmetic on the longitude at the middle of the study area: one hour for every 15 degrees east or west of Greenwich, to the nearest whole hour, with no daylight saving time. No map of time zones is consulted: the zones kept in practice follow political boundaries, a few are a half hour or three quarters of an hour off, and they change over time, while the values of ERA5 fall on the whole hours of UTC. If the time kept where you work is a different whole hour, choose it in the list. With the monthly time step the clock is offered only when the highest and lowest temperature of the day is checked on tab 2: of a month those are means of days, and the days run on this clock." />
+                        ToolTip="ERA5 is kept by the hour, on the clock of UTC. A day here is 24 of those hours, from midnight to midnight of the clock you choose, and its values are worked out from them by this tool. The local standard time is arithmetic on the longitude at the middle of the study area: one hour for every 15 degrees east or west of Greenwich, to the nearest whole hour, with no daylight saving time. The boundaries of the time zones are not consulted: the zones kept in practice follow political boundaries, a few are a half hour or three quarters of an hour off, and they change over time, while the values of ERA5 fall on the whole hours of UTC. If the time kept where you work is a different whole hour, choose it in the list. With the monthly time step the clock is offered only when the highest and lowest temperature of the day is checked on tab 2: of a month those are means of days, and the days run on this clock." />
               <TextBlock x:Name="ClockNote" Style="{StaticResource Note}" />
             </StackPanel>
             <TextBlock x:Name="NoClockNote" Style="{StaticResource Note}" Margin="0,14,0,0" Visibility="Collapsed" />
@@ -147,18 +147,18 @@
                        ToolTip="The full path of the netCDF file to write (its name ends in .nc), in a folder, not in a geodatabase. One file holds every variable chosen, with a time dimension. The ocean waves are the exception: they are on larger cells of their own, so when they are chosen with other things they go to a second file beside this one, its name with _waves added. ArcGIS Pro shows each file as multidimensional raster layers. After a run that ends well, the name here moves on to the next one not in use (a number is added to it, or raised), so that another run does not replace the file just written." />
             </DockPanel>
             <TextBlock Style="{StaticResource Note}"
-                       Text="If a file of this name exists, ArcGIS removes it when the run starts, before anything is asked of Copernicus. Give another name to keep it." />
+                       Text="If a file of this name exists, it is replaced only when the new file is complete: a run that fails or is cancelled leaves it as it is. Give another name to keep both." />
             <TextBlock x:Name="SecondFileNote" Style="{StaticResource Note}" Visibility="Collapsed" />
             <Expander x:Name="LimitsBox" Header="Limits" Margin="0,8,0,0">
               <StackPanel Margin="20,4,0,0">
                 <StackPanel Orientation="Horizontal">
                   <TextBlock Text="Largest output file allowed (GB, before compression)" VerticalAlignment="Center" />
-                  <TextBox x:Name="MaxGbBox" Width="64" Height="24" Margin="8,0,0,0" VerticalContentAlignment="Center"
+                  <TextBox x:Name="MaxGbBox" Width="64" Height="24" TextChanged="OnRequestTextChanged" Margin="8,0,0,0" VerticalContentAlignment="Center"
                            ToolTip="A run that would write a larger file than this stops before anything is asked of Copernicus, and says how large the file would be. Raise the number only when you mean to make a file that large." />
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
                   <TextBlock Text="Longest wait for one request (minutes)" VerticalAlignment="Center" />
-                  <TextBox x:Name="MaxWaitBox" Width="64" Height="24" Margin="8,0,0,0" VerticalContentAlignment="Center"
+                  <TextBox x:Name="MaxWaitBox" Width="64" Height="24" TextChanged="OnRequestTextChanged" Margin="8,0,0,0" VerticalContentAlignment="Center"
                            ToolTip="Copernicus puts every request in a queue. When one request has waited this long, the run stops, takes the request out of the queue and writes no file." />
                 </StackPanel>
               </StackPanel>

@@ -2805,6 +2805,308 @@ check("no table a .csv was built in is left in the memory workspace, no half-wri
       and all(open(os.path.join(csv_dir, "schema.ini"), encoding="utf-8").read().count("[%s]" % f_) == 1
               for f_ in os.listdir(csv_dir) if f_.endswith(".csv")), (left_, os.listdir(csv_dir)))
 
+# ---- the independent review of 25 December 2026 ----------------------------------------------------------------
+# 1. A feature that lies partly beyond the data was given the mean of the part inside, and nothing said so.
+src = S.open_source([nc])
+half_ = S.Feature(21, "half", "polygon", [rect(-3, 2, 3, 4)])           # columns -3 to 2: half of it west of the file
+within_ = S.Feature(22, "within", "polygon", [rect(1, 3, 3, 4)])
+away_ = S.Feature(23, "away", "polygon", [rect(-9, -6, 3, 4)])          # none of it in the file
+res_ = S.summarize(src, [half_, within_, away_], variables=["ppt"])
+check("a netCDF file: the polygon that reaches beyond the file's cells is marked, the one inside and the one wholly "
+      "outside are not", list(res_["beyond"]) == [True, False, False] and list(res_["no_values"]) == [False, False, True],
+      (list(res_["beyond"]), list(res_["no_values"])))
+check("a netCDF file: its number is that of the part inside (columns 0 to 2), which is why it must be said",
+      near(res_["values"]["ppt"]["mean"][0][0], float(PPT[0, 3:5, 0:3].mean()), 1e-4), res_["values"]["ppt"]["mean"][0][0])
+line_ = S.beyond_words(res_, [half_, within_, away_])
+check("a netCDF file: the warning counts such features and gives their object IDs",
+      line_ is not None and line_.startswith("1 feature(s) reach beyond the area that the PRISM data cover, and are "
+                                             "summarized from the part of them that the data cover: object ID(s) 21.")
+      and "not those of the whole features" in line_, line_)
+check("no warning when every feature lies inside the data", S.beyond_words(S.summarize(src, [within_], variables=["ppt"]), [within_]) is None)
+cut_dir = os.path.join(work, "cut_grids")
+os.makedirs(cut_dir)
+for k in range(2):                                                         # January whole, February cut to six columns
+    write_grid(os.path.join(cut_dir, "PRISM_ppt_stable_4kmM3_%04d%02d_bil.bil" % (months[k].year, months[k].month)),
+               PPT[k] if k == 0 else PPT[k][:, :6], "EHdr")
+srcc = S.open_source([cut_dir], max_age=0)
+over_ = S.Feature(31, "over", "polygon", [rect(4, 7, 3, 4)])              # columns 4 to 7; February's grid ends at 5
+res_ = S.summarize(srcc, [over_, within_], variables=["ppt"])
+check("grids cut to a smaller area: a polygon that reaches past the cells of ONE of the grids is marked",
+      list(res_["beyond"]) == [True, False], list(res_["beyond"]))
+m = Msgs()
+S.run(pts, [cut_dir], os.path.join(gdb, "beyond_none"), messages=m)
+check("points that lie beyond one of the grids have no value there, which the table shows: no warning of a part",
+      not any("reach beyond" in t for t in m.warn), m.warn)
+with_shp = os.path.join(work, "with_shp")
+os.makedirs(with_shp)
+
+# 2. A table named as a shapefile in the folder is named: ArcGIS deleted the whole shapefile for it.
+shp_ = arcpy.management.CreateFeatureclass(with_shp, "transects.shp", "POINT", spatial_reference=nad83)[0]
+with arcpy.da.InsertCursor(shp_, ["SHAPE@XY"]) as cur_:
+    cur_.insertRow([(lon(2), lat(3))])
+parts_ = sorted(n_ for n_ in os.listdir(with_shp) if n_.lower().startswith("transects."))
+why_ = S.output_problem(os.path.join(with_shp, "Transects.dbf"))
+check("a table named as a shapefile that is in the folder: refused, in words that say why",
+      why_ is not None and "holds the shapefile transects.shp" in why_ and "would destroy the shapefile" in why_
+      and S.output_problem(os.path.join(with_shp, "transects")) is not None
+      and S.output_problem(os.path.join(with_shp, "transects.csv")) is None
+      and S.output_problem(os.path.join(with_shp, "other.dbf")) is None, why_)
+raises("the run refuses it too, before anything is read", S.PrismError,
+       lambda: S.run(shp_, [nc], os.path.join(with_shp, "transects.dbf"), messages=Msgs()), "would destroy the shapefile")
+try:
+    arcpy.jenness.SummarizePRISMData(in_features=shp_, prism_data=nc, out_table=os.path.join(with_shp, "transects.dbf"))
+    check("through arcpy, with overwriting allowed: refused", False, "it ran")
+except arcpy.ExecuteError:
+    check("through arcpy, with overwriting allowed: refused by the dialog's check, and the shapefile is whole",
+          "would destroy the shapefile" in arcpy.GetMessages(2)
+          and sorted(n_ for n_ in os.listdir(with_shp) if n_.lower().startswith("transects.")) == parts_
+          and int(arcpy.management.GetCount(shp_)[0]) == 1,
+          (arcpy.GetMessages(2)[:300], os.listdir(with_shp)))
+
+# 3. A zip file that cannot be opened was passed over as a file whose NAME is not PRISM's.
+bad_zip = os.path.join(work, "bad_zip")
+os.makedirs(bad_zip)
+write_grid(os.path.join(bad_zip, "PRISM_ppt_stable_4kmM3_201901_bil.bil"), PPT[0], "EHdr")
+cut_zip_ = os.path.join(bad_zip, "prism_ppt_us_25m_201902.zip")
+open(cut_zip_, "wb").write(b"PK\x03\x04" + b"\x00" * 200)               # the beginning of a zip file, and no more
+cat = S.scan([bad_zip], max_age=0)
+check("a zip file that cannot be opened is kept apart from the files whose names are not PRISM's",
+      cat.unreadable == [cut_zip_] and cat.strange == 0, (cat.unreadable, cat.strange))
+# Jeff, 25 December 2026: a zip file that cannot be opened STOPS the run when its grid is one the run asks for
+# and no other copy of it can be read (the data cannot be summarized, so the run does not go on as if they
+# were not there). The grid is known by the file's name. A damaged file the run would not read only warns.
+def stopped(**kw):
+    m_ = Msgs()
+    out_ = os.path.join(gdb, "bad_zip_run_%d" % len(stops_))
+    stops_.append(out_)
+    try:
+        S.run(pts, [bad_zip], out_, messages=m_, **kw)
+        return None, m_, out_
+    except S.PrismError as e_:
+        return str(e_), m_, out_
+
+
+stops_ = []
+why_, m, out_ = stopped()
+check("a damaged zip whose grid the run asks for STOPS the run: the error names the file, its variable and its "
+      "month, and says what to do",
+      why_ is not None and why_.startswith("1 zip file(s) of PRISM grids that this run asks for could NOT BE OPENED, "
+                                           "and the PRISM data hold no other copy of its grid: " + cut_zip_ + " (ppt, 2019-02).")
+      and "the run was stopped and no table was written" in why_
+      and "Delete the damaged file and run PRISM Climate Data again" in why_ and "or move it out of the folder" in why_, why_)
+check("and no table is written", not arcpy.Exists(out_), out_)
+why_, m, out_ = stopped(date_to=datetime.date(2019, 1, 31))
+check("the same file with dates that end before its month: the run goes on, WARNS that the file could not be opened, "
+      "and does not call its name strange",
+      why_ is None and arcpy.Exists(out_)
+      and any("1 zip file(s) could NOT BE OPENED and were left out: " + cut_zip_ in t
+              and "This run does not ask for their grids, or it has them from another file" in t for t in m.warn)
+      and not any("do not carry a name PRISM gives" in t for t in m.info), (why_, m.warn, m.info[:4]))
+other_var_ = os.path.join(bad_zip, "prism_tmean_us_25m_201901.zip")
+os.rename(cut_zip_, other_var_)
+why_, m, out_ = stopped(variables=["ppt"])
+check("a damaged zip of a variable that was not asked for only warns", why_ is None and arcpy.Exists(out_)
+      and any("could NOT BE OPENED and were left out: " + other_var_ in t for t in m.warn), (why_, m.warn))
+why_, m, out_ = stopped()
+check("with every variable asked for (none named), the same file stops the run: its variable is one of the folder's",
+      why_ is not None and other_var_ + " (tmean, 2019-01)" in why_, why_)
+other_step_ = os.path.join(bad_zip, "prism_ppt_us_25m_20190115.zip")
+os.rename(other_var_, other_step_)
+why_, m, out_ = stopped()
+check("a damaged zip of another time step (a day, where the run reads months) only warns", why_ is None and arcpy.Exists(out_)
+      and any("could NOT BE OPENED and were left out: " + other_step_ in t for t in m.warn), (why_, m.warn))
+os.rename(other_step_, cut_zip_)
+write_grid(os.path.join(bad_zip, "PRISM_ppt_stable_4kmM3_201902_bil.bil"), PPT[1], "EHdr")
+why_, m, out_ = stopped()
+names_, rows_ = table_rows(out_) if why_ is None else ([], [])
+check("with another copy of its grid in the folder that can be read, the damaged zip only warns, and the month is "
+      "summarized from the copy",
+      why_ is None and any("could NOT BE OPENED and were left out: " + cut_zip_ in t for t in m.warn)
+      and any(str(r_[names_.index("Period")]) == "2019-02" and r_[names_.index("ppt")] is not None for r_ in rows_), (why_, m.warn))
+only_bad_ = os.path.join(work, "only_bad_zip")
+os.makedirs(only_bad_)
+shutil.copyfile(cut_zip_, os.path.join(only_bad_, os.path.basename(cut_zip_)))
+try:
+    S.run(pts, [only_bad_], os.path.join(gdb, "only_bad_run"), messages=Msgs())
+    why_ = None
+except S.PrismError as e_:
+    why_ = str(e_)
+check("a folder that holds nothing but a damaged zip: the error that no grid was found says that the zip could not "
+      "be opened", why_ is not None and why_.startswith("No PRISM grid was found in")
+      and "1 zip file(s) named as PRISM names its grids could NOT BE OPENED: " + os.path.join(only_bad_, os.path.basename(cut_zip_)) in why_, why_)
+
+# ---- the minor faults of the independent review (25 December 2026) -------------------------------------------
+def tried(fn):
+    try:
+        return fn(), None
+    except Exception as e_:                                      # noqa: BLE001
+        return None, "%s: %s" % (type(e_).__name__, e_)
+
+
+def grids_of(folder_, code_, ks_, arr_):
+    for k_ in ks_:
+        write_grid(os.path.join(folder_, "PRISM_%s_stable_4kmM3_%04d%02d_bil.bil" % (
+            code_, months[k_].year, months[k_].month)), arr_[k_], "EHdr")
+
+
+# 1. A time step that the data lack in the middle, and a variable that lacks a date another has: the table had
+#    no row, or an empty value, and nothing was said.
+gap_dir = os.path.join(work, "gap_grids")
+os.makedirs(gap_dir)
+grids_of(gap_dir, "ppt", [0, 2, 3, 12, 13, 14, 15], PPT)                  # no February 2019
+grids_of(gap_dir, "tmean", [0, 2, 12, 13, 14, 15], TMEAN)                 # nor April 2019
+srcq = S.open_source([gap_dir], max_age=0)
+res_, why_ = tried(lambda: S.summarize(srcq, [pt]))
+check("each time step: a month that the data lack between the first and the last one, though they hold that month "
+      "of another year, is named", why_ is None and res_.get("absent") == ["2019-02"], (why_, res_ and res_.get("absent")))
+check("and a variable that lacks a month which another variable has is named with the month",
+      why_ is None and res_.get("lacking") == {"tmean": ["2019-04"]}, (why_, res_ and res_.get("lacking")))
+res_, why_ = tried(lambda: S.summarize(srcq, [pt], summary=S.S_YEAR, keep_incomplete=True))
+check("by year, where both years have time steps, no period is absent (the years that lack months are told as before)",
+      why_ is None and res_.get("absent") == [] and res_["partial"].get("ppt"), (why_, res_ and res_.get("absent")))
+res_, why_ = tried(lambda: S.summarize(both_src, [pt]))
+check("a variable that ends sooner than another: its months are named", why_ is None
+      and res_.get("lacking") == {"tmean": ["2019-05", "2019-06"]} and res_.get("absent") == [],
+      (why_, res_ and res_.get("lacking")))
+yr_nc = os.path.join(work, "no_2020.nc")
+ks_ = list(range(12)) + list(range(24, 36))
+make_nc(yr_nc, [months[k_] for k_ in ks_], M, {"ppt": PPT[ks_]})
+sry = S.open_source([yr_nc])
+res_, why_ = tried(lambda: S.summarize(sry, [pt], summary=S.S_YEAR))
+check("by year: a year that the data lack altogether, between two that they hold, is named",
+      why_ is None and [r_.label for r_ in res_["rows"]] == ["2019", "2021"] and res_.get("absent") == ["2020"],
+      (why_, res_ and res_.get("absent")))
+res_, why_ = tried(lambda: S.summarize(sry, [pt]))
+check("each time step: its twelve months are named", why_ is None and len(res_.get("absent") or []) == 12
+      and res_["absent"][0] == "2020-01" and res_["absent"][-1] == "2020-12", (why_, res_ and res_.get("absent")))
+res_, why_ = tried(lambda: S.summarize(sry, [pt], summary=S.S_SEASON, keep_incomplete=True))
+check("by season: the three seasons with no month at all (DJF of 2020 has its December, and is told as before)",
+      why_ is None and res_.get("absent") == ["2020 MAM", "2020 JJA", "2020 SON"], (why_, res_ and res_.get("absent")))
+res_, why_ = tried(lambda: S.summarize(sry, [pt], summary=S.S_ALL))
+check("the whole span of dates: nothing is called absent (its own warning counts the time steps it lacks)",
+      why_ is None and res_.get("absent") == [] and res_["partial"]["ppt"][0][1:] == (24, 36), (why_, res_ and res_["partial"]))
+jja_nc = os.path.join(work, "jja.nc")
+ks_ = [5, 6, 7, 17, 18, 19, 29, 30, 31]
+make_nc(jja_nc, [months[k_] for k_ in ks_], M, {"ppt": PPT[ks_]})
+srj = S.open_source([jja_nc])
+res_, why_ = tried(lambda: S.summarize(srj, [pt]))
+res2_, why2_ = tried(lambda: S.summarize(srj, [pt], summary=S.S_OWN, first_month="June", last_month="August"))
+check("data that hold June to August of every year by design: no month is called absent, by time step or by season",
+      why_ is None and why2_ is None and res_.get("absent") == [] and res2_.get("absent") == [] and len(res_["rows"]) == 9,
+      (why_, why2_, res_ and res_.get("absent")))
+ks_ = [5, 6, 7, 17, 19, 29, 30, 31]                                        # July 2020 is not there
+jja2_nc = os.path.join(work, "jja_gap.nc")
+make_nc(jja2_nc, [months[k_] for k_ in ks_], M, {"ppt": PPT[ks_]})
+srj2 = S.open_source([jja2_nc])
+res_, why_ = tried(lambda: S.summarize(srj2, [pt]))
+check("and a July that such data lack is named", why_ is None and res_.get("absent") == ["2020-07"], (why_, res_ and res_.get("absent")))
+dgap_nc = os.path.join(work, "day_gap.nc")
+days_ = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i_) for i_ in range(10) if i_ != 4]
+make_nc(dgap_nc, days_, P.STEP_DAILY, {"ppt": PPT[:9]})
+srd = S.open_source([dgap_nc])
+res_, why_ = tried(lambda: S.summarize(srd, [pt]))
+check("a file of days that lacks one day in the middle: the day is named", why_ is None and res_.get("absent") == ["2020-01-05"],
+      (why_, res_ and res_.get("absent")))
+for x_ in (sry, srj, srj2, srd):
+    x_.close()
+m = Msgs()
+_r, why_ = tried(lambda: S.run(pts, [gap_dir], os.path.join(gdb, "gap_run"), messages=m))
+check("the run warns of the absent month, and says that the table has nothing for it", why_ is None and any(
+    t_.startswith("1 period(s) between the first and the last one summarized have no time step in the PRISM data, for "
+                  "any of the variables: 2019-02.") and t_.endswith("They are not in the table.") for t_ in m.warn), (why_, m.warn))
+check("and of the variable's month", any(
+    t_ == "tmean: the PRISM data hold no time step of it for 1 of the table's period(s): 2019-04. Its values there are "
+          "empty." for t_ in m.warn), m.warn)
+m = Msgs()
+_r, why_ = tried(lambda: S.run(pts, [yr_nc], os.path.join(gdb, "gap_years"), summary=S.S_MONTH, across_years=True, messages=m))
+check("with the average across the years: the absent months are named, and the averages are said to be made without them",
+      why_ is None and any(t_.startswith("12 period(s) between the first and the last one summarized have no time step")
+                           and "2020-01, 2020-02" in t_ and t_.endswith("The averages across the years are made without them.")
+                           for t_ in m.warn), (why_, m.warn))
+m = Msgs()
+S.run(pts, [nc], os.path.join(gdb, "plain_defaults"), messages=m)
+check("a run of the dialog's own choices on data that lack nothing: no warning at all", not m.warn, m.warn)
+
+# 2. Features with a value in some periods and none in others went unmentioned.
+far_pt_ = S.Feature(41, "east", "point", [(np.array([lon(7)]), np.array([lat(3)]))])
+res_, why_ = tried(lambda: S.summarize(srcc, [far_pt_, within_, over_], variables=["ppt"]))
+check("grids of different extents: the point that one of them does not cover is marked, the features with a value "
+      "in every period are not", why_ is None and list(res_.get("some_empty", [])) == [True, False, False]
+      and res_.get("empty_values") == 1, (why_, res_ and res_.get("some_empty")))
+m = Msgs()
+_r, why_ = tried(lambda: S.run(pts, [cut_dir], os.path.join(gdb, "some_empty_run"), messages=m))
+check("the run warns of them, with their number, the number of empty values and their object IDs", why_ is None and any(
+    t_.startswith("2 feature(s) have a value in some periods and none in others (2 empty value(s) in all): object "
+                  "ID(s) 3, 4.") and "do not cover" in t_ for t_ in m.warn), (why_, m.warn))
+
+# 3. Features with no coordinate system were read as degrees on NAD 83 without a word.
+nocs_ = arcpy.management.CreateFeatureclass(gdb, "pts_no_cs", "POINT")[0]
+with arcpy.da.InsertCursor(nocs_, ["SHAPE@XY"]) as cur_:
+    cur_.insertRow([(lon(2), lat(3))])
+c_ = []
+got_, why_ = tried(lambda: S.read_features(nocs_, None, LT, cautions=c_))
+check("features with no coordinate system whose numbers could be degrees: read as degrees on NAD 83, with a caution",
+      why_ is None and len(got_[0]) == 1 and c_ == [S.NO_CS_WORDS] and "taken as degrees on NAD 83" in c_[0], (why_, c_))
+c_ = []
+got_, why_ = tried(lambda: S.read_features(pts, None, LT, cautions=c_))
+check("no caution for features that have a coordinate system", why_ is None and c_ == [], (why_, c_))
+m = Msgs()
+_r, why_ = tried(lambda: S.run(nocs_, [nc], os.path.join(gdb, "no_cs_run"), messages=m))
+check("the run gives it as a warning", why_ is None and any("have no coordinate system" in t_ and "NAD 83" in t_ for t_ in m.warn),
+      (why_, m.warn))
+
+# 4. The count of time steps is the most among the variables; an average across the years is named as one.
+res_ = S.summarize(src, [pt], summary=S.S_YEAR)
+al_ = {f_[0]: f_[2] for f_ in S.table_plan(res_, S.L_LONG)[0]}
+check("the alias of N_Steps says that it is the most among the variables", "the most among the variables" in al_["N_Steps"], al_["N_Steps"])
+res_ = S.summarize(src, [pt], across_years=True)
+al_ = {f_[0]: f_[2] for f_ in S.table_plan(res_, S.L_LONG)[0]}
+alw_ = {f_[0]: f_[2] for f_ in S.table_plan(res_, S.L_WIDE)[0]}
+check("with the average across the years, a variable's alias says so, in both table formats",
+      al_["ppt"] == "Precipitation, total (mm), averaged across the years" and al_["ppt_ylo"].endswith(": lowest year")
+      and alw_["ppt_Jan"] == "Precipitation, total (mm), averaged across the years: January", (al_["ppt"], alw_.get("ppt_Jan")))
+res_ = S.summarize(src, [pt], summary=S.S_YEAR)
+check("and not without it", {f_[0]: f_[2] for f_ in S.table_plan(res_, S.L_LONG)[0]}["ppt"] == "Precipitation, total (mm)")
+out_ = os.path.join(gdb, "meta_words")
+S.run(pts, [nc], out_, summary=S.S_YEAR, messages=Msgs())
+check("the table's metadata says the same of N_Steps",
+      "N_Steps is how many time steps were summarized (the most among the variables)" in (arcpy.metadata.Metadata(out_).description or ""))
+
+# 5. "The PRISM data hold no time step in the span of dates" was said of a season whose months the data lack.
+q1_nc = os.path.join(work, "q1.nc")
+make_nc(q1_nc, months[:3], M, {"ppt": PPT[:3]})
+srq1 = S.open_source([q1_nc])
+raises("a season whose months the data do not hold: the error gives that cause", S.PrismError,
+       lambda: S.summarize(srq1, [pt], summary=S.S_OWN, first_month="June", last_month="August"),
+       "none of them lies in the months of the season, June to August")
+raises("dates that the data do not hold: that cause, as before", S.PrismError,
+       lambda: S.summarize(srq1, [pt], date_from="2030-01-01"), "hold no time step in the span of dates asked for")
+srq1.close()
+d = Dialog().opened()
+d.sets("in_features", pts).sets("prism_data", [q1_nc]).sets("summarize_by", S.S_OWN)
+d.sets("first_month", "June").sets("last_month", "August")
+errs, warns = d.messages()
+check("the dialog gives the same cause", "none of them lies in the months of the season, June to August"
+      in (errs.get("summarize_by") or ""), errs)
+
+# 6. A statistic left checked in a box that the dialog hides brought a warning about a box the user cannot see.
+got_, why_ = tried(lambda: arcpy.jenness.SummarizePRISMData(
+    in_features=pts, prism_data=nc, summarize_by=S.S_YEAR, statistics=[S.ST_MIN], out_table=os.path.join(gdb, "stats_points")))
+check("a statistic given with points, where the dialog hides the box: disregarded, and nothing is said (as the hidden "
+      "box of the charts)", why_ is None and "were left out" not in got_.getMessages(1), why_ or got_.getMessages(1))
+got_, why_ = tried(lambda: arcpy.jenness.SummarizePRISMData(
+    in_features=polys, prism_data=nc, summarize_by=S.S_YEAR, layout=S.L_WIDE, statistics=[S.ST_MIN],
+    out_table=os.path.join(gdb, "stats_wide")))
+check("the same in the table format with a row for each feature", why_ is None and "were left out" not in got_.getMessages(1),
+      why_ or got_.getMessages(1))
+out_ = os.path.join(gdb, "stats_shown")
+got_, why_ = tried(lambda: arcpy.jenness.SummarizePRISMData(
+    in_features=polys, prism_data=nc, summarize_by=S.S_YEAR, statistics=[S.ST_MIN], out_table=out_))
+check("where the box is shown the statistic is made, as before", why_ is None and "ppt_min" in table_rows(out_)[0], why_)
+m = Msgs()
+S.run(pts, [nc], os.path.join(gdb, "stats_engine"), summary=S.S_YEAR, statistics=[S.ST_MIN], messages=m)
+check("the engine, called by itself, still says that it left them out", any("were left out" in t_ for t_ in m.warn), m.warn)
+
 del lyr, md, got, d, md_layer, nc_layer, tif_layer
 print("\n%d passed, %d failed" % (passed, failed))
 try:

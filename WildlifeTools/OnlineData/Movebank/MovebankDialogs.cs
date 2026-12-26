@@ -70,7 +70,10 @@ namespace WildlifeTools.OnlineData.Movebank
                 Margin = new Thickness(0, 10, 0, 0),
                 Text = "The sign-in is kept on this computer, in Windows Credential Manager, under the name "
                     + CredentialStore.TargetName(MovebankAccount.Service) + ". It is sent only to www.movebank.org, over an "
-                    + "encrypted (https) connection, and is never written to a report, a file or the metadata. Sign out removes it.",
+                    + "encrypted (https) connection. The password is never written to a report, a file or the metadata. "
+                    + "The account's user name is recorded with a study that the account reads: in the tool's messages, in "
+                    + "the README the tool writes for the study, and in the metadata of the outputs. Sign out removes the "
+                    + "stored sign-in.",
             });
             var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 14, 0, 0) };
             var ok = new Button { Content = "Sign in", Width = 90, Height = 28, IsDefault = true };

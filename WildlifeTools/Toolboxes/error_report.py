@@ -43,7 +43,12 @@ def _describe_parameters(parameters):
     lines = []
     for p in parameters:
         try:
-            lines.append("    {} = {}".format(p.name, p.valueAsText))
+            # A hidden parameter (an email address, a password) is one the user did not want shown: the
+            # report, which is printed in the messages and may be mailed, says only that it had a value.
+            hidden = str(getattr(p, "datatype", "") or "").replace(" ", "").lower() in (
+                "stringhidden", "gpstringhidden", "encryptedstring", "gpencryptedstring")
+            lines.append("    {} = {}".format(
+                p.name, "(hidden)" if hidden and p.valueAsText else p.valueAsText))
         except Exception:
             lines.append("    <parameter> = <unavailable>")
     return "\n".join(lines)

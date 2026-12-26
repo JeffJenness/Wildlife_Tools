@@ -34,6 +34,8 @@ namespace WildlifeTools.OnlineData.Movebank
     internal sealed class MovebankPackage
     {
         public string Uuid, Title, Doi, Page, License, LicenseUrl, Citation, Issued, Abstract, Paper;
+        /// <summary>Every publication the record says the data belong to, each as an address.</summary>
+        public List<string> Papers = new List<string>();
         public List<string> Taxa = new List<string>();
         public List<string> Sensors = new List<string>();
         public List<string> Keywords = new List<string>();
@@ -49,7 +51,7 @@ namespace WildlifeTools.OnlineData.Movebank
     {
         public string Name;
         public long Size;
-        public string Kind;         // data, reference, readme, other
+        public string Kind;         // data, zipped (a data file as .csv.zip), reference, readme, other
     }
 
     /// <summary>
@@ -89,7 +91,7 @@ namespace WildlifeTools.OnlineData.Movebank
                 + (string.IsNullOrWhiteSpace(sensor) ? "" : "&f.sensorName=" + Uri.EscapeDataString(sensor.Trim()) + ",equals");
             var list = new List<MovebankPackage>();
             long total = 0;
-            using (JsonDocument doc = await GetAsync(url, ct).ConfigureAwait(false))
+            using (JsonDocument doc = await GetAsync(url, ct, search: !string.IsNullOrWhiteSpace(text)).ConfigureAwait(false))
             {
                 if (doc.RootElement.TryGetProperty("_embedded", out JsonElement e1)
                     && e1.TryGetProperty("searchResult", out JsonElement res))
@@ -147,9 +149,11 @@ namespace WildlifeTools.OnlineData.Movebank
                                 {
                                     Name = name,
                                     Size = bs.TryGetProperty("sizeBytes", out JsonElement sz) && sz.ValueKind == JsonValueKind.Number ? sz.GetInt64() : 0,
-                                    Kind = low.Contains("readme") ? "readme"
+                                    // as the tool's engine sorts them (movebank_tracks.list_files)
+                                    Kind = low.Contains("readme") && !low.EndsWith(".zip", StringComparison.Ordinal) ? "readme"
                                         : low.EndsWith(".csv", StringComparison.Ordinal) && low.Contains("reference-data") ? "reference"
-                                        : low.EndsWith(".csv", StringComparison.Ordinal) ? "data" : "other",
+                                        : low.EndsWith(".csv", StringComparison.Ordinal) ? "data"
+                                        : low.EndsWith(".csv.zip", StringComparison.Ordinal) ? "zipped" : "other",
                                 });
                             }
                         }
@@ -159,13 +163,27 @@ namespace WildlifeTools.OnlineData.Movebank
             return files;
         }
 
-        private async Task<JsonDocument> GetAsync(string url, CancellationToken ct)
+        private async Task<JsonDocument> GetAsync(string url, CancellationToken ct, bool search = false)
         {
             using (HttpResponseMessage resp = await _http.GetAsync(url, ct).ConfigureAwait(false))
             {
                 string text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 if (!resp.IsSuccessStatusCode)
                 {
+                    int status = (int)resp.StatusCode;
+                    if (status == 429)
+                    {
+                        // the same words as pause_words in movebank_tracks.py
+                        throw new InvalidOperationException("The Movebank Data Repository asks for a pause before more requests (429). "
+                            + "Wait a few minutes before asking again.");
+                    }
+                    if (status == 422 && search)
+                    {
+                        // seen in the review's recorded searches: a bracket or a quotation mark without its partner
+                        throw new InvalidOperationException("The Movebank Data Repository could not read the search text (422). It reads "
+                            + "brackets and quotation marks as commands of its own, and one without its partner stops the search: "
+                            + "take them out of the text, or search for fewer words.");
+                    }
                     throw new InvalidOperationException(resp.StatusCode == HttpStatusCode.ServiceUnavailable
                         ? "The Movebank Data Repository is busy or unavailable right now. Try again in a few minutes."
                         : "The Movebank Data Repository returned an error (" + ((int)resp.StatusCode).ToString(CultureInfo.InvariantCulture) + ").");
@@ -181,6 +199,33 @@ namespace WildlifeTools.OnlineData.Movebank
             }
         }
 
+        /// <summary>A DOI as the bare identifier, from "10." on. The repository's records write it as
+        /// "doi:10.5441/001/1.x", and some of the newest as "https://doi.org/10.5441/001/1.x": with only "doi:"
+        /// removed, those could not be loaded from the window, and their link was doubled (independent review,
+        /// 2026-12-25). The same rule as bare_doi in movebank_tracks.py.</summary>
+        internal static string BareDoi(string text)
+        {
+            text = (text ?? "").Trim();
+            Match m = Regex.Match(text, @"10\.\d{4,9}/[^\s""<>]+");
+            return m.Success ? m.Value.TrimEnd('.', ',', ';', ')') : text.Replace("doi:", "").Trim();
+        }
+
+        /// <summary>A related publication of a dataset's record, as an address. The records write one as
+        /// "doi:10.1111/x", as "url:https://..." or as a bare DOI.</summary>
+        internal static string PublicationAddress(string value)
+        {
+            string v = (value ?? "").Trim();
+            if (v.StartsWith("url:", StringComparison.OrdinalIgnoreCase))
+            {
+                return v.Substring(4).Trim();
+            }
+            if (v.StartsWith("doi:", StringComparison.OrdinalIgnoreCase))
+            {
+                return "https://doi.org/" + v.Substring(4).Trim();
+            }
+            return Regex.IsMatch(v, @"^10\.\d{4,9}/\S+$") ? "https://doi.org/" + v : v;
+        }
+
         private static MovebankPackage Read(JsonElement item)
         {
             var p = new MovebankPackage { Uuid = Str(item, "uuid") ?? Str(item, "id") };
@@ -193,14 +238,18 @@ namespace WildlifeTools.OnlineData.Movebank
                 return p;
             }
             p.Title = First(md, "dc.title") ?? "";
-            p.Doi = (First(md, "dc.identifier.doi") ?? "").Replace("doi:", "").Trim();
+            p.Doi = BareDoi(First(md, "dc.identifier.doi"));
             p.Page = First(md, "dc.identifier.uri") ?? "";
             p.License = First(md, "dc.rights") ?? "";
             p.LicenseUrl = First(md, "dc.rights.uri") ?? "";
             p.Citation = Plain(First(md, "mdr.citation.CSE") ?? "");
             p.Issued = First(md, "dc.date.issued") ?? "";
             p.Abstract = First(md, "dc.description.abstract") ?? "";
-            p.Paper = (First(md, "dc.relation.isreferencedby") ?? "").Replace("doi:", "https://doi.org/");
+            // every publication, each as an address: only the first was shown, and one written as "url:https://..."
+            // or as a bare DOI was shown as it stood (the same rule as publication_address in movebank_tracks.py)
+            p.Papers = All(md, "dc.relation.isreferencedby").Select(PublicationAddress)
+                .Where(s => s.Length > 0).Distinct().ToList();
+            p.Paper = p.Papers.Count > 0 ? p.Papers[0] : "";
             p.Taxa = All(md, "dwc.ScientificName").Distinct().ToList();
             p.Sensors = All(md, "sensor.name").Distinct().ToList();
             p.Keywords = All(md, "dc.subject").Distinct(StringComparer.OrdinalIgnoreCase).ToList();

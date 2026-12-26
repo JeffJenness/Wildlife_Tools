@@ -44,6 +44,26 @@ namespace WildlifeTools.OnlineData.INaturalist
         public long Id;
         public string Name, DisplayName;
         public int? AdminLevel;
+        public string Location;         // "latitude,longitude" of the place's center, as iNaturalist gives it
+
+        /// <summary>The center in words ("center 32.64 N, 83.43 W"), or "" when iNaturalist gave none:
+        /// what tells a place from another of the same name.</summary>
+        public string Center
+        {
+            get
+            {
+                string[] parts = (Location ?? "").Split(',');
+                if (parts.Length < 2
+                    || !double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double lat)
+                    || !double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double lon))
+                {
+                    return "";
+                }
+                return "center " + Math.Abs(lat).ToString("0.00", CultureInfo.InvariantCulture) + (lat >= 0 ? " N, " : " S, ")
+                    + Math.Abs(lon).ToString("0.00", CultureInfo.InvariantCulture) + (lon >= 0 ? " E" : " W");
+            }
+        }
+
         public string Entry => DisplayName + " (" + Id.ToString(CultureInfo.InvariantCulture) + ")";
         public override string ToString() => DisplayName
             + (AdminLevel == 0 ? "   (country)" : AdminLevel == 10 ? "   (state or province)"
@@ -61,6 +81,20 @@ namespace WildlifeTools.OnlineData.INaturalist
         public List<long> TaxonIds = new List<long>();
         public long? PlaceId;
         public (double West, double South, double East, double North)? Box;
+        /// <summary>Two rectangles, one on each side of 180 degrees of
+        /// longitude, when the study area lies across it; otherwise null.
+        /// Box is then the rectangle around both, which is the whole band
+        /// of latitude round the world.</summary>
+        public List<(double West, double South, double East, double North)> Boxes;
+
+        /// <summary>This request for one rectangle alone.</summary>
+        internal INatQuery Only((double West, double South, double East, double North) box)
+        {
+            var one = (INatQuery)MemberwiseClone();
+            one.Box = box;
+            one.Boxes = null;
+            return one;
+        }
         public bool Research = true, NeedsId, Casual;
         public bool ExcludeCaptive = true;
         public string DateFrom, DateTo;                 // yyyy-MM-dd
@@ -136,7 +170,11 @@ namespace WildlifeTools.OnlineData.INaturalist
                 Add("license", string.Join(",", OpenLicenses));
             }
             if (PhotosOnly) Add("photos", "true");
-            if (MaxUncertaintyMeters.HasValue) Add("acc_below", Num(MaxUncertaintyMeters.Value));
+            // "No more than": iNaturalist's acc_below takes the accuracies LESS than the number, and an
+            // accuracy is a whole number of meters, so the next whole number above the limit is sent (6 for
+            // a limit of 5 or of 5.5). The rule of inaturalist_observations.acc_below.
+            if (MaxUncertaintyMeters.HasValue)
+                Add("acc_below", ((long)Math.Floor(MaxUncertaintyMeters.Value) + 1).ToString(inv));
             if (ExcludeObscured)
             {
                 Add("geoprivacy", "open");
@@ -352,6 +390,7 @@ namespace WildlifeTools.OnlineData.INaturalist
                             Name = Str(p, "name") ?? "",
                             DisplayName = Str(p, "display_name") ?? Str(p, "name") ?? "",
                             AdminLevel = level == long.MinValue ? (int?)null : (int)level,
+                            Location = Str(p, "location"),
                         });
                     }
                 }
@@ -431,6 +470,18 @@ namespace WildlifeTools.OnlineData.INaturalist
         /// <summary>How many observations match.</summary>
         internal async Task<long> CountAsync(INatQuery q, CancellationToken ct)
         {
+            if (q.Boxes != null && q.Boxes.Count > 1)
+            {
+                // a study area on both sides of 180 degrees of longitude: its two
+                // rectangles, as the tool asks for them (one rectangle around it is
+                // the whole band of latitude round the world)
+                long sum = 0;
+                foreach ((double West, double South, double East, double North) b in q.Boxes)
+                {
+                    sum += await CountAsync(q.Only(b), ct).ConfigureAwait(false);
+                }
+                return sum;
+            }
             List<KeyValuePair<string, string>> p = q.Params();
             p.Add(new KeyValuePair<string, string>("per_page", "0"));
             using (JsonDocument doc = await GetAsync(Api + "observations?" + INatQuery.QueryString(p), ct).ConfigureAwait(false))

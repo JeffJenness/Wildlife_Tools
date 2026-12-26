@@ -479,6 +479,21 @@ class Era5File(object):
         shift = datetime.timedelta(hours=int(offset) - (1 if ending else 0))
         return [s + shift for s in self.stamps]
 
+    def days_span(self, summary=None, day_offset=None):
+        """(first day, last day) of the file's time steps as a run places them: on the days' clock for a file
+        of hours whose periods are longer than an hour, else the dates of the stamps. It is what the dates of a
+        run are compared with, so the dialog fills its two boxes with it. (Until 2026-12-25 the dialog gave the
+        days of UTC, and a run with the dates as filled lost the file's first hours west of Greenwich, or its
+        last ones east of it: independent review.) None for a file without time steps."""
+        if not self.stamps:
+            return None
+        try:
+            offset = self.clock_for(day_offset)[0]
+        except Era5SummaryError:
+            offset = self.clock_for(None)[0]
+        times = self.times(False, offset, summary)
+        return times[0].date(), times[-1].date()
+
     def step_weight(self, index):
         """What a time step counts for in a mean: days for a month, 1 for a day or an hour."""
         if self.time_step == MONTHLY:
@@ -741,11 +756,30 @@ def feature_cells(feature, source, bilinear=False):
     return rows[ok], cols[ok], w[ok], how
 
 
+def reaches_beyond(feature, lattice):
+    """True when some of the feature lies beyond the outer edges of the file's cells: one of its points is west,
+    east, north or south of them. (A feature is summarized from the cells it has INSIDE the file, so the numbers of
+    such a feature are those of a part of it; until 2026-12-25 nothing said so: independent review.)"""
+    if lattice.rows is None or lattice.cols is None or not feature.parts:
+        return False
+    try:
+        x = np.concatenate([np.atleast_1d(np.asarray(p[0], dtype="float64")) for p in feature.parts])
+        y = np.concatenate([np.atleast_1d(np.asarray(p[1], dtype="float64")) for p in feature.parts])
+    except (TypeError, ValueError):
+        return False
+    x, y = x[np.isfinite(x)], y[np.isfinite(y)]
+    if not len(x) or not len(y):
+        return False
+    tol = lattice.cell * 1e-9
+    return bool(x.min() < lattice.west - tol or x.max() > lattice.east + tol
+                or y.max() > lattice.north + tol or y.min() < lattice.south - tol)
+
+
 class CellSets(P.CellSets):
     """prism_summary.CellSets, with the cells of this module's ``feature_cells``."""
 
     def __init__(self, features, source, bilinear=False):
-        rows, cols, weights, counts, touched = [], [], [], [], []
+        rows, cols, weights, counts, touched, beyond = [], [], [], [], [], []
         for f in features:
             r, c, w, how = feature_cells(f, source, bilinear)
             rows.append(r)
@@ -753,10 +787,12 @@ class CellSets(P.CellSets):
             weights.append(w)
             counts.append(len(r))
             touched.append(how == "touched" and len(r) > 0)
+            beyond.append(len(r) > 0 and reaches_beyond(f, source.lattice))
         self.n = len(features)
         self.counts = np.array(counts, dtype="int64")
         self.ptr = np.concatenate([[0], np.cumsum(self.counts)]).astype("int64")
         self.touched = np.array(touched, dtype=bool)
+        self.beyond = np.array(beyond, dtype=bool)     # has cells, and reaches beyond the file's cells
         rows = np.concatenate(rows) if rows else np.zeros(0, dtype="int64")
         cols = np.concatenate(cols) if cols else np.zeros(0, dtype="int64")
         self.weight = np.concatenate(weights) if weights else np.zeros(0)
@@ -1009,10 +1045,11 @@ def _time_words(t, time_step):
 
 
 def plan_periods(times, time_step, summary, first_month=None, last_month=None, date_from=None, date_to=None,
-                 span=None):
+                 span=None, clock=None):
     """The periods that time steps standing for ``times`` make up, oldest first. A time step is used when the
     day it stands for lies from ``date_from`` to ``date_to``. Each period lists the time steps found for it
-    (their numbers in the file); ``Period.expected`` says how many it has when none is missing."""
+    (their numbers in the file); ``Period.expected`` says how many it has when none is missing. ``clock`` is
+    the name of the days' clock (UTC-7), for the label of the whole span of a file of hours."""
     why = summary_allowed(summary, time_step)
     if why:
         raise Era5SummaryError(why)
@@ -1033,8 +1070,16 @@ def plan_periods(times, time_step, summary, first_month=None, last_month=None, d
         first, last = span or (chosen[0][1], chosen[-1][1])
         end = step_end(last, time_step)
         label = "{} to {}".format(_time_words(first, time_step), _time_words(last, time_step))
-        p = P.Period((0, 0), label, first, end, last.year, count_steps(first, end, time_step), (0,), label, 1,
-                     "all", "_all", "all", "_all")
+        if clock and time_step == HOURLY:
+            label += " " + clock                 # the hours of the label are hours of the days' clock
+        # How many time steps the span has when none is missing is counted between the first and the last time
+        # step that THESE times have in the dates. An amount of a file of hours stands an hour before its
+        # stamp, so a limit of dates may cut one hour more or less of it than of the values of the moment;
+        # counted from the span of those, an amount "lacked 1 of its time steps" in a file without a gap, or a
+        # row had more time steps than it expected (independent review, 2026-12-25).
+        own_end = step_end(chosen[-1][1], time_step)
+        p = P.Period((0, 0), label, first, end, last.year, count_steps(chosen[0][1], own_end, time_step), (0,),
+                     label, 1, "all", "_all", "all", "_all")
         p.steps = [i for i, _t in chosen]
         return [p]
     found = {}
@@ -1118,6 +1163,35 @@ def whole_span(source, units, offset, date_from=None, date_to=None):
     return (min(days), max(days)) if days else None
 
 
+STEADY_ALONE = ("A steadiness is worked out over the hours of a period, and an hour on its own has none. With "
+                "each hour of the file as a row there is nothing to summarize for {}. Choose a way to summarize "
+                "whose periods are longer than one hour (each day, each month, ...), or choose another variable as "
+                "well.")
+
+
+def nothing_words(source, variables=None, date_from=None, date_to=None, summary=S_EACH, first_month=None,
+                  last_month=None, day_offset=None):
+    """Why a run has no period at all, in a sentence: the true cause, of three. (Until 2026-12-25 all three
+    read "The file holds no time step in the span of dates asked for": independent review.)"""
+    codes, dropped = codes_for(source, variables, summary)
+    if not codes and dropped:
+        return STEADY_ALONE.format(", ".join(dropped))
+    d0, d1 = _as_date(date_from), _as_date(date_to)
+    offset = source.clock_for(day_offset)[0]
+    in_dates = False
+    for ending in sorted(set(u.ending for u in plan_units(source, codes))) or [False]:
+        if any((d0 is None or t_.date() >= d0) and (d1 is None or t_.date() <= d1)
+               for t_ in source.times(ending, offset, summary)):
+            in_dates = True
+            break
+    m0, m1 = month_number(first_month), month_number(last_month)
+    if in_dates and summary == S_OWN and m0 and m1:
+        return ("The file holds time steps in the dates asked for, but none of them lies in the months of the "
+                "season, {} to {}. Choose months that the file holds, or another way to summarize.".format(
+                    MONTHS[m0 - 1], MONTHS[m1 - 1]))
+    return "The file holds no time step in the span of dates asked for."
+
+
 def codes_for(source, variables, summary):
     """(the codes of the variables a run summarizes, those left out). A steadiness this tool works out from a
     file's hours needs a period of more than one hour, so it is left out when each hour is a row of its own."""
@@ -1151,6 +1225,8 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
     cancelled = cancelled or (lambda: False)
 
     codes, dropped = codes_for(source, variables, summary)
+    if not codes and dropped:
+        raise Era5SummaryError(STEADY_ALONE.format(", ".join(dropped)))
     if dropped and variables:
         warn("{}: a steadiness is worked out over the hours of a period, and an hour on its own has none, so it was "
              "left out.".format(", ".join(dropped)))
@@ -1185,9 +1261,14 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
     plans, left_out, partial, meta = {}, {}, {}, {}
     span = whole_span(source, units, offset, date_from, date_to) if summary == S_ALL else None
     keep = keep_incomplete or summary == S_ALL
+    planned = {}                     # the periods are those of the times, which differ only by ``ending``
+    expected_of = {}                 # period -> the most time steps a variable expects of it
     for u in units:
-        periods = plan_periods(source.times(u.ending, offset, summary), ts, summary, first_month, last_month,
-                               date_from, date_to, span)
+        if u.ending not in planned:
+            planned[u.ending] = plan_periods(source.times(u.ending, offset, summary), ts, summary, first_month,
+                                             last_month, date_from, date_to, span,
+                                             clock_words(offset) if ts == HOURLY else None)
+        periods = planned[u.ending]
         for code in u.outputs:
             plans[code] = periods
             left_out[code] = [p.label for p in periods if p.steps and len(p.steps) < p.expected and not keep]
@@ -1197,13 +1278,14 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
         u.periods = [p for p in periods if p.steps and (keep or len(p.steps) >= p.expected)]
         for p in u.periods:
             meta.setdefault(p.key, p)
+            expected_of[p.key] = max(expected_of.get(p.key, 0), p.expected)
     if not meta:
         some = any(plans[c] for c in codes)
         raise Era5SummaryError(
             "No period of these dates has all its time steps, so there is nothing to summarize. {}".format(
                 "Check \"Keep periods that lack some of their time steps\" to summarize what is there, or choose a "
                 "way to summarize that the dates fill." if some else
-                "The file holds no time step in the span of dates asked for."))
+                nothing_words(source, variables, date_from, date_to, summary, first_month, last_month, day_offset)))
     keys = sorted(meta)
     rows = []
     if across_years:
@@ -1228,7 +1310,7 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
             if ts == HOURLY and summary == S_EACH:
                 r.end = p.start
                 r.hour = p.start.hour
-            r.year, r.expected, r.order = p.year, p.expected, p.order
+            r.year, r.expected, r.order = p.year, expected_of.get(k, p.expected), p.order
             r.token, r.short = p.token, p.short
             rows.append(r)
     K = len(rows)
@@ -1268,6 +1350,7 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
     done = [0]
     began = time.time()
     prelim_seen = {}
+    gaps = {}                        # code -> [(period, cells with a gap, True when no cell is left)]
     window = sets.window()
 
     def tick(code):
@@ -1305,12 +1388,14 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
             weight = 0.0
             first = True
             prelim = 0
+            held = np.zeros(ncells)                  # in how many of the period's time steps each cell has a value
             for i in p.steps:
                 if cancelled():
                     raise Cancelled()
                 vals = [next(s)[1] for s in streams] if streams is not None else None
                 w = source.step_weight(i)
                 if vals is not None:
+                    held += np.all([np.isfinite(x_) for x_ in vals], axis=0)
                     if u.kind == "scalar":
                         x = vals[0]
                         if u.role == R_SUM:
@@ -1340,6 +1425,16 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
                 done[0] += len(u.inputs)
                 if done[0] % 100 < len(u.inputs) or done[0] == total_steps:
                     tick(name)
+            # A cell that has a value in some of the period's time steps and none in others is left out of the
+            # whole period (its sum is not a number). The run SAYS so (gap_words): until 2026-12-25 a month with
+            # one empty day was written as empty, or a polygon's mean was of fewer cells, while N_Steps counted
+            # every day and no message said anything (independent review).
+            if streams is not None and len(p.steps):
+                part = (held > 0) & (held < len(p.steps))
+                if part.any():
+                    whole = int(np.sum(held >= len(p.steps)))
+                    for code in u.outputs:
+                        gaps.setdefault(code, []).append((p.label, int(part.sum()), whole == 0))
             # the period's value in each cell
             if u.kind == "scalar":
                 cell = [acc[0] / weight if (u.role == R_MEAN and weight) else acc[0]]
@@ -1429,6 +1524,7 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
     return {
         "codes": codes, "rows": rows, "values": values, "counts": counts, "want": want,
         "cells": sets.counts.copy(), "touched": sets.touched.copy(), "left_out": left_out,
+        "beyond": sets.beyond.copy(), "gaps": gaps,
         "partial": partial, "years_of": years_of,
         "no_steps": [c for c in codes if not plans[c]],
         "no_values": ~np.any([np.isfinite(values[c]["mean"]).any(axis=1) for c in codes], axis=0),
@@ -1440,6 +1536,7 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
         "steps_read": len(set(i for u in units for p in u.periods for i in p.steps)),
         "keep_incomplete": bool(keep_incomplete), "roles": roles, "keys": keys_for, "csd": csd_of,
         "offset": offset, "chosen_clock": chosen_clock, "prelim_known": source.prelim is not None,
+        "file_offset": getattr(source, "file_offset", None),
         "hourly_each": ts == HOURLY and summary == S_EACH and not across_years,
         "vars": {c: source.vars[c] for c in codes}, "dataset": source.dataset,
     }
@@ -1468,9 +1565,15 @@ def estimate(source, variables=None, date_from=None, date_to=None, summary=S_EAC
     offset, _chosen = source.clock_for(day_offset)
     keys, groups, steps, left = set(), set(), 0, 0
     span = whole_span(source, None, offset, date_from, date_to) if summary == S_ALL else None
+    planned = {}
     for u in plan_units(source, codes):
-        for p in plan_periods(source.times(u.ending, offset, summary), source.time_step, summary, first_month,
-                              last_month, date_from, date_to, span):
+        # The periods are those of the times, and the times of two variables differ only by ``ending``: they
+        # are planned once for each, not once for each variable (ten years of hours and 14 variables took 15
+        # seconds at every change in the dialog: independent review, 2026-12-25).
+        if u.ending not in planned:
+            planned[u.ending] = plan_periods(source.times(u.ending, offset, summary), source.time_step, summary,
+                                             first_month, last_month, date_from, date_to, span)
+        for p in planned[u.ending]:
             if p.steps and (keep_incomplete or summary == S_ALL or len(p.steps) >= p.expected):
                 keys.add(p.key)
                 groups.add((p.order, p.group))
@@ -1509,6 +1612,11 @@ def how_word(var, key="mean"):
 
 KEY_WORDS = {"min": "lowest cell", "max": "highest cell", "sd": "standard deviation of the cells",
              "ylo": "lowest year", "yhi": "highest year", "ysd": "standard deviation of the years"}
+# What a statistic's column is called when the name the help gives it (t2m_max) belongs to a variable of the
+# file: long enough to be clear, t2m_highest_cell (Jeff, 2026-12-25: "Yes, for dBASE. Otherwise you can make it
+# long enough to be clear"). A dBASE table, with its ten letters, keeps t2m_max_1.
+LONG_KEYS = {"min": "lowest_cell", "max": "highest_cell", "sd": "sd_of_cells", "csd": "circular_sd",
+             "ylo": "lowest_year", "yhi": "highest_year", "ysd": "sd_of_years"}
 
 
 def key_words(var, key, step_word="time steps"):
@@ -1519,11 +1627,17 @@ def key_words(var, key, step_word="time steps"):
     return KEY_WORDS.get(key, key)
 
 
-def alias(var, what=None, key="mean"):
-    """A column's alias: the variable, what number it is, and its units."""
+def alias(var, what=None, key="mean", across=False):
+    """A column's alias: the variable, what number it is, and its units. ``across``: the number is an average
+    across the years, which the alias then says (until 2026-12-25 a gust's read "highest (m/s)" for the mean of
+    the years' highest gusts: independent review)."""
     units = "degrees" if key in ("csd", "sd", "ysd") and var.role in DIRECTIONS else unit_short(var.units)
-    text = "{}, {} ({})".format(var.name, how_word(var), units)
+    text = "{}, {}{} ({})".format(var.name, how_word(var), ", averaged across the years" if across else "", units)
     return text if not what else "{}: {}".format(text, what)
+
+
+ACROSS_WORDS = (" Across the years: the number is worked out for the period of each year, and the years are then "
+                "averaged, cell by cell, before the cells of the feature are combined.")
 
 
 def stat_field(code, key, dbf=False):
@@ -1587,7 +1701,12 @@ def table_plan(result, layout=L_LONG, id_field=None, dbf=False):
             unit_text = "degrees"
         else:
             unit_text = unit_words(v.units)
-        return "{} ({}): {}. Units: {}.".format(v.name, code, value_words(result, code, key), unit_text)
+        return "{} ({}): {}. Units: {}.{}".format(
+            v.name, code, value_words(result, code, key), unit_text,
+            ACROSS_WORDS if across and key not in YEAR_KEYS else "")
+
+    def named(code, what, key):
+        return alias(var[code], what, key, across and key not in YEAR_KEYS)
 
     if layout == L_WIDE:
         names, cells = [], []
@@ -1600,7 +1719,7 @@ def table_plan(result, layout=L_LONG, id_field=None, dbf=False):
                     names.append(name)
                     what = r.label if key == "mean" else "{}, {}".format(
                         r.label, key_words(var[code], key, _csd_step_word(result, code)))
-                    fields.append([name, "DOUBLE", alias(var[code], what, key), "",
+                    fields.append([name, "DOUBLE", named(code, what, key), "",
                                    "{} Period: {}.".format(definition(code, key), r.label)])
                     cells.append((code, key, k))
         if dbf and any(len(n) > 10 for n in names):
@@ -1619,7 +1738,7 @@ def table_plan(result, layout=L_LONG, id_field=None, dbf=False):
         raise Era5SummaryError("\"{}\" is not one of the table formats. They are: {}.".format(
             layout, "; ".join(LAYOUTS)))
     hourly_each = result.get("hourly_each")
-    fields.append(["Period", "TEXT", "Period", 40, period_definition(result)])
+    fields.append(["Period", "TEXT", "Period", 50, period_definition(result)])
     if across:
         fields += [["Period_No", "LONG", "Order of the period within the year", "",
                     "The order of the period within the year (1 for January, or for DJF)."],
@@ -1640,10 +1759,18 @@ def table_plan(result, layout=L_LONG, id_field=None, dbf=False):
                            "time of day in its dates, so the hour is a column of its own in every table."])
         fields += [["Year", "LONG", "Year the period is named for", "", "The year the period is named for."],
                    ["N_Steps", "LONG", "Time steps summarized", "",
-                    "How many of the file's time steps ({}) were summarized.".format(
-                        {HOURLY: "hours", DAILY: "days", MONTHLY: "months"}[result["time_step"]])],
+                    "How many of the file's time steps ({}) fall in the period and were read for it: the most "
+                    "among the variables.{} A time step "
+                    "that is in the file counts here whether or not it holds a value: a time step with no value "
+                    "is what the file gives, not a missing time step. (A cell with no value in one of the "
+                    "period's time steps is left out of the period, and the run warns of it.)".format(
+                        {HOURLY: "hours", DAILY: "days", MONTHLY: "months"}[result["time_step"]],
+                        " In a file of hours an amount and a highest value belong to the hour that ends at the "
+                        "time stamp, so at the file's first or last hour, or at a limit of dates, such a variable "
+                        "may have one time step fewer or more than the others; the run's messages name a variable "
+                        "that has fewer than the period expects." if result["time_step"] == HOURLY else "")],
                    ["N_Expected", "LONG", "Time steps the period has when none is missing", "",
-                    "How many time steps the period has when none is missing."]]
+                    "How many time steps the period has when none is missing (the most among the variables)."]]
         if result.get("prelim_known"):
             fields.append(["N_Prelim", "LONG", "Time steps Copernicus marks as preliminary", "",
                            "How many of the time steps summarized hold values that Copernicus marks as preliminary "
@@ -1657,8 +1784,11 @@ def table_plan(result, layout=L_LONG, id_field=None, dbf=False):
         for key in keys_for[code]:
             name = stat_field(code, key, dbf)
             what = None if key == "mean" else key_words(var[code], key, _csd_step_word(result, code))
-            fields.append([name, "DOUBLE", alias(var[code], what, key), "", definition(code, key)])
+            fields.append([name, "DOUBLE", named(code, what, key), "", definition(code, key)])
             order.append((code, key))
+    # which columns are a STATISTIC of a variable (its lowest cell, its highest year, ...) and not the variable's
+    # own: write_table lets the variables' own columns take their names first (see there)
+    result["stat_columns"] = {len(fields) - len(order) + n: ck for n, ck in enumerate(order) if ck[1] != "mean"}
     counts = result["counts"]
 
     def make(i):
@@ -1696,6 +1826,9 @@ def period_definition(result):
         text += ": the same period of every year, averaged across the years"
     elif s == S_EACH and result["time_step"] == HOURLY:
         text += ": the file's hour, in UTC"
+    elif s == S_ALL and result["time_step"] == HOURLY:
+        text += (": the first and the last hour that the values of the moment have in the dates, on the days' "
+                 "clock {}".format(clock_words(result["offset"])))
     text += "."
     if s == S_SEASON:
         text += " " + SEASON_WORDS + ("" if result["across_years"] else " " + SEASON_YEAR)
@@ -1755,10 +1888,28 @@ def value_words(result, code, key):
     return what + ", then the weighted mean of the feature's cells"
 
 
+def months_exception(result):
+    """A sentence for a file of months that holds the day's highest or lowest air temperature and was made on
+    a days' clock other than UTC: the months of those two are months of that clock, as the file itself says in
+    their comments. "" otherwise. (Until 2026-12-25 the table's metadata and the messages said of every
+    variable that its months are months of UTC: independent review.)"""
+    off = result.get("file_offset")
+    if result["time_step"] != MONTHLY or not off:
+        return ""
+    codes = [c for c in result["codes"] if _extremes_of_days(result["vars"][c])]
+    if not codes:
+        return ""
+    n = abs(int(off))
+    return (" The exception: {} {} made of days of the clock {}, so {} months begin and end {} {} the months of "
+            "UTC.".format(" and ".join(codes), "is" if len(codes) == 1 else "are", clock_words(off),
+                          "its" if len(codes) == 1 else "their", "one hour" if n == 1 else "{} hours".format(n),
+                          "after" if off < 0 else "before"))
+
+
 def _clock_sentence(result):
     ts = result["time_step"]
     if ts == MONTHLY:
-        return "The months are months of UTC."
+        return "The months are months of UTC." + months_exception(result)
     if ts == DAILY:
         return "The days are those of the file, on its clock {}.".format(clock_words(result["offset"]))
     return "The days run from midnight to midnight of the clock {}.".format(clock_words(result["offset"]))
@@ -1785,11 +1936,66 @@ def too_wide(n_columns, dbf):
 # ---------------------------------------------------------------------------
 #  arcpy: the features, the table, the metadata
 # ---------------------------------------------------------------------------
-def read_features(layer, id_field=None, lattice=None):
+def to_the_files_side(features, lattice):
+    """Brings features to the longitudes that the file gives its cells; returns how many were moved.
+
+    ERA5 Climate Data writes a file across the 180th meridian with longitudes that run on past 180 (179.75,
+    180, 180.25), as Copernicus's own files do, and a file of the whole globe begins half a cell west of
+    180 W. Features come from ArcGIS between -180 and 180, so a feature at 178.8 W (-178.8) lies at 181.2 in
+    such a file, and without this it had no cell there. Each point by itself, and each path of a polyline or
+    ring of a polygon as a whole, is moved one whole turn (360 degrees) east or west when that puts more of
+    it over the file's cells. A path or ring is never bent: ArcGIS parts a shape at the meridian when it
+    takes the shape to WGS 84 (measured, Pro 3.8), so the pieces on each side move separately. Nothing is
+    moved for a file that lies between -180 and 180."""
+    if lattice is None or lattice.cols is None:
+        return 0
+    west, east = lattice.west, lattice.east
+    if west >= -180.0 and east <= 180.0:
+        return 0
+    moved = 0
+    for f in features:
+        parts, changed = [], False
+        for x, y in f.parts:
+            x = np.asarray(x, dtype="float64")
+            new = x
+            if len(x) == 0:
+                pass
+            elif f.kind == "point":
+                new = x.copy()
+                for turn in (360.0, -360.0):
+                    fits = ((new < west) | (new > east)) & (new + turn >= west) & (new + turn <= east)
+                    new[fits] += turn
+            else:
+                lo, hi = float(np.min(x)), float(np.max(x))
+
+                def over(turn):
+                    return min(hi + turn, east) - max(lo + turn, west)
+
+                turn = max((0.0, 360.0, -360.0), key=lambda k: (over(k), k == 0.0))
+                if turn:
+                    new = x + turn
+            if new is not x and not np.array_equal(new, x):
+                changed = True
+            parts.append((new, y))
+        if changed:
+            f.parts = parts
+            moved += 1
+    return moved
+
+
+NO_CS_WORDS = ("The features have no coordinate system. Their coordinates are within the range of degrees of "
+               "longitude and latitude, so they were taken as degrees on WGS 84. If they are not, the values of "
+               "this table are those of other places: define the layer's coordinate system (the Define Projection "
+               "tool) and run the tool again.")
+
+
+def read_features(layer, id_field=None, lattice=None, notes=None, cautions=None):
     """(features, kind, words): the layer's features (its selection and definition query are honored) as
     prism_summary.Feature objects in degrees on WGS 84, what they are, and a sentence for the messages. True
     curves become straight pieces a twentieth of a cell long, and long straight sides of projected shapes get
-    vertices so that they stay in place when the shape is unprojected (as prism_summary.read_features)."""
+    vertices so that they stay in place when the shape is unprojected (as prism_summary.read_features).
+    Features on the other side of the 180th meridian from the longitudes the file gives its cells are brought
+    to those longitudes (``to_the_files_side``); ``notes`` (a list) gets a sentence that says so."""
     import arcpy
     import clip_tools
     import wildlife_geom as _wg
@@ -1854,14 +2060,28 @@ def read_features(layer, id_field=None, lattice=None):
                 empty += 1
                 continue
             features.append(P.Feature(oid, ident, kind, parts))
+    past_180 = lattice is not None and lattice.cols is not None and (lattice.west < -180.0 or lattice.east > 180.0)
     if not known and features:
         x = np.concatenate([p[0] for f in features[:50] for p in f.parts])
         y = np.concatenate([p[1] for f in features[:50] for p in f.parts])
-        if not (np.all(np.abs(x) <= 180) and np.all(np.abs(y) <= 90)):
+        # (a file across the 180th meridian has longitudes up to 360, and features may be given so too)
+        if not (np.all(np.abs(x) <= (360 if past_180 else 180)) and np.all(np.abs(y) <= 90)):
             raise Era5SummaryError("The features have no coordinate system and their coordinates are not degrees "
                                    "of longitude and latitude. Define their coordinate system first.")
+        if cautions is not None:
+            cautions.append(NO_CS_WORDS)         # (until 2026-12-25 nothing was said: independent review)
     if not features:
         raise Era5SummaryError("The layer has no features to summarize.")
+    moved = to_the_files_side(features, lattice)
+    if moved and notes is not None:
+        notes.append(
+            "The file's longitudes run from {} to {}: {}. {} of the features {} on the other side of the 180th "
+            "meridian from those numbers (a feature at 178.8 W is at 181.2 in such a file), and {} matched to the "
+            "file's cells there.".format(
+                E._num(lattice.west + lattice.cell / 2.0), E._num(lattice.east - lattice.cell / 2.0),
+                "its cells lie across the 180th meridian" if lattice.east > 180.0 + lattice.cell
+                else "it goes round the whole globe, and its first cell lies across the 180th meridian",
+                n0(moved), "lies" if moved == 1 else "lie", "was" if moved == 1 else "were"))
     words = "{} {}{}".format(n0(len(features)), kind, "" if len(features) == 1 else "s")
     if empty:
         words += " ({} with no shape left out)".format(n0(empty))
@@ -1885,21 +2105,38 @@ def write_table(result, features, out_table, layout=L_LONG, layer=None, id_field
         idp = P._id_plan(layer, id_field, out_table, dbf) if (id_field and layer is not None) else None
     except P.PrismError as e:
         raise Era5SummaryError(str(e))
+    result["stat_columns"] = {}
     fields, make, lead = table_plan(result, layout, idp, dbf)
     why = too_wide(len(fields), dbf)
     if why:
         raise Era5SummaryError(why)
     planned = [f[0] for f in fields]
     mine = 1 if idp else None
+    # A VARIABLE'S OWN COLUMN KEEPS ITS NAME. A file that holds t2m and also t2m_max and t2m_min (the day's
+    # highest and lowest temperature) plans two columns named t2m_max when the highest cell is asked for: the
+    # highest cell of t2m, and the variable t2m_max. Named in the order planned, the statistic took the name and
+    # the variable became t2m_max_1, without a word, so that the column named t2m_max was NOT the day's highest
+    # temperature (independent review, 2026-12-25). The table's own columns and the variables' own take their
+    # names first, a statistic's column takes another, and the run says so (stat_renamed). The other name says
+    # what the column holds where the table allows the length (t2m_highest_cell, LONG_KEYS); a dBASE table gets
+    # t2m_max_1, and so does any table in which even the long name is taken.
+    stat = result.get("stat_columns") or {}
+    first = [j for j in range(len(fields)) if j != mine and j not in stat]
+    later = [j for j in range(len(fields)) if j != mine and j in stat]
     taken = set()
-    for i in [j for j in range(len(fields)) if j != mine] + ([mine] if idp else []):
+    for i in first + later + ([mine] if idp else []):
         f = fields[i]
         base, k = f[0], 0
+        if i in stat and not dbf and f[0].lower() in taken and stat[i][1] in LONG_KEYS:
+            base = f[0] = "{}_{}".format(stat[i][0], LONG_KEYS[stat[i][1]])
         while f[0].lower() in taken or f[0].lower() in ("objectid", "oid", "fid"):
             k += 1
             f[0] = "{}_{}".format(base[:8] if dbf else base, k)
         taken.add(f[0].lower())
-    result["column_names"] = {p: f[0] for j, (p, f) in enumerate(zip(planned, fields)) if j != mine}
+    result["stat_renamed"] = [(planned[j], fields[j][0], stat[j][0], stat[j][1]) for j in later
+                              if fields[j][0] != planned[j]]
+    # (the name planned -> the name written: where two columns were planned under one name, the variable's own)
+    result["column_names"] = {planned[j]: fields[j][0] for j in later + first}
     result["id_column"] = fields[1][0] if idp else None
     result["id_alias"] = (fields[1][2] or None) if idp else None
     result["id_renamed"] = (planned[1], fields[1][0]) if idp and planned[1] != fields[1][0] else None
@@ -2007,6 +2244,13 @@ def how_words(result, kind):
     if ts == HOURLY and summary == S_EACH and not result["across_years"]:
         out.append("Each row is one of the file's hours, named by its time stamp in UTC. An amount (precipitation, "
                    "say) and a highest value are those of the hour that ends at the stamp, as in the file.")
+    elif ts == HOURLY and summary == S_EACH:
+        # (until 2026-12-25 this case was given the sentences of the days' clock, which it does not use:
+        # independent review)
+        out.append("Each row is one hour of the year (March 1, 00:00 UTC, say), averaged across the years. The "
+                   "hours are the file's own, named by their time stamps in UTC, and no days' clock is used. An "
+                   "amount (precipitation, say) and a highest value are those of the hour that ends at the stamp, "
+                   "as in the file.")
     else:
         steps = {HOURLY: "hours", DAILY: "days", MONTHLY: "months"}[ts]
         parts = []
@@ -2037,7 +2281,7 @@ def how_words(result, kind):
             out.append("The days are the file's own, on its clock {}; months, seasons and years are made of those "
                        "days.".format(clock_words(result["offset"])))
         else:
-            out.append("The months are the file's own, months of UTC.")
+            out.append("The months are the file's own, months of UTC." + months_exception(result))
     if any(r == R_WIND_DIR or r == R_STEADY for r in roles.values()):
         out.append("A wind direction is never an average of degrees: it is the direction the mean eastward and "
                    "northward wind comes from, and the steadiness is the speed of the mean wind "
@@ -2289,8 +2533,13 @@ def _run(in_features, era5_data, out_table, id_field=None, variables=None, date_
                 other, "ocean waves" if not source.path.lower().endswith(E.WAVES_SUFFIX + ".nc") else
                 "other variables", "their own"))
         step(0, "Reading the features")
-        features, kind, words = read_features(in_features, id_field, source.lattice)
+        side_notes, cautions = [], []
+        features, kind, words = read_features(in_features, id_field, source.lattice, side_notes, cautions)
         say("Features: {}{}.".format(words, " of " + layer_name if layer_name else ""))
+        for note in side_notes:
+            say(note)
+        for note in cautions:
+            warn(note)
         if kind != "point" and point_method == PT_BILINEAR:
             point_method = PT_CELL
         stats = list(statistics or [])
@@ -2316,7 +2565,7 @@ def _run(in_features, era5_data, out_table, id_field=None, variables=None, date_
                 raise Era5SummaryError(why)
         result = summarize(source, features, variables, date_from, date_to, summary, first_month, last_month,
                            across_years, point_method, stats, keep_incomplete, day_offset, say, warn, step, cancelled)
-        if source.time_step == HOURLY and not (summary == S_EACH and not across_years):
+        if source.time_step == HOURLY and summary != S_EACH:
             say("The days' clock: {}{}.".format(
                 clock_words(result["offset"]), ", the local standard time of the file's middle longitude"
                 if result["chosen_clock"] else ""))
@@ -2363,13 +2612,24 @@ def _run(in_features, era5_data, out_table, id_field=None, variables=None, date_
                      "{}{}.{}".format(code, n0(len(ids)), _no_value_why(source, code),
                                       ", ".join(str(i) for i in ids[:8]), " ..." if len(ids) > 8 else "",
                                       _no_value_hint(kind, point_method)))
+        for line in gap_words(result):
+            warn(line)
         if outside:
             ids = [features[i].oid for i in range(n_feat) if result["no_values"][i]]
             warn("{} feature(s) have no values at all: they lie outside the file's cells, or on cells that hold no "
-                 "value{}: object ID(s) {}{}.{}".format(n0(outside), _no_value_why(source, None),
-                                                       ", ".join(str(i) for i in ids[:8]),
-                                                       " ..." if len(ids) > 8 else "",
-                                                       _no_value_hint(kind, point_method)))
+                 "value{}{}: object ID(s) {}{}.{}".format(
+                     n0(outside), _no_value_why(source, None),
+                     ", or on cells that lack a value in some time steps of every period (see the warning before "
+                     "this one)" if any((result.get("gaps") or {}).values()) else "",
+                     ", ".join(str(i) for i in ids[:8]), " ..." if len(ids) > 8 else "",
+                     # the hint is for a point on a cell without a value, not for one outside the file's cells
+                     # (independent review, 2026-12-25)
+                     _no_value_hint(kind, point_method) if any(
+                         result["no_values"][i] and not reaches_beyond(features[i], source.lattice)
+                         for i in range(n_feat)) else ""))
+        line = beyond_words(result, features)
+        if line:
+            warn(line)
         touched = int(np.sum(result["touched"] & ~result["no_values"]))
         if touched:
             say("{} polygon(s) hold no cell center and were summarized by the cells their boundaries cross.".format(
@@ -2390,6 +2650,8 @@ def _run(in_features, era5_data, out_table, id_field=None, variables=None, date_
         if result.get("id_renamed"):
             say("The field {} is named {} in the table, because the table has a column of its own named {}.".format(
                 result["id_renamed"][0], result["id_renamed"][1], result["id_renamed"][0]))
+        for line in stat_renamed_words(result):
+            warn(line)
         for line in how_words(result, kind):
             say(line)
         # (the count was that of the grids read, a variable at a time step, under the words "time step(s) of
@@ -2417,6 +2679,56 @@ def _run(in_features, era5_data, out_table, id_field=None, variables=None, date_
         return result
     finally:
         source.close()
+
+
+def stat_renamed_words(result):
+    """The warnings for statistics' columns that could not have the names the help gives them, because the file
+    holds a variable of that name."""
+    out = []
+    for planned, written, code, key in result.get("stat_renamed") or []:
+        v = result["vars"][code]
+        out.append("The column {0} holds the variable {0}, which the file has. The {1} of {2} ({3}) is in the "
+                   "column {4}.".format(planned, key_words(v, key, _csd_step_word(result, code)), code, v.name,
+                                        written))
+    return out
+
+
+def beyond_words(result, features):
+    """The warning for features that lie partly beyond the file's cells, or None."""
+    beyond = result.get("beyond")
+    if beyond is None:
+        return None
+    ids = [features[i].oid for i in range(len(features)) if beyond[i] and not result["no_values"][i]]
+    if not ids:
+        return None
+    return ("{} feature(s) reach beyond the area that the file's cells cover, and are summarized from the part of "
+            "them that the file covers: object ID(s) {}{}. Their values are not those of the whole features. Download "
+            "a file that covers them to have those.".format(
+                n0(len(ids)), ", ".join(str(i) for i in ids[:8]), " ..." if len(ids) > 8 else ""))
+
+
+def gap_words(result):
+    """The warnings for cells that have a value in some time steps of a period and none in others."""
+    out = []
+    for code in result["codes"]:
+        gaps = (result.get("gaps") or {}).get(code) or []
+        if not gaps:
+            continue
+        empty = [g[0] for g in gaps if g[2]]
+        text = ("{}: in {} period(s) some of the cells have a value in some time steps and none in others. A cell "
+                "is left out of a period when it lacks a value in any of the period's time steps, so in those "
+                "periods a feature is summarized from the cells that are left, and has no value when none is "
+                "left: {}{}.".format(code, n0(len(gaps)), ", ".join(g[0] for g in gaps[:6]),
+                                     " ..." if len(gaps) > 6 else ""))
+        if empty:
+            text += " In {} of them no cell is left, so every feature is empty: {}{}.".format(
+                n0(len(empty)), ", ".join(empty[:6]), " ..." if len(empty) > 6 else "")
+        # (Jeff, 2026-12-25: an empty time step is what ERA5 gave, and is never counted as a lacking one)
+        text += (" These time steps are in the file and hold no value there, so they are not missing time steps: "
+                 "N_Steps counts them, and \"Keep periods that lack some of their time steps\" does not apply to "
+                 "them. A table with a row for each time step shows which ones are empty.")
+        out.append(text)
+    return out
 
 
 def _no_value_why(source, code):

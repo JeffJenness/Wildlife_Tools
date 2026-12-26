@@ -172,10 +172,15 @@ namespace WildlifeTools.OnlineData.Gbif
                     try
                     {
                         // straighten true curves, and add vertices along long straight
-                        // edges so they stay in place when the shape is unprojected
+                        // edges so they stay in place when the shape is unprojected.
+                        // EVERY projected shape, whatever its number of vertices: until
+                        // 2026-12-25 one with 400 vertices or more was left as it was, and a
+                        // polygon 400 km wide with 603 vertices and one straight north side
+                        // lost a strip along that side (independent review; the tool's own
+                        // code, gbif_occurrences._to_wgs84, was corrected the same day).
                         Envelope e = p.Extent;
                         double step = Math.Max(e.Width, e.Height) / 200.0;
-                        if (step > 0 && (p.HasCurves || (sr != null && !sr.IsGeographic && p.PointCount < 400)))
+                        if (step > 0 && (p.HasCurves || (sr != null && !sr.IsGeographic)))
                         {
                             p = (Polygon)GeometryEngine.Instance.DensifyByLength(p, step);
                         }

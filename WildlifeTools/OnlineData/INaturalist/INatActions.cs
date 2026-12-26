@@ -78,6 +78,113 @@ namespace WildlifeTools.OnlineData.INaturalist
                     Math.Min(180, pts.Max(p => p.Lon)), Math.Min(90, pts.Max(p => p.Lat)));
         }
 
+        /// <summary>The rectangles to ask iNaturalist for in place of a
+        /// study area: one around all of it, or two, one on each side of
+        /// 180 degrees of longitude, when the study area lies across it
+        /// (as boxes_for in inaturalist_observations.py: one rectangle
+        /// around such a study area is the whole band of latitude round
+        /// the world). Null when there are no polygons.</summary>
+        internal static List<(double West, double South, double East, double North)> BoxesOf(
+            List<List<List<(double Lon, double Lat)>>> polys)
+        {
+            var spans = new List<(double West, double South, double East, double North)>();
+            foreach (List<List<(double Lon, double Lat)>> p in polys ?? new List<List<List<(double Lon, double Lat)>>>())
+            {
+                if (p.Count == 0 || p[0].Count == 0)
+                {
+                    continue;
+                }
+                spans.Add((Math.Max(-180, p[0].Min(v => v.Lon)), Math.Max(-90, p[0].Min(v => v.Lat)),
+                           Math.Min(180, p[0].Max(v => v.Lon)), Math.Min(90, p[0].Max(v => v.Lat))));
+            }
+            if (spans.Count == 0)
+            {
+                return null;
+            }
+            // the stretches of longitude that hold some of the study area
+            var arcs = new List<(double West, double East)>();
+            foreach ((double West, double South, double East, double North) s in spans.OrderBy(b => b.West).ThenBy(b => b.East))
+            {
+                if (arcs.Count > 0 && s.West <= arcs[arcs.Count - 1].East)
+                {
+                    arcs[arcs.Count - 1] = (arcs[arcs.Count - 1].West, Math.Max(arcs[arcs.Count - 1].East, s.East));
+                }
+                else
+                {
+                    arcs.Add((s.West, s.East));
+                }
+            }
+            // the empty stretch that holds 180 degrees, and the widest empty stretch elsewhere
+            double across = arcs[0].West + 360.0 - arcs[arcs.Count - 1].East;
+            double widest = -1, gapWest = 0, gapEast = 0;
+            for (int i = 0; i + 1 < arcs.Count; i++)
+            {
+                if (arcs[i + 1].West - arcs[i].East > widest)
+                {
+                    widest = arcs[i + 1].West - arcs[i].East;
+                    gapWest = arcs[i].East;
+                    gapEast = arcs[i + 1].West;
+                }
+            }
+            if (widest <= across)
+            {
+                return new List<(double West, double South, double East, double North)> { Around(spans) };
+            }
+            return new List<(double West, double South, double East, double North)>
+            {
+                Around(spans.Where(b => b.West >= gapEast).ToList()),
+                Around(spans.Where(b => b.East <= gapWest).ToList()),
+            };
+        }
+
+        /// <summary>The rectangle around rectangles.</summary>
+        internal static (double West, double South, double East, double North) Around(
+            List<(double West, double South, double East, double North)> boxes) =>
+            (boxes.Min(b => b.West), boxes.Min(b => b.South), boxes.Max(b => b.East), boxes.Max(b => b.North));
+
+        /// <summary>True when the polygons fill the rectangles around them.
+        /// A rectangle of longitude and latitude does; the extent of a map
+        /// in a projected coordinate system does not (its sides lean and
+        /// curve), and neither does a polygon layer as a rule.</summary>
+        internal static bool Fills(List<List<List<(double Lon, double Lat)>>> polys,
+            List<(double West, double South, double East, double North)> boxes)
+        {
+            double inside = 0;
+            foreach (List<List<(double Lon, double Lat)>> p in polys)
+            {
+                if (p.Count == 0)
+                {
+                    continue;
+                }
+                List<(double Lon, double Lat)> ring = p[0];
+                double twice = 0;
+                for (int i = 0; i < ring.Count; i++)
+                {
+                    (double Lon, double Lat) here = ring[i];
+                    (double Lon, double Lat) next = ring[(i + 1) % ring.Count];   // (the rings are not closed)
+                    twice += here.Lon * next.Lat - next.Lon * here.Lat;
+                }
+                inside += Math.Abs(twice) / 2.0;
+            }
+            double around = boxes.Sum(b => (b.East - b.West) * (b.North - b.South));
+            return !(around > 0 && inside < around * (1.0 - 1e-6));
+        }
+
+        /// <summary>The rectangles around a study area (see BoxesOf) and
+        /// whether the study area fills them; null when it has no
+        /// polygons.</summary>
+        internal static async Task<(List<(double West, double South, double East, double North)> Boxes, bool Filled)?>
+            AreaRectanglesAsync(GbifActions.AreaChoice choice)
+        {
+            List<List<List<(double Lon, double Lat)>>> polys = await GbifActions.AreaPolygonsAsync(choice);
+            List<(double West, double South, double East, double North)> boxes = BoxesOf(polys);
+            if (boxes == null)
+            {
+                return null;
+            }
+            return (boxes, Fills(polys, boxes));
+        }
+
         internal static Task<string> DefaultOutputPathAsync(string baseName) =>
             GbifActions.DefaultOutputPathAsync(baseName);
 

@@ -1137,6 +1137,28 @@ internal static class Program
             keyNote3 == null ? "the build has no such line: build again" : keyNote3.Text);
         reader.SetValue(null, (Func<(int, string)>)(() => (1, StandInKey)));
 
+        // ---- a typed rectangle may lie across the 180th meridian (25 December 2026)
+        MethodInfo rectangle = panelType.GetMethod("RectangleProblem", Any);
+        if (rectangle == null)
+        {
+            Check("a typed rectangle: the rule can be asked", false, "the build has no RectangleProblem: build again");
+        }
+        else
+        {
+            string Wrong(double w, double s, double e, double n) => (string)rectangle.Invoke(null, new object[] { w, s, e, n });
+            Check("a typed rectangle between -180 and 180 is taken, as before", Wrong(-112.5, 35, -111, 36.5) == null);
+            Check("a typed rectangle across the 180th meridian is taken: 170 to 190, -190 to -170, and one wider than "
+                + "half the globe (100 to 300)", Wrong(170, -20, 190, -10) == null && Wrong(-190, -20, -170, -10) == null
+                && Wrong(100, 10, 300, 20) == null && Wrong(-180, -90, 180, 90) == null);
+            Check("a typed rectangle that cannot be is refused, and told how one across the meridian is typed",
+                new[] { Wrong(10, 0, 5, 1), Wrong(170, 0, -170, 1), Wrong(-200, 0, 170, 1), Wrong(0, 0, 361, 1),
+                        Wrong(0, 5, 10, 1), Wrong(0, 0, 10, 91) }
+                    .All(p => p != null && p.Contains("west 170 and east 190") && p.Contains("tab 1")));
+        }
+        Check("the east box says how a rectangle across the 180th meridian is typed",
+            ((Named<TextBox>("EastBox").ToolTip as string) ?? "").Contains("east edge past 180"),
+            Named<TextBox>("EastBox").ToolTip as string);
+
         // ---- the question before files are replaced
         MethodInfo replace = panelType.GetMethod("ReplaceQuestion", Any);
         string there = Path.Combine(Path.GetTempPath(), "era5_window_replace_" + Guid.NewGuid().ToString("N"));
@@ -1154,11 +1176,16 @@ internal static class Program
             Check("... and is not asked about where the run writes no second file", Question(main, null) == null);
             File.WriteAllText(main, "x");
             q = Question(main, second) ?? "";
+            // (25 December 2026: the tool replaces the file only when the new one is complete; ArcGIS no longer
+            // removes it when the run starts)
             Check("both exist: both are named, each with what happens to it",
-                q.Contains(main) && q.Contains(second) && q.Contains("ArcGIS removes it when the run starts")
+                q.Contains(main) && q.Contains(second) && q.Contains("It is replaced when the new file is complete")
+                && !q.Contains("ArcGIS removes it") && !q.Contains("the file is gone")
                 && q.Contains("The file of the ocean waves exists too") && q.EndsWith("Replace them?", StringComparison.Ordinal), q);
             q = Question(main, null) ?? "";
-            Check("only the output file exists: the question as it was", q.Contains(main) && q.Contains("ArcGIS removes it when the run starts")
+            Check("only the output file exists: it is replaced when the new file is complete, and a run that fails "
+                + "leaves it", q.Contains(main) && q.Contains("It is replaced when the new file is complete")
+                && q.Contains("leaves it as it is") && q.Contains("Layers of the project that show it")
                 && !q.Contains("waves") && q.EndsWith("Replace it?", StringComparison.Ordinal), q);
         }
         finally

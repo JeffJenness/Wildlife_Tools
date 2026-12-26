@@ -143,12 +143,15 @@ class FakeService(object):
     """Stands in for PRISM's web service."""
     pause = 0.0
 
-    def __init__(self, not_issued=(), releases=None, kind="an81/r1812"):
+    def __init__(self, not_issued=(), releases=None, kind="an81/r1812", listings=None, silent=False):
         self.not_issued = set(not_issued)        # (code, token)
         self.releases = releases or {}           # (code, token) -> date
         self.kind = kind
+        self.listings = listings or {}           # (set code, code, year) -> {file name: date}; absent = unreadable
+        self.silent = silent                     # the release-date service does not answer
         self.fetched = []
         self.asked_releases = []
+        self.asked_listings = []
 
     def fetch(self, set_code, resolution, code, token, dest, cancelled=None):
         if (code, token) in self.not_issued:
@@ -158,7 +161,15 @@ class FakeService(object):
 
     def release_dates(self, resolution, code, token0, token1, cancelled=None):
         self.asked_releases.append((code, token0, token1))
+        if self.silent:
+            # None is what the engine's own service gives when PRISM does not answer. (The engine of before
+            # 2026-12-25 was given {}, and could not tell the two apart.)
+            return None if hasattr(P, "listing_dates") else {}
         return {t: d for (c, t), d in self.releases.items() if c == code and token0 <= t <= token1}
+
+    def folder_dates(self, set_code, resolution, code, year, cancelled=None):
+        self.asked_listings.append((set_code, code, year))
+        return self.listings.get((set_code, code, year))
 
 
 class Log(object):
@@ -502,6 +513,20 @@ check("not kept: and both are said", len(n4c) == 1 and n4c[0].startswith(
     and "Windows File Explorer" in n4c[0], n4c)
 check("not kept: one grid is said in the singular", P.not_kept_notes({"deleted": 1, "reused": 0, "refreshed": 0}) == [
     "The one grid this run downloaded was deleted when its cells had been read."])
+# (independent review, 2026-12-25: every empty folder under the folder given was removed, the user's own included)
+mine4 = [os.path.join(store4, "Empty_top"), os.path.join(store4, "My_Project", "empty_for_later"),
+         os.path.join(store4, "an_800m", "tmean")]
+for d_ in mine4:
+    os.makedirs(d_)
+P.build(out4b, BOX, year_from=2001, year_to=2002, service=FakeService(), keep_downloads=False, **dict(kw4, **Log().kw()))
+check("not kept: the user's own empty folders under the folder given are still there after the run",
+      all(os.path.isdir(d_) for d_ in mine4), [d_ for d_ in mine4 if not os.path.isdir(d_)])
+ppt_dir = os.path.dirname(P.kept_path(store4, "an", P.RES_4KM, "ppt", "2001"))
+P.build(out4b, BOX, year_from=2001, year_to=2001, service=FakeService(), keep_downloads=False,
+        **dict(kw4, variables=["ppt"], **Log().kw()))
+check("not kept: the folder the run made for a variable is removed with its grids; the folders that were there stay",
+      not os.path.exists(ppt_dir) and sorted(os.listdir(tmax_dir)) == saved and all(os.path.isdir(d_) for d_ in mine4),
+      (os.path.exists(ppt_dir), os.listdir(store4)))
 
 
 # A kept grid that somebody deletes after the run was planned and before the run reaches it.
@@ -751,6 +776,10 @@ check("folder: the run warns, names both folders and uses the default",
               and "drive that is not connected" in s for s in lG.warned), lG.warned)
 check("folder: the folder that was not found is still the one remembered",
       P.same_folder(P.remembered_folder(), gone) and not os.path.exists(gone))
+# (independent review, 2026-12-25: the default folder, there by now, was offered to the dialog in place of the
+# folder that could not be found; the run then took it as given and remembered it instead)
+check("folder: while the remembered folder cannot be found, the dialog is offered nothing, though the default folder is there",
+      os.path.isdir(TEST_DEFAULT) and P.folder_to_offer() is None, P.folder_to_offer())
 os.makedirs(gone)
 check("folder: and is used again when it comes back", P.choose_folder(None) == (os.path.normpath(gone), "remembered", None))
 
@@ -816,7 +845,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         served["hits"] += 1
         served["agent"] = self.headers.get("User-Agent")
-        if "releaseDate" in self.path:
+        if "releaseDate" in self.path and "/tmean/" in self.path:
+            body = b'{"error": "no such thing"}'
+        elif "releaseDate" in self.path and "/tmin/" in self.path:
+            body = b"null"
+        elif "releaseDate" in self.path and "/tmax/" in self.path:
+            body = b"[]"
+        elif "releaseDate" in self.path and "/tdmean/" in self.path:
+            body = b'[["1990-01-01", "2024-12-18"], 5, "x", {"a": 1}, ["no day", "at all"], ["1990-02-01", "2024-12-19"]]'
+        elif "releaseDate" in self.path:
             body = (b'[["1990-01-01", "2024-12-18", "ppt", "7", "u"], ["1990-02-01", "2024-12-19", "ppt", "7", "u"]]'
                     if "199002" in self.path else b'["1990-01-01", "2024-12-18", "ppt", "7", "u"]'
                     if "199001" in self.path else b"There are no release dates for Annual datasets.")
@@ -913,7 +950,24 @@ try:
     d = s.release_dates(P.RES_4KM, "ppt", "199001", "199002")
     check("release dates: a range", d == {"199001": datetime.date(2024, 12, 18), "199002": datetime.date(2024, 12, 19)}, d)
     check("release dates: one grid", s.release_dates(P.RES_4KM, "ppt", "199001", "199001") == {"199001": datetime.date(2024, 12, 18)})
-    check("release dates: no answer is no dates", s.release_dates(P.RES_4KM, "ppt", "1990", "1990") == {})
+    # Until 2026-12-25 an answer that could not be read gave "no dates", so young kept grids were used without a
+    # word, and an answer that was JSON but no list ended the run with a program error (independent review).
+    def _rel(code, token0, token1):
+        try:
+            return s.release_dates(P.RES_4KM, code, token0, token1)
+        except Exception as e:                                   # noqa: BLE001
+            return "%s: %s" % (type(e).__name__, e)
+
+    check("release dates: an answer that is not dates is told from an answer with no dates (None, not {})",
+          _rel("ppt", "1990", "1990") is None, _rel("ppt", "1990", "1990"))
+    check("release dates: an error object, and null, are no answer (and no program error)",
+          _rel("tmean", "199001", "199002") is None and _rel("tmin", "199001", "199002") is None,
+          (_rel("tmean", "199001", "199002"), _rel("tmin", "199001", "199002")))
+    check("release dates: an empty list is an answer with no dates", _rel("tmax", "199001", "199002") == {},
+          _rel("tmax", "199001", "199002"))
+    check("release dates: rows that are not dates are passed over",
+          _rel("tdmean", "199001", "199002") == {"199001": datetime.date(2024, 12, 18), "199002": datetime.date(2024, 12, 19)},
+          _rel("tdmean", "199001", "199002"))
 finally:
     P.SERVICE = real_service
     server.shutdown()
@@ -1090,6 +1144,24 @@ raises("study area: an empty layer", P.PrismError, lambda: P.study_area_box(
     layer=arcpy.management.CreateFeatureclass(gdb, "none", "POLYGON", spatial_reference=utm).getOutput(0)), "no features")
 raises("study area: none given", P.PrismError, lambda: P.study_area_box())
 
+# ---- a projected study area of many vertices with one long straight side (independent review, 2026-12-25) ----------
+# 400 km wide in UTM zone 12, 604 vertices, 600 of them along the south side: the straight north side bows north
+# when it is unprojected. Shapes of 400 vertices or more were not given vertices along their sides before.
+utm12_ = arcpy.SpatialReference(26912)
+many_ = arcpy.Polygon(arcpy.Array([arcpy.Point(300000, 4000000), arcpy.Point(700000, 4000000)]
+                                  + [arcpy.Point(700000 - 400000.0 * i_ / 600, 3960000) for i_ in range(601)]), utm12_)
+mid_ = arcpy.PointGeometry(arcpy.Point(500000, 4000000), utm12_).projectAs(arcpy.SpatialReference(4326)).firstPoint
+end_ = arcpy.PointGeometry(arcpy.Point(300000, 4000000), utm12_).projectAs(arcpy.SpatialReference(4326)).firstPoint
+many_gdb_ = arcpy.management.CreateFileGDB(work, "many_vertices.gdb")[0]
+many_fc_ = arcpy.management.CreateFeatureclass(many_gdb_, "many", "POLYGON", spatial_reference=utm12_)[0]
+with arcpy.da.InsertCursor(many_fc_, ["SHAPE@"]) as cur_:
+    cur_.insertRow([many_])
+box_ = P.study_area_box(layer=many_fc_)
+check("study area: a projected polygon of 604 vertices with a straight side 400 km long: the rectangle reaches the "
+      "latitude of the side's middle, which lies %.4f degrees north of its ends" % (mid_.Y - end_.Y),
+      mid_.Y - end_.Y > 0.005 and box_[3] >= mid_.Y - 1e-4, (box_, mid_.Y, end_.Y))
+
+
 
 class Messages(object):
     def __init__(self):
@@ -1188,6 +1260,739 @@ check("a download cut off once and whole the second time: the whole file is kept
       _asked2 == 2 and _size2 == len(_whole) and open(_dest2, "rb").read() == _whole, (_asked2, _size2))
 check("a download sent in pieces with no length promised, and cut off: an error, and nothing kept",
       isinstance(_got3, P.PrismError) and not os.path.isfile(_dest3), repr(_got3))
+
+# =================================================================================================================
+#  Decision 2 of 25 December 2026: kept annual grids, and grids of the Long-term networks dataset, are checked
+#  against the listing of PRISM's own folder. Until then they were never looked at again, while the run said
+#  "run the tool again later to bring them up to date" (independent review).
+# =================================================================================================================
+def stamp(path, y, m, d):
+    ts = time.mktime(datetime.datetime(y, m, d, 12).timetuple())
+    os.utime(path, (ts, ts))
+
+
+def prov(path):
+    d_ = netCDF4.Dataset(path)
+    try:
+        return [int(x) for x in d_.variables["provisional"][:]]
+    finally:
+        d_.close()
+
+
+def annual_case(name, fetched_on, listings=None, today=TODAY, years=(2025, 2025), code="tmax", **more):
+    """One run for annual grids with the grid of 2025 already in the folder, fetched on ``fetched_on``."""
+    folder_ = os.path.join(work, name)
+    out_ = os.path.join(folder_, "annual.nc")
+    store_ = os.path.join(folder_, "PRISM_downloads")
+    kept_ = P.kept_path(store_, "an", P.RES_4KM, code, "2025")
+    write_zip(kept_, P.RES_4KM, code, "2025")
+    stamp(kept_, *fetched_on)
+    svc_ = FakeService(listings=listings)
+    log_ = Log()
+    r_ = build_beside(out_, BOX, variables=[code], time_step=P.STEP_ANNUAL, year_from=years[0], year_to=years[1],
+                      service=svc_, **dict(log_.kw(), today=today, **more))
+    return r_, svc_, log_, out_, kept_
+
+
+LISTED = "prism_tmax_us_25m_2025.zip"
+# the listing's own form, three rows as PRISM's web server wrote them on 25 December 2026 (names and days only matter)
+PAGE = """<h1>Index of /time_series/us/an/4km/ppt/monthly/2025</h1>
+  <table>
+   <tr><th valign="top"><img src="/icons/blank.gif" alt="[ICO]"></th><th><a href="?C=N;O=D">Name</a></th><th><a href="?C=M;O=A">Last modified</a></th><th><a href="?C=S;O=A">Size</a></th><th><a href="?C=D;O=A">Description</a></th></tr>
+<tr><td valign="top"><img src="/icons/back.gif" alt="[PARENTDIR]"></td><td><a href="/time_series/us/an/4km/ppt/monthly/">Parent Directory</a></td><td>&nbsp;</td><td align="right">  - </td><td>&nbsp;</td></tr>
+<tr><td valign="top"><img src="/icons/compressed.gif" alt="[   ]"></td><td><a href="prism_ppt_us_25m_2025.zip">prism_ppt_us_25m_2025.zip</a></td><td align="right">2026-02-06 12:36  </td><td align="right">2.6M</td><td>&nbsp;</td></tr>
+<tr><td valign="top"><img src="/icons/compressed.gif" alt="[   ]"></td><td><a href="prism_ppt_us_25m_202501.zip">prism_ppt_us_25m_202501.zip</a></td><td align="right">2025-09-18 04:10  </td><td align="right">3.0M</td><td>&nbsp;</td></tr>
+</table>"""
+_listing_dates = getattr(P, "listing_dates", lambda text: None)
+check("folder listing: each file's name and the day beside it",
+      _listing_dates(PAGE) == {"prism_ppt_us_25m_2025.zip": datetime.date(2026, 2, 6),
+                               "prism_ppt_us_25m_202501.zip": datetime.date(2025, 9, 18)}, _listing_dates(PAGE))
+check("folder listing: the older form of a day is read too, and the name is given in lower case",
+      _listing_dates('<a href="PRISM_ppt_us_25m_2025.zip">PRISM_ppt_us_25m_2025.zip</a>     06-Feb-2026 12:36  2.6M')
+      == {"prism_ppt_us_25m_2025.zip": datetime.date(2026, 2, 6)})
+check("folder listing: a page that lists nothing, and a day that is no day, give nothing",
+      _listing_dates("<html>Service unavailable</html>") == {}
+      and _listing_dates('<a href="a.zip">a.zip</a></td><td>2026-02-31 12:00</td>') == {})
+
+# -- PRISM wrote the file after the kept one was fetched: fetched again
+r_a, svc_a, log_a, out_a, kept_a = annual_case("an_later", (2026, 2, 10),
+                                               {("an", "tmax", 2025): {LISTED: datetime.date(2026, 3, 1)}})
+check("annual, reissued since: PRISM's folder is read once, for the one variable and year in doubt",
+      svc_a.asked_listings == [("an", "tmax", 2025)] and svc_a.asked_releases == [], (svc_a.asked_listings, svc_a.asked_releases))
+check("annual, reissued since: the grid is fetched again, and the run says so",
+      [f[3] for f in svc_a.fetched] == ["2025"] and r_a["refreshed"] == 1
+      and any("PRISM has reissued it since" in s for s in log_a.said), (svc_a.fetched, log_a.said))
+check("annual, reissued since: the time step is no longer marked provisional, and nothing warns",
+      prov(out_a) == [0] and not any("six months" in s for s in log_a.warned), (prov(out_a), log_a.warned))
+
+# -- written on the very day the kept one was fetched: which came first cannot be told, so it is fetched again
+r_b, svc_b, log_b, out_b, kept_b = annual_case("an_same_day", (2026, 2, 6),
+                                               {("an", "tmax", 2025): {LISTED: datetime.date(2026, 2, 6)}})
+check("annual, written the day it was fetched: fetched again", [f[3] for f in svc_b.fetched] == ["2025"]
+      and r_b["refreshed"] == 1, svc_b.fetched)
+
+# -- PRISM has not touched it since, and its six months are over: these are PRISM's last values
+r_c, svc_c, log_c, out_c, kept_c = annual_case("an_settled", (2026, 2, 10),
+                                               {("an", "tmax", 2025): {LISTED: datetime.date(2026, 2, 6)}})
+check("annual, not reissued and six months over: nothing is fetched", svc_c.fetched == [] and r_c["reused"] == 1, svc_c.fetched)
+check("annual, not reissued and six months over: the time step is not marked provisional and the run does not "
+      "say to run the tool again",
+      prov(out_c) == [0] and r_c["provisional"] == 0 and r_c.get("settled") == 1
+      and not any("six months" in s for s in log_c.warned), (prov(out_c), r_c["provisional"], log_c.warned))
+check("annual, not reissued and six months over: the kept file is as it was (its day too)",
+      datetime.date.fromtimestamp(os.path.getmtime(kept_c)) == datetime.date(2026, 2, 10))
+
+# -- not reissued yet, and the six months are not over: kept, and still marked
+r_d, svc_d, log_d, out_d, kept_d = annual_case("an_young", (2026, 2, 10),
+                                               {("an", "tmax", 2025): {LISTED: datetime.date(2026, 2, 6)}},
+                                               today=datetime.date(2026, 5, 1))
+check("annual, not reissued and still young: nothing is fetched, the time step stays marked, and the run says to "
+      "run again later", svc_d.fetched == [] and prov(out_d) == [1]
+      and any("Run the tool again later" in s and "asks PRISM whether each has been reissued" in s for s in log_d.warned),
+      (svc_d.fetched, prov(out_d), log_d.warned))
+
+# -- the folder cannot be read, and the six months are over: fetched once more, and never again
+r_e, svc_e, log_e, out_e, kept_e = annual_case("an_unread_over", (2026, 2, 10), None)
+check("annual, folder unreadable and six months over: the grid is fetched once more",
+      [f[3] for f in svc_e.fetched] == ["2025"] and r_e.get("once_more") == 1 and r_e["refreshed"] == 0,
+      (svc_e.fetched, r_e.get("once_more"), r_e["refreshed"]))
+check("annual, folder unreadable and six months over: the run says why, and names what could not be read",
+      any("fetched once more" in s and "could not be read" in s and "tmax of 2025" in s for s in log_e.said), log_e.said)
+check("annual, folder unreadable and six months over: no time step is marked", prov(out_e) == [0], prov(out_e))
+svc_e2, log_e2 = FakeService(), Log()
+r_e2 = build_beside(out_e, BOX, variables=["tmax"], time_step=P.STEP_ANNUAL, year_from=2025, year_to=2025,
+                    service=svc_e2, **log_e2.kw())
+check("annual, fetched once more: the next run asks PRISM for nothing at all",
+      svc_e2.fetched == [] and svc_e2.asked_listings == [] and svc_e2.asked_releases == [],
+      (svc_e2.fetched, svc_e2.asked_listings))
+
+# -- the folder cannot be read, and the six months are not over: kept, with a warning
+r_f, svc_f, log_f, out_f, kept_f = annual_case("an_unread_young", (2026, 2, 10), None, today=datetime.date(2026, 5, 1))
+check("annual, folder unreadable and still young: nothing is fetched, and the run warns that it could not check",
+      svc_f.fetched == [] and r_f.get("unchecked") == 1
+      and any("could not be checked for a newer issue" in s and "PRISM's folder of grids" in s and "tmax of 2025" in s
+              for s in log_f.warned), (svc_f.fetched, log_f.warned))
+check("annual, folder unreadable and still young: the time step stays marked", prov(out_f) == [1], prov(out_f))
+
+# -- the listing does not name the file (PRISM renamed it, say): the same as a folder that cannot be read
+r_g, svc_g, log_g, out_g, kept_g = annual_case("an_unlisted", (2026, 2, 10),
+                                               {("an", "tmax", 2025): {"something_else.zip": datetime.date(2026, 9, 1)}})
+check("annual, the file is not in the listing: fetched once more", [f[3] for f in svc_g.fetched] == ["2025"]
+      and r_g.get("once_more") == 1, svc_g.fetched)
+
+# -- a page only for a year with a grid in doubt
+folder_h = os.path.join(work, "an_years")
+store_h = os.path.join(folder_h, "PRISM_downloads")
+for year_, when_ in ((2023, (2026, 2, 10)), (2024, (2026, 2, 10)), (2025, (2026, 2, 10))):
+    write_zip(P.kept_path(store_h, "an", P.RES_4KM, "ppt", str(year_)), P.RES_4KM, "ppt", str(year_))
+    stamp(P.kept_path(store_h, "an", P.RES_4KM, "ppt", str(year_)), *when_)
+svc_h = FakeService(listings={("an", "ppt", 2025): {"prism_ppt_us_25m_2025.zip": datetime.date(2026, 2, 6)}})
+r_h = build_beside(os.path.join(folder_h, "a.nc"), BOX, variables=["ppt"], time_step=P.STEP_ANNUAL, year_from=2023,
+                   year_to=2025, service=svc_h, **Log().kw())
+check("annual: no page is read for a year whose grid was fetched after its six months",
+      svc_h.asked_listings == [("an", "ppt", 2025)] and svc_h.fetched == [], (svc_h.asked_listings, svc_h.fetched))
+
+# -- the Long-term networks dataset: monthly grids, checked the same way, one page for the year
+folder_l = os.path.join(work, "lt_case")
+store_l = os.path.join(folder_l, "PRISM_downloads")
+for month_ in ("202501", "202502", "202503"):
+    write_zip(P.kept_path(store_l, "lt", P.RES_800M, "ppt", month_), P.RES_800M, "ppt", month_, kind="lt81/r2506")
+    stamp(P.kept_path(store_l, "lt", P.RES_800M, "ppt", month_), 2025, 6, 1)
+svc_l = FakeService(kind="lt81/r2506", listings={("lt", "ppt", 2025): {
+    "prism_ppt_us_30s_202501.zip": datetime.date(2025, 9, 18),         # reissued since the fetch
+    "prism_ppt_us_30s_202502.zip": datetime.date(2025, 5, 20)}})       # not reissued; 202503 is not listed
+log_l = Log()
+out_l = os.path.join(folder_l, "lt.nc")
+r_l = build_beside(out_l, BOX, variables=["ppt"], time_step=P.STEP_MONTHLY, year_from=2025, year_to=2025,
+                   months=[1, 2, 3], dataset=P.SET_LT, resolution=P.RES_800M, service=svc_l, **log_l.kw())
+check("Long-term networks: one page for the variable and year, and the release-date service is not asked",
+      svc_l.asked_listings == [("lt", "ppt", 2025)] and svc_l.asked_releases == [], (svc_l.asked_listings, svc_l.asked_releases))
+check("Long-term networks: the reissued month and the unlisted month are fetched, the settled month is not",
+      sorted(f[3] for f in svc_l.fetched) == ["202501", "202503"] and r_l["refreshed"] == 1 and r_l.get("once_more") == 1
+      and r_l["reused"] == 1 and prov(out_l) == [0, 0, 0], (svc_l.fetched, r_l["refreshed"], r_l.get("once_more"), prov(out_l)))
+_real = P.Service(pause=0.0)
+check("folder listing: the address is PRISM's folder of the dataset, resolution, variable and year",
+      getattr(_real, "listing_url", lambda *a: "")("lt", P.RES_800M, "ppt", 2025)
+      == "https://data.prism.oregonstate.edu/time_series/us/lt/800m/ppt/monthly/2025/"
+      and getattr(_real, "listing_url", lambda *a: "")("an", P.RES_4KM, "tmax", 2025)
+      == "https://data.prism.oregonstate.edu/time_series/us/an/4km/tmax/monthly/2025/")
+
+# -- the All networks monthly grids keep the release-date service, with the same two faults mended
+def monthly_case(name, releases=None, silent=False, today=TODAY):
+    folder_ = os.path.join(work, name)
+    store_ = os.path.join(folder_, "PRISM_downloads")
+    kept_ = P.kept_path(store_, "an", P.RES_4KM, "ppt", "202601")
+    write_zip(kept_, P.RES_4KM, "ppt", "202601")
+    stamp(kept_, 2026, 3, 1)
+    svc_ = FakeService(releases=releases, silent=silent)
+    log_ = Log()
+    out_ = os.path.join(folder_, "m.nc")
+    r_ = build_beside(out_, BOX, variables=["ppt"], time_step=P.STEP_MONTHLY, year_from=2026, year_to=2026, months=[1],
+                      service=svc_, **dict(log_.kw(), today=today))
+    return r_, svc_, log_, out_
+
+
+r_m, svc_m, log_m, out_m = monthly_case("an_month_settled", {("ppt", "202601"): datetime.date(2026, 2, 20)})
+check("monthly, not reissued since it was fetched and six months over: not fetched, not marked, no advice to run again",
+      svc_m.fetched == [] and svc_m.asked_listings == [] and prov(out_m) == [0]
+      and not any("six months" in s for s in log_m.warned), (svc_m.fetched, prov(out_m), log_m.warned))
+r_n, svc_n, log_n, out_n = monthly_case("an_month_same_day", {("ppt", "202601"): datetime.date(2026, 3, 1)})
+check("monthly, reissued on the day it was fetched: left as it is and still marked (as before)",
+      svc_n.fetched == [] and prov(out_n) == [1], (svc_n.fetched, prov(out_n)))
+r_o, svc_o, log_o, out_o = monthly_case("an_month_silent", silent=True)
+check("monthly, the release-date service does not answer: the kept grid is used, and the run SAYS it could not check",
+      svc_o.fetched == [] and prov(out_o) == [1] and r_o.get("unchecked") == 1
+      and any("could not be checked for a newer issue" in s and "PRISM's release-date service" in s for s in log_o.warned),
+      (svc_o.fetched, log_o.warned))
+
+# -- the engine's own reading of the folder, against a web server on this computer
+_guard2 = no_internet()
+with StandIn() as _web2:
+    _web2.answer("/time_series/us/an/4km/ppt/monthly/2025/", body=PAGE.encode("utf-8"),
+                 headers={"Content-Type": "text/html;charset=UTF-8"})
+    _web2.answer("/time_series/us/an/4km/tmax/monthly/2025/", body=b"<html><body>Nothing here</body></html>")
+    _web2.answer("/time_series/us/an/4km/tmin/monthly/2025/", status=503, body=b"busy")
+    if hasattr(P, "LISTING"):
+        with pointed(P, LISTING=_web2.url + "time_series/us/"):
+            _s2 = P.Service(pause=0.0)
+            _d_ok = _s2.folder_dates("an", P.RES_4KM, "ppt", 2025)
+            _d_none = _s2.folder_dates("an", P.RES_4KM, "tmax", 2025)
+            _d_503 = _s2.folder_dates("an", P.RES_4KM, "tmin", 2025)
+    else:
+        _d_ok = _d_none = _d_503 = "the engine has no folder listing"
+    _asked_pages = [q.path for q in _web2.requests]
+check("folder listing, read by the engine: the dates of the page",
+      _d_ok == {"prism_ppt_us_25m_2025.zip": datetime.date(2026, 2, 6), "prism_ppt_us_25m_202501.zip": datetime.date(2025, 9, 18)}, _d_ok)
+check("folder listing, read by the engine: a page with no grid, and an error, are 'could not be read'",
+      _d_none is None and _d_503 is None, (_d_none, _d_503))
+check("folder listing, read by the engine: one request for each page, and nothing reached another computer",
+      len(_asked_pages) == 3 and _guard2.attempts == [], (_asked_pages, _guard2.attempts))
+_guard2.stop()
+
+# =================================================================================================================
+#  Decision 1 of 25 December 2026: the file is written beside the earlier one and takes its place only when it
+#  is whole. A file that is open in a program stops the run BEFORE anything is asked of PRISM; a finished file
+#  is never thrown away.
+# =================================================================================================================
+_in_use = getattr(P, "in_use", lambda p: None)
+swap_dir = os.path.join(work, "swap")
+os.makedirs(swap_dir)
+out_w = os.path.join(swap_dir, "climate.nc")
+kw_w = dict(variables=["ppt"], time_step=P.STEP_MONTHLY, year_from=2019, year_to=2019, months=[1, 2])
+r_w = build_beside(out_w, BOX, service=FakeService(), **dict(kw_w, **Log().kw()))
+first_bytes = open(out_w, "rb").read()
+first_time = os.path.getmtime(out_w)
+check("in use: a file nobody has open is not in use, and asking leaves it as it was",
+      _in_use(out_w) is False and os.path.getmtime(out_w) == first_time and open(out_w, "rb").read() == first_bytes)
+check("in use: a file that is not there is not in use", _in_use(os.path.join(swap_dir, "none.nc")) is False)
+with open(out_w, "rb") as _held:
+    check("in use: a file another program has open is in use", _in_use(out_w) is True)
+    # nothing in a map shows it (or the run is outside ArcGIS Pro): stop before anything is asked of PRISM
+    svc_w = FakeService()
+    for kept_w in (P.kept_path(os.path.join(swap_dir, "PRISM_downloads"), "an", P.RES_4KM, "ppt", m_) for m_ in ("201901", "201902")):
+        os.remove(kept_w)                                    # so that a run would have to download
+    try:
+        build_beside(out_w, BOX, service=svc_w, **dict(kw_w, **Log().kw()))
+        stopped = None
+    except P.PrismError as e:
+        stopped = str(e)
+    except Exception as e:                                   # noqa: BLE001
+        stopped = "%s: %s" % (type(e).__name__, e)
+    check("output in use: the run stops before anything is downloaded, and says what to do",
+          svc_w.fetched == [] and stopped is not None and "is open in another program" in stopped
+          and "nothing was downloaded" in stopped and "another name" in stopped, (svc_w.fetched, stopped))
+check("output in use, run stopped: the earlier file is as it was, and no working file is left",
+      open(out_w, "rb").read() == first_bytes and os.path.getmtime(out_w) == first_time
+      and not [n for n in os.listdir(swap_dir) if n.endswith(".part") or "_2" in n], os.listdir(swap_dir))
+
+
+class Layer(object):
+    """A layer of a map that shows a netCDF file and, as ArcGIS Pro does, keeps the file open."""
+
+    def __init__(self, name, path):
+        self.name, self.dataSource, self.handle = name, path, open(path, "rb")
+
+
+class Map(object):
+    def __init__(self, name, layers, lets_go=True):
+        self.name, self.layers, self.lets_go, self.removed = name, list(layers), lets_go, []
+
+    def listLayers(self):
+        return list(self.layers)
+
+    def listTables(self):
+        return []
+
+    def removeLayer(self, layer):
+        self.layers.remove(layer)
+        self.removed.append(layer.name)
+        if self.lets_go:
+            layer.handle.close()
+
+
+class Watching(FakeService):
+    """Notes whether the earlier file's layers were still in the map while the grids were being fetched."""
+
+    def __init__(self, maps):
+        FakeService.__init__(self)
+        self.maps, self.layers_during = maps, []
+
+    def fetch(self, *a, **k):
+        self.layers_during.append(sum(len(m.layers) for m in self.maps))
+        return FakeService.fetch(self, *a, **k)
+
+
+def with_layers(maps, service, out=out_w, **more):
+    """A run as ArcGIS Pro would have it: the callers that name and remove the layers of the earlier file."""
+    pairs = lambda: P.layers_showing(out, maps)                                          # noqa: E731
+    return build_beside(out, BOX, service=service, holders=lambda: P.layer_words(pairs()),
+                        release=lambda: P.remove_layers(pairs()), **dict(kw_w, **more))
+
+
+other_nc = os.path.join(swap_dir, "other.nc")
+shutil.copyfile(out_w, other_nc)
+if hasattr(P, "layers_showing"):
+    lyr1, lyr2, lyr3 = Layer("climate_ppt", out_w), Layer("climate_ppt again", out_w), Layer("other_ppt", other_nc)
+    map1, map2 = Map("Map", [lyr1, lyr3]), Map("Map 2", [lyr2])
+    found = P.layers_showing(out_w, [map1, map2])
+    check("layers of the file: found in every map, and a layer of another file is not among them",
+          [(m.name, l.name) for m, l in found] == [("Map", "climate_ppt"), ("Map 2", "climate_ppt again")], found)
+    check("layers of the file: named with their maps",
+          P.layer_words(found) == ["climate_ppt (in the map Map)", "climate_ppt again (in the map Map 2)"], P.layer_words(found))
+    svc_x, log_x = Watching([map1, map2]), Log()
+    r_x = with_layers([map1, map2], svc_x, **log_x.kw())
+    check("output shown by layers: the run goes on, and the layers stay in the map until every grid is in",
+          len(svc_x.fetched) == 2 and svc_x.layers_during == [3, 3], (svc_x.fetched, svc_x.layers_during))
+    check("output shown by layers: the layers of the file are taken out just before the swap, the other file's layer stays",
+          map1.removed == ["climate_ppt"] and map2.removed == ["climate_ppt again"] and [l.name for l in map1.layers] == ["other_ppt"]
+          and r_x["removed_layers"] == ["climate_ppt (in the map Map)", "climate_ppt again (in the map Map 2)"],
+          (map1.removed, map2.removed, r_x["removed_layers"]))
+    check("output shown by layers: the new file has the name that was asked for, and nothing is left beside it",
+          r_x["path"] == out_w and os.path.getmtime(out_w) > first_time
+          and not [n for n in os.listdir(swap_dir) if n.endswith(".part") or "climate_2" in n], os.listdir(swap_dir))
+    check("output shown by layers: the run says so at its start", any("is shown by 2 layers" in s and "the run removes them" in s
+                                                                    for s in log_x.said), log_x.said)
+    said_x, warned_x = P.replaced_notes(r_x)
+    check("output shown by layers: and when it is done", len(said_x) == 1 and warned_x == [] and "2 layers of the earlier file were removed"
+          in said_x[0], (said_x, warned_x))
+    lyr3.handle.close()
+
+    # ArcGIS Pro does not let go of the file when its layer is removed: the finished file is kept beside it
+    second_bytes = open(out_w, "rb").read()
+    lyr4 = Layer("climate_ppt", out_w)
+    map3 = Map("Map", [lyr4], lets_go=False)
+    svc_y, log_y = FakeService(), Log()
+    for kept_w in (P.kept_path(os.path.join(swap_dir, "PRISM_downloads"), "an", P.RES_4KM, "ppt", m_) for m_ in ("201901", "201902")):
+        os.remove(kept_w)
+    r_y = with_layers([map3], svc_y, **log_y.kw())
+    beside = os.path.join(swap_dir, "climate_2.nc")
+    check("output still in use after its layer was removed: the finished file is kept beside it as climate_2.nc",
+          len(svc_y.fetched) == 2 and r_y["path"] == beside and r_y["asked"] == out_w and os.path.isfile(beside)
+          and netCDF4.Dataset(beside).variables["ppt"].shape[0] == 2, (r_y["path"], os.listdir(swap_dir)))
+    check("output still in use: the earlier file is as it was, and no working file is left",
+          open(out_w, "rb").read() == second_bytes and not [n for n in os.listdir(swap_dir) if n.endswith(".part")], os.listdir(swap_dir))
+    check("output still in use: the statistics file is beside the file that was written",
+          os.path.isfile(beside + ".aux.xml"), os.listdir(swap_dir))
+    said_y, warned_y = P.replaced_notes(r_y)
+    check("output still in use: a warning names both files and what was taken out of the map",
+          len(warned_y) == 1 and "COULD NOT BE REPLACED" in warned_y[0] and out_w in warned_y[0] and beside in warned_y[0]
+          and "climate_ppt (in the map Map)" in warned_y[0] and "as it was" in warned_y[0], warned_y)
+    lyr4.handle.close()
+    check("next free name: climate_3.nc when climate_2.nc is there", P.next_free_name(out_w) == os.path.join(swap_dir, "climate_3.nc"))
+else:
+    for name_ in ("layers of the file: found", "output shown by layers: goes on", "output shown by layers: removed before the swap",
+                  "output still in use: kept beside", "output still in use: warning", "next free name"):
+        check(name_ + " (the engine has no such thing)", False)
+
+
+class Opening(FakeService):
+    """A program opens the earlier file while the run is fetching, and keeps it open."""
+
+    def __init__(self, path):
+        FakeService.__init__(self)
+        self.path, self.handle = path, None
+
+    def fetch(self, *a, **k):
+        if self.handle is None:
+            self.handle = open(self.path, "rb")
+        return FakeService.fetch(self, *a, **k)
+
+
+late_dir = os.path.join(work, "swap_late")
+os.makedirs(late_dir)
+out_z = os.path.join(late_dir, "climate.nc")
+build_beside(out_z, BOX, service=FakeService(), **dict(kw_w, **Log().kw()))
+earlier_z = open(out_z, "rb").read()
+for kept_w in (P.kept_path(os.path.join(late_dir, "PRISM_downloads"), "an", P.RES_4KM, "ppt", m_) for m_ in ("201901", "201902")):
+    os.remove(kept_w)
+svc_z = Opening(out_z)
+try:
+    r_z = build_beside(out_z, BOX, service=svc_z, **dict(kw_w, **Log().kw()))
+    crash_z = None
+except Exception as e:                                           # noqa: BLE001
+    r_z, crash_z = None, "%s: %s" % (type(e).__name__, e)
+svc_z.handle.close()
+check("output comes into use during the run: the finished file is not thrown away, it is kept as climate_2.nc",
+      crash_z is None and r_z is not None and r_z["path"] == os.path.join(late_dir, "climate_2.nc")
+      and os.path.isfile(os.path.join(late_dir, "climate_2.nc")), (crash_z, os.listdir(late_dir)))
+check("output comes into use during the run: the earlier file is as it was",
+      open(out_z, "rb").read() == earlier_z, len(earlier_z))
+
+# -- in a script there is no map: the layers are the Python session's, named by the tool that made them
+if hasattr(P, "session_layers"):
+    sess_dir = os.path.join(work, "swap_session")
+    os.makedirs(sess_dir)
+    out_s2 = os.path.join(sess_dir, "climate.nc")
+    build_beside(out_s2, BOX, service=FakeService(), **dict(kw_w, **Log().kw()))
+    import arcpy as _arcpy0  # noqa: E402
+    _arcpy0.md.MakeMultidimensionalRasterLayer(out_s2, "climate_ppt_sess", ["ppt"])
+    _was_ws = _arcpy0.env.workspace
+    _arcpy0.env.workspace = sess_dir
+    try:
+        check("session layers: a layer of the session keeps the file open", P.in_use(out_s2) is True)
+        check("session layers: only a name that is a raster LAYER now is among them; a file of the workspace and a name "
+              "that is nothing are not",
+              P.session_layers(["climate_ppt_sess", "climate.nc", "no_such_layer"]) == ["climate_ppt_sess"],
+              P.session_layers(["climate_ppt_sess", "climate.nc", "no_such_layer"]))
+        holders_s, release_s = P.layer_callers(out_s2, None, ["climate_ppt_sess", "climate.nc"])
+        check("session layers: named for the run", holders_s() == ["climate_ppt_sess (a layer of this Python session)"], holders_s())
+        gone_s = release_s()
+        check("session layers: removing the layer leaves the file and lets go of it",
+              gone_s == ["climate_ppt_sess (a layer of this Python session)"] and os.path.isfile(out_s2)
+              and P.in_use(out_s2) is False and not _arcpy0.Exists("climate_ppt_sess"), (gone_s, P.in_use(out_s2)))
+        check("session layers: the file named among them by mistake is still there", os.path.isfile(out_s2))
+    finally:
+        _arcpy0.env.workspace = _was_ws
+else:
+    check("session layers (the engine has no such thing)", False)
+
+# -- a run that fails leaves the earlier file of its name as it was (the engine always did; the tool did not)
+class Failing(FakeService):
+    def fetch(self, set_code, resolution, code, token, dest, cancelled=None):
+        if token == "201902":
+            raise P.PrismError("PRISM's web service could not be reached.")
+        return FakeService.fetch(self, set_code, resolution, code, token, dest, cancelled)
+
+
+for kept_w in (P.kept_path(os.path.join(late_dir, "PRISM_downloads"), "an", P.RES_4KM, "ppt", m_) for m_ in ("201901", "201902")):
+    os.remove(kept_w)
+raises("a run that fails part way", P.PrismError, lambda: build_beside(out_z, BOX, service=Failing(), **dict(kw_w, **Log().kw())),
+       "could not be reached")
+check("a run that fails part way: the earlier file is as it was, and no working file is left",
+      open(out_z, "rb").read() == earlier_z and not [n for n in os.listdir(late_dir) if n.endswith(".part")], os.listdir(late_dir))
+
+# -- where ArcGIS is set not to replace existing datasets, the tool does not
+import arcpy as _arcpy  # noqa: E402
+
+_may = getattr(P, "may_replace", lambda p: None)
+_was = _arcpy.env.overwriteOutput
+try:
+    _arcpy.env.overwriteOutput = False
+    no_words = _may(out_z)
+    _arcpy.env.overwriteOutput = True
+    yes_words = _may(out_z)
+    _arcpy.env.overwriteOutput = False
+    new_words = _may(os.path.join(late_dir, "brand_new.nc"))
+finally:
+    _arcpy.env.overwriteOutput = _was
+check("replacing not allowed in ArcGIS: an existing file is refused, with the way to allow it",
+      bool(no_words) and "already exists" in no_words and "overwrite" in no_words, no_words)
+check("replacing allowed, or a new name: nothing refused", yes_words is None and new_words is None, (yes_words, new_words))
+
+
+# =================================================================================================================
+#  The minor faults of the independent review (25 December 2026). Each check here was seen to fail on the engine
+#  as it stood before the fix.
+# =================================================================================================================
+def tried(fn):
+    """(what fn gave, None) or (None, the error it raised): a check must FAIL on an engine without the fix, and
+    not stop the suite."""
+    try:
+        return fn(), None
+    except Exception as e_:                                      # noqa: BLE001
+        return None, e_
+
+
+# -- a last year typed with a digit too many
+got_, err_ = tried(lambda: P.plan_periods(P.STEP_MONTHLY, 2025, 20205, None, today=TODAY))
+check("a last year with a digit too many (20205): the months that are over, a note, and no program error",
+      err_ is None and len(got_[0]) == 22 and got_[0][0].token == "202501" and got_[0][-1].token == "202610"
+      and any("left out" in n_ for n_ in got_[1]), repr(err_ or (len(got_[0]), got_[1])))
+got_, err_ = tried(lambda: P.plan_periods(P.STEP_MONTHLY, 20205, 20206, None, today=TODAY))
+check("both years later than this one: no month, a note, and no program error",
+      err_ is None and got_[0] == [] and any("left out" in n_ for n_ in got_[1]), repr(err_ or got_))
+
+# -- daily dates of which none is in the months chosen
+got_, err_ = tried(lambda: P.plan_periods(P.STEP_DAILY, None, None, [6, 7, 8], "2020-01-01", "2020-03-31", TODAY))
+check("daily, and no day of the span is in the months chosen: an error that says so and names the months",
+      isinstance(err_, P.PrismError) and "is in the months chosen (June, July, August)" in str(err_)
+      and "2020-01-01 to 2020-03-31" in str(err_), repr(err_ or got_))
+mp_ = getattr(P, "months_problem", lambda *a_: "NO SUCH FUNCTION")
+check("the question the dialog asks about the months: a problem only when no day of the span is in them",
+      "June" in str(mp_("2020-01-01", "2020-03-31", [6, 7, 8])) and mp_("2020-01-01", "2020-06-01", [6, 7, 8]) is None
+      and mp_("2020-01-01", "2020-03-31", None) is None and mp_("2020-01-01", "2020-03-31", []) is None
+      and mp_("2019-12-15", "2021-01-10", [3]) is None and mp_(None, "2020-03-31", [6]) is None
+      and mp_("2020-03-31", "2020-01-01", [6]) is None and mp_("2020-11-20", "2021-02-03", ["12"]) is None,
+      (mp_("2020-01-01", "2020-03-31", [6, 7, 8]), mp_("2020-01-01", "2020-06-01", [6, 7, 8])))
+got_, err_ = tried(lambda: build_beside(os.path.join(work, "run5", "months.nc"), BOX, variables=["ppt"],
+                                        time_step=P.STEP_DAILY, date_from="2020-01-01", date_to="2020-03-31",
+                                        months=[6, 7, 8], service=FakeService(), **Log().kw()))
+check("a run with such dates stops with that cause, not with 'has a PRISM grid yet'",
+      isinstance(err_, P.PrismError) and "months chosen" in str(err_) and "PRISM grid yet" not in str(err_), repr(err_))
+
+# -- the size of a grid
+check("the size of a month's or a year's precipitation at 800 m is put at 64 MB (three grids of 2015 are 63 each)",
+      P.expected_mb(P.RES_800M, "ppt", P.STEP_MONTHLY) == 64.0 and P.expected_mb(P.RES_800M, "ppt", P.STEP_ANNUAL) == 64.0
+      and P.expected_mb(P.RES_800M, "ppt", P.STEP_DAILY) == 25.0 and P.expected_mb(P.RES_800M, "tmean", P.STEP_MONTHLY) == 55.0
+      and P.expected_mb(P.RES_4KM, "ppt", P.STEP_MONTHLY) == 2.5,
+      (P.expected_mb(P.RES_800M, "ppt", P.STEP_MONTHLY), P.expected_mb(P.RES_800M, "ppt", P.STEP_ANNUAL)))
+
+# -- dates left out after one PRISM has not issued
+check("not issued: the dates after it are said to be left out of the file (some of them may be in the folder)",
+      any("after it was left out of the file" in w_ or "after it were left out of the file" in w_ for w_ in log5.warned),
+      log5.warned)
+
+# -- the window at the edge of PRISM's grid
+w_in_ = P.window_for_box(P.RES_4KM, BOX)
+w_edge_ = P.window_for_box(P.RES_4KM, (P.WEST - 1.0, 49.0, P.WEST + 0.4, P.NORTH + 0.6))
+check("the window knows on which sides PRISM's grid cut it", getattr(w_in_, "cut", None) == []
+      and getattr(w_edge_, "cut", None) == ["west", "north"], (getattr(w_in_, "cut", None), getattr(w_edge_, "cut", None)))
+lg_ = Log()
+os.makedirs(os.path.join(work, "edge"))
+build_beside(os.path.join(work, "edge", "e.nc"), (P.WEST - 0.5, 40.0, P.WEST + 0.3, 40.4), variables=["ppt"],
+             time_step=P.STEP_MONTHLY, year_from=2015, year_to=2015, months=[1], service=FakeService(), **lg_.kw())
+line_ = [s_ for s_ in lg_.said if "added on every side" in s_]
+check("a window that reaches the west edge of PRISM's grid: the run says that nothing could be added there",
+      len(line_) == 1 and "added on every side. The window stops at the west edge of PRISM's grid" in line_[0], line_)
+
+# -- a kept grid whose contents are damaged while the zip's list of contents is whole
+bad_ = os.path.join(work, "damaged", "prism_ppt_us_25m_200001.zip")
+write_zip(bad_, P.RES_4KM, "ppt", "200001")
+raw_ = bytearray(open(bad_, "rb").read())
+raw_[len(raw_) // 8:len(raw_) * 7 // 8] = bytes(len(raw_) * 7 // 8 - len(raw_) // 8)
+with open(bad_, "wb") as f_:
+    f_.write(raw_)
+with zipfile.ZipFile(bad_) as z_:
+    listed_ = z_.namelist()
+got_, err_ = tried(lambda: P.read_window(bad_, w_in_))
+check("a kept grid whose contents are damaged (its list of contents is whole): an error that names the file and "
+      "says to delete it, not a program error",
+      len(listed_) == 2 and isinstance(err_, P.PrismError) and bad_ in str(err_)
+      and "Delete it and run the tool again" in str(err_), "%s: %s" % (type(err_).__name__, str(err_)[:300]))
+
+# -- the same with the damage past the grid's own header: the file opens, and reading its cells is what fails
+name2_ = "prism_ppt_us_25m_200002"
+bad2_ = os.path.join(work, "damaged", name2_ + ".zip")
+g_ = P.GRIDS[P.RES_4KM]
+ds_ = gdal.GetDriverByName("MEM").Create("", g_["cols"], g_["rows"], 1, gdal.GDT_Float32)
+ds_.SetGeoTransform((P.WEST, 1.0 / g_["per_degree"], 0, P.NORTH, 0, -1.0 / g_["per_degree"]))
+sr_ = osr.SpatialReference(); sr_.ImportFromEPSG(4269)
+ds_.SetProjection(sr_.ExportToWkt())
+ds_.GetRasterBand(1).WriteArray(np.random.default_rng(5).random((g_["rows"], g_["cols"]), dtype="float32"))
+ds_.GetRasterBand(1).SetNoDataValue(-9999.0)
+cog_ = os.path.join(work, name2_ + ".tif")
+# as PRISM's own grids are (seen in a grid of 2015 at 800 m): its directory first, its cells in blocks, LZW
+gdal.Translate(cog_, ds_, format="COG", creationOptions=["COMPRESS=LZW", "OVERVIEWS=NONE"])
+ds_ = None
+with zipfile.ZipFile(bad2_, "w", zipfile.ZIP_DEFLATED) as z_:
+    z_.write(cog_, name2_ + ".tif")
+    z_.writestr(name2_ + ".info.txt", "PRISM_DATASET_FILENAME: {}.tif\nPRISM_DATASET_CREATE_DATE: 20200817-0147\n"
+                "PRISM_DATASET_TYPE: an81/r1812\nPRISM_DATASET_VERSION: M3\n".format(name2_))
+os.remove(cog_)
+got_, err_ = tried(lambda: P.read_window(bad2_, w_in_))
+check("the made-up grid with its directory first is read when it is whole", err_ is None and got_ is not None
+      and got_.shape == (w_in_.rows, w_in_.cols), repr(err_))
+raw_ = bytearray(open(bad2_, "rb").read())
+# (the cells of the window are in the grid's first block of 512 by 512, about a tenth of the way into the file)
+raw_[len(raw_) // 20:len(raw_) - 3000] = bytes(len(raw_) - 3000 - len(raw_) // 20)
+with open(bad2_, "wb") as f_:
+    f_.write(raw_)
+got_, err_ = tried(lambda: P.read_window(bad2_, w_in_))
+check("a kept grid that opens and whose cells cannot be read: an error that names the file and says to delete "
+      "it, not a program error",
+      isinstance(err_, P.PrismError) and bad2_ in str(err_) and "is damaged and could not be read" in str(err_)
+      and "Delete it and run the tool again" in str(err_), "%s: %s" % (type(err_).__name__, str(err_)[:300]))
+
+# -- the day the young grids were fetched, in the metadata
+out_y_ = os.path.join(work, "young", "y.nc")
+os.makedirs(os.path.dirname(out_y_))
+# the grid of December 2025 is in the folder, fetched on 20 January 2026; PRISM's release dates do not answer,
+# so the grid is used as it is and stays marked
+kept_y_ = P.kept_path(os.path.join(work, "young", "PRISM_downloads"), "an", P.RES_4KM, "ppt", "202512")
+write_zip(kept_y_, P.RES_4KM, "ppt", "202512")
+stamp(kept_y_, 2026, 1, 20)
+svc_y_ = FakeService(silent=True)
+lg_ = Log()
+ry_ = build_beside(out_y_, BOX, variables=["ppt"], time_step=P.STEP_MONTHLY, year_from=2025, year_to=2025, months=[12],
+                   service=svc_y_, **dict(lg_.kw(), today=datetime.date(2028, 6, 1)))
+md_ = P.metadata_parts(ry_)["description"]
+check("metadata: the young grid's day is the day it was FETCHED, not the day of the run, and one step reads as one",
+      ry_["provisional"] == 1 and svc_y_.fetched == []
+      and "The one time step was less than six months old when its grid was fetched, on 2026-01-20. " in md_
+      and "fetched (2028-06-01)" not in md_ and "One of the time step" not in md_,
+      md_[md_.find("Grids less than six months old"):][:260])
+check("the run's warning reads as one time step too",
+      any(w_.startswith("The one time step was less than six months old when its grid was fetched. PRISM reissues")
+          for w_ in lg_.warned), lg_.warned)
+line_ = [s_ for s_ in lg_.said if "added on every side" in s_]
+check("a window inside the grid: no sentence about the grid's edge", len(line_) == 1
+      and line_[0].endswith("added on every side."), line_)
+md_ = P.metadata_parts(dict(ry_, periods=3, provisional=1))["description"]
+check("metadata: one young grid among three",
+      "One of the 3 time steps was less than six months old when its grid was fetched, on 2026-01-20. " in md_,
+      md_[md_.find("Grids less than six months old"):][:260])
+md_ = P.metadata_parts(dict(ry_, periods=3, provisional=2, provisional_fetched=["2026-01-20", "2026-02-03"]))["description"]
+check("metadata: young grids fetched on several days",
+      "2 of the 3 time steps were less than six months old when their grids were fetched, from 2026-01-20 to "
+      "2026-02-03. " in md_, md_[md_.find("Grids less than six months old"):][:260])
+
+# -- a run that is refused for its size makes no folder and remembers none
+os.makedirs(os.path.join(work, "refused"))
+never_ = os.path.join(work, "refused", "never_made")
+kept_before_ = P.remembered_folder()
+got_, err_ = tried(lambda: P.build(os.path.join(work, "refused", "r.nc"), BOX, variables=["ppt"],
+                                   time_step=P.STEP_MONTHLY, year_from=2000, year_to=2000, max_download_gb=0.001,
+                                   service=FakeService(), download_folder=never_, **Log().kw()))
+check("a run refused for its size: the folder it was given is not made, and is not the remembered one",
+      isinstance(err_, P.PrismError) and "more than the 0.001 GB allowed" in str(err_) and not os.path.isdir(never_)
+      and P.remembered_folder() == kept_before_, (repr(err_), os.path.isdir(never_), P.remembered_folder()))
+if not P.same_folder(P.remembered_folder() or "", kept_before_ or ""):
+    P.remember_folder(kept_before_) if kept_before_ else None
+
+# -- the engine's own download code once more, against a web server on this computer
+hits_ = {"n": 0, "at": []}
+
+
+class Handler2(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        hits_["n"] += 1
+        hits_["at"].append(time.time())
+        body_ = open(good_zip, "rb").read()
+        if self.path.endswith("/198802"):                    # half a zip, with no length promised: an ordinary end
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.end_headers()
+            self.wfile.write(body_[:len(body_) // 2])
+            return
+        if self.path.endswith("/198805"):                    # every byte comes, and some are not what was sent
+            body_ = bytearray(body_)
+            body_[len(body_) // 2:len(body_) // 2 + 64] = bytes(64)
+            body_ = bytes(body_)
+        if self.path.endswith("/198801"):                    # a download that takes longer than the pause
+            time.sleep(0.7)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Length", str(len(body_)))
+        self.end_headers()
+        self.wfile.write(body_)
+
+    def log_message(self, *args):
+        pass
+
+
+server2_ = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler2)
+threading.Thread(target=server2_.serve_forever, daemon=True).start()
+real_service = P.SERVICE
+P.SERVICE = "http://127.0.0.1:%d/prism/data/get/" % server2_.server_address[1]
+try:
+    dl_ = os.path.join(work, "dl2")
+    s_ = P.Service(pause=0.5)
+    s_.fetch("an", P.RES_4KM, "ppt", "198801", os.path.join(dl_, "prism_ppt_us_25m_198801.zip"))
+    ended_ = time.time()
+    s_.fetch("an", P.RES_4KM, "ppt", "198803", os.path.join(dl_, "prism_ppt_us_25m_198803.zip"))
+    check("the pause is counted from the END of an answer: after a download longer than the pause, the next "
+          "request still waits",
+          hits_["at"][1] - ended_ >= 0.45, "the next request came %.2f s after the download ended" % (hits_["at"][1] - ended_))
+
+    s_ = P.Service(pause=0.0)
+    half_ = os.path.join(dl_, "prism_ppt_us_25m_198802.zip")
+    n0_ = hits_["n"]
+    got_, err_ = tried(lambda: s_.fetch("an", P.RES_4KM, "ppt", "198802", half_))
+    check("half a zip sent with no length promised: an error, asked twice and no more, and nothing kept under "
+          "the grid's name",
+          isinstance(err_, P.PrismError) and "not a whole zip file" in str(err_) and not os.path.isfile(half_)
+          and hits_["n"] - n0_ == 2 and not [n_ for n_ in os.listdir(dl_) if n_.endswith(".part")],
+          (repr(err_ or got_), os.path.isfile(half_), hits_["n"] - n0_, os.listdir(dl_)))
+
+    dmg_ = os.path.join(dl_, "prism_ppt_us_25m_198805.zip")
+    n0_ = hits_["n"]
+    got_, err_ = tried(lambda: s_.fetch("an", P.RES_4KM, "ppt", "198805", dmg_))
+    check("a zip that came whole in length with damaged bytes inside: an error (its checksums do not match), "
+          "asked twice and no more, and nothing kept under the grid's name",
+          isinstance(err_, P.PrismError) and "is a damaged zip file" in str(err_) and "checksums" in str(err_)
+          and not os.path.isfile(dmg_) and hits_["n"] - n0_ == 2
+          and not [n_ for n_ in os.listdir(dl_) if n_.endswith(".part")],
+          (repr(err_ or got_), os.path.isfile(dmg_), hits_["n"] - n0_))
+
+    real_open = open
+
+
+    def no_room(path, mode="r", *a_, **k_):
+        if "w" in mode and str(path).endswith(".part"):
+            raise OSError(28, "No space left on device")
+        return real_open(path, mode, *a_, **k_)
+
+
+    class Fills(object):
+        """A file that takes no bytes: the drive filled up while the grid was coming."""
+        def __init__(self, f):
+            self.f = f
+
+        def write(self, block):
+            raise OSError(28, "No space left on device")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a_):
+            self.f.close()
+
+        def __getattr__(self, name):
+            return getattr(self.f, name)
+
+
+    def fills_up(path, mode="r", *a_, **k_):
+        f = real_open(path, mode, *a_, **k_)
+        return Fills(f) if "w" in mode and str(path).endswith(".part") else f
+
+
+    for words_, opener_ in (("cannot be made in the folder", no_room), ("cannot be written to its end", fills_up)):
+        full_ = os.path.join(dl_, "full", "prism_ppt_us_25m_198804.zip")
+        n0_ = hits_["n"]
+        P.open = opener_
+        try:
+            got_, err_ = tried(lambda: s_.fetch("an", P.RES_4KM, "ppt", "198804", full_))
+        finally:
+            del P.open
+        check("a grid that %s: the error names the folder and its fault, and does not blame PRISM" % words_,
+              isinstance(err_, P.PrismError) and "could not be written to" in str(err_) and "No space left" in str(err_)
+              and os.path.dirname(full_) in str(err_) and "stopped answering" not in str(err_)
+              and "a few minutes" not in str(err_), repr(err_ or got_))
+        check("a grid that %s: PRISM is asked once and not a second time, and nothing is left behind" % words_,
+              hits_["n"] - n0_ == 1 and not os.path.isfile(full_)
+              and not [n_ for n_ in os.listdir(os.path.dirname(full_)) if n_.endswith(".part")],
+              (hits_["n"] - n0_, os.listdir(os.path.dirname(full_))))
+finally:
+    P.SERVICE = real_service
+    server2_.shutdown()
+
+# -- a study area layer with no coordinate system
+no_cs_ = arcpy.management.CreateFeatureclass(many_gdb_, "no_cs_meters", "POLYGON")[0]
+with arcpy.da.InsertCursor(no_cs_, ["SHAPE@"]) as cur_:
+    cur_.insertRow([arcpy.Polygon(arcpy.Array([arcpy.Point(400000, 3900000), arcpy.Point(400000, 3950000),
+                                               arcpy.Point(450000, 3950000), arcpy.Point(450000, 3900000)]))])
+got_, err_ = tried(lambda: P.study_area_box(layer=no_cs_))
+check("a layer with no coordinate system whose coordinates are meters: an error that says so, and what to do",
+      isinstance(err_, P.PrismError) and "no coordinate system" in str(err_) and "Define Projection" in str(err_),
+      repr(err_ or got_))
+no_cs_deg_ = arcpy.management.CreateFeatureclass(many_gdb_, "no_cs_degrees", "POLYGON")[0]
+with arcpy.da.InsertCursor(no_cs_deg_, ["SHAPE@"]) as cur_:
+    cur_.insertRow([arcpy.Polygon(arcpy.Array([arcpy.Point(-112.0, 35.0), arcpy.Point(-112.0, 36.0),
+                                               arcpy.Point(-111.0, 36.0), arcpy.Point(-111.0, 35.0)]))])
+got_, err_ = tried(lambda: P.study_area_box(layer=no_cs_deg_))
+check("a layer with no coordinate system whose coordinates are degrees is read as degrees, as before",
+      err_ is None and got_ is not None and abs(got_[0] + 112.0) < 1e-3 and abs(got_[3] - 36.0) < 1e-3, repr(err_ or got_))
+
 
 del r_pro, lyr
 print("\n%d passed, %d failed" % (passed, failed))

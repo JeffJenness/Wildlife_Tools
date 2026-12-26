@@ -53,7 +53,7 @@ namespace WildlifeTools.OnlineData.Movebank
         /// <summary>Runs the Movebank Animal Tracks geoprocessing tool. The
         /// argument order is the tool's parameter order.</summary>
         internal static Task<IGPResult> RunToolAsync(string dataset, string output, string outPoints, string outLines,
-            string animals, bool includeFlagged, bool acceptTerms, Action<string, int> onMessage,
+            string animals, bool includeFlagged, bool acceptTerms, bool fetchOther, Action<string, int> onMessage,
             Action<string, int> onProgress, CancellationToken ct)
         {
             IReadOnlyList<string> args = Geoprocessing.MakeValueArray(
@@ -65,7 +65,8 @@ namespace WildlifeTools.OnlineData.Movebank
                 "",                             // first date
                 "",                             // last date
                 includeFlagged ? "true" : "false",
-                acceptTerms ? "true" : "false");
+                acceptTerms ? "true" : "false",
+                fetchOther ? "true" : "false");   // the dataset's other files (the tool's last input)
             return OnlineToolRunner.RunAsync(ToolName, args, onMessage, onProgress, ct);
         }
 

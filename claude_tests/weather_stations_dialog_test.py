@@ -180,6 +180,16 @@ d.change(distance="2 DecimalDegrees")
 check("a distance in degrees: refused", d.said().get("distance", ("",))[0] == "error")
 d = Dialog(study_area=POLY, date_from=datetime.datetime(2025, 7, 31), date_to=datetime.datetime(2025, 6, 1))
 check("polygons need no distance", "distance" not in d.said(), d.said())
+check("a layer with a coordinate system: nothing is said of it", "study_area" not in d.said(), d.said())
+# (independent review, 2026-12-25: a layer with no coordinate system gave "No station ... has data")
+NO_CS = arcpy.management.CreateFeatureclass(gdb, "no_cs", "POLYGON")[0]
+with arcpy.da.InsertCursor(NO_CS, ["SHAPE@"]) as cur:
+    cur.insertRow([arcpy.Polygon(arcpy.Array([arcpy.Point(400000, 3900000), arcpy.Point(450000, 3900000),
+                                              arcpy.Point(450000, 3950000), arcpy.Point(400000, 3900000)]))])
+d_no = Dialog(study_area=NO_CS, date_from=datetime.datetime(2025, 6, 1), date_to=datetime.datetime(2025, 7, 31))
+check("a layer with no coordinate system: refused in the dialog, in words that say what to do",
+      d_no.said().get("study_area", ("", ""))[0] == "error" and "no coordinate system" in d_no.said()["study_area"][1]
+      and "Define Projection" in d_no.said()["study_area"][1], d_no.said().get("study_area"))
 check("dates in the wrong order: said", d.said().get("date_to", ("",))[0] == "error")
 d.change(date_to=datetime.datetime.combine(datetime.date.today(), datetime.time()),
          date_from=datetime.datetime(2025, 6, 1))
@@ -188,6 +198,16 @@ check("a span to today: warned that NOAA's newest days come later", d.said().get
 d.change(out_table=os.path.join(gdb, "values"))
 check("a table named with a word geodatabases keep: refused", d.said().get("out_table", ("",))[0] == "error",
       d.said().get("out_table"))
+# two outputs that are one dataset: the table would replace the stations (independent review, 25 December 2026)
+d.change(out_stations=os.path.join(gdb, "Weather"), out_table=os.path.join(gdb, "weather"))
+check("one name for both outputs: refused at the table, in words that say why",
+      d.said().get("out_table", ("", ""))[0] == "error"
+      and "have the same name in the same geodatabase" in d.said()["out_table"][1], d.said().get("out_table"))
+d.change(out_stations=os.path.join(work, "Weather.shp"), out_table=os.path.join(work, "Weather.dbf"))
+check("a shapefile and the dBASE table of its own name: refused", d.said().get("out_table", ("", ""))[0] == "error"
+      and "keeps its attributes in Weather.dbf" in d.said()["out_table"][1], d.said().get("out_table"))
+d.change(out_stations=os.path.join(gdb, "Weather"), out_table=os.path.join(gdb, "Weather_Records"))
+check("two names: fine", "out_table" not in d.said(), d.said().get("out_table"))
 d.change(download_folder=os.path.join(gdb))
 check("downloads into a geodatabase: refused", d.said().get("download_folder", ("",))[0] == "error")
 lf = os.path.join(work, "list.json")

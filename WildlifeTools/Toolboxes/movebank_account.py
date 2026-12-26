@@ -131,6 +131,23 @@ def plain(raw):
     return "\n".join(out).strip()
 
 
+class _OwnServerOnly(urllib.request.HTTPRedirectHandler):
+    """For the requests that carry the Movebank sign-in. Python follows a redirection (301, 302, 303) of such
+    a request with the same Authorization header, to whatever address the answer names: had Movebank's server
+    ever answered so, the user name and password would have gone to that address (independent review,
+    25 December 2026; never seen at Movebank). A redirection to another server, or from https to anything
+    else, is refused."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        here, there = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+        if there.netloc.lower() != here.netloc.lower() or (here.scheme == "https" and there.scheme != "https"):
+            Error, _c = _errors()
+            raise Error("Movebank answered a request that carries the sign-in with a redirection to another "
+                        "address ({}). The sign-in is sent to Movebank's own server and nowhere else, so the "
+                        "tool did not follow it, and nothing was fetched.".format(there.netloc or newurl))
+        return urllib.request.HTTPRedirectHandler.redirect_request(self, req, fp, code, msg, headers, newurl)
+
+
 class Session(object):
     """One signed-in conversation with Movebank (it keeps the cookies the
     license step needs)."""
@@ -147,7 +164,7 @@ class Session(object):
         self.user = cred[0]
         self._auth = "Basic " + base64.b64encode("{}:{}".format(cred[0], cred[1]).encode("utf-8")).decode("ascii")
         self._opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()), _OwnServerOnly)
 
     def open(self, query, timeout=300):
         """The open response of one request. Raises MovebankError with
@@ -162,9 +179,14 @@ class Session(object):
                             "address) and the password by signing in at www.movebank.org, then sign in again "
                             "in the window. A new account must be activated by Movebank before it works "
                             "here.".format(self.user, e.code))
+            if e.code == 429:
+                import movebank_tracks
+                wait = G.retry_after(e.headers)
+                raise Error(movebank_tracks.pause_words("Movebank", 429, wait), 429, wait)
             if e.code in (502, 503, 504):
-                raise Error("Movebank is busy or unavailable right now ({}). Try again in a few minutes.".format(e.code))
-            raise Error("Movebank returned an error ({}).".format(e.code))
+                raise Error("Movebank is busy or unavailable right now ({}). Try again in a few "
+                            "minutes.".format(e.code), e.code)
+            raise Error("Movebank returned an error ({}).".format(e.code), e.code)
         except urllib.error.URLError as e:
             raise Error("Movebank could not be reached ({}). Check the internet connection.".format(
                 getattr(e, "reason", e)))
@@ -177,8 +199,9 @@ class Session(object):
         r = self.open(query, timeout)
         try:
             raw = r.read()
-        except (TimeoutError, socket.timeout, OSError) as e:
-            raise Error("Movebank stopped answering ({}). Try again.".format(e))
+        except (TimeoutError, socket.timeout, OSError, http.client.HTTPException) as e:
+            # an answer cut off part way (IncompleteRead) passed this, and ended in the unexpected-error report
+            raise Error("Movebank stopped answering ({}). Try again.".format(str(e) or type(e).__name__))
         finally:
             r.close()
         return dict((k.lower(), v) for k, v in r.headers.items()), raw
@@ -210,8 +233,18 @@ def license_terms(session, study_id):
     account has not yet accepted them, else None. Asks for the fixes of
     one instant in the year 1900, so no data come back either way."""
     head, raw = session.get("entity_type=event&study_id={}{}".format(study_id, _TINY))
-    if head.get("accept-license") == "true" or raw.lstrip()[:1] == b"<":
+    if head.get("accept-license") == "true":
         return raw
+    if raw.lstrip()[:1] == b"<":
+        # HTML that does not carry Movebank's accept-license mark is not license terms: taken for them,
+        # "No data available." was shown as the study's terms to accept (independent review, 2026-12-25).
+        # Every study seen answered its first data request with the mark and its terms.
+        Error, _c = _errors()
+        words = plain(raw)[:400]
+        raise Error("Movebank answered: {}{}".format(
+            words, " The account {} may see this study but not download it. Ask the study's owner for access "
+                   "through the study's page: {}".format(session.user, STUDY_PAGE.format(study_id))
+            if "no data" in words.lower() else ""))
     return None
 
 
@@ -260,12 +293,18 @@ def fetch_study(session, rec, folder, date_from=None, date_to=None, step=None, c
     os.makedirs(folder, exist_ok=True)
 
     # sensor types: the service gives their numbers, Movebank's files their names
+    # When the table cannot be read, the study was loaded with every sensor type empty and without a word.
+    # The number is then written in place of the name, and the caller warns. A server that asks for a
+    # pause is not asked for the study's fixes next: that ends the run.
     sensors = {}
     try:
         for r in session.table("entity_type=tag_type"):
             sensors[r.get("id", "")] = r.get("external_id") or r.get("name") or ""
-    except Exception:                                            # noqa: BLE001
-        pass
+    except Exception as e:                                       # noqa: BLE001
+        if getattr(e, "status", 0) == 429:
+            raise
+        sensors = {}
+    sensors_known = bool(sensors)
 
     query = "entity_type=event&study_id={}&attributes=all".format(study_id)
     if date_from:
@@ -312,8 +351,8 @@ def fetch_study(session, rec, folder, date_from=None, date_to=None, step=None, c
                 last_len = len(row)
                 if i_dep is not None and i_animal is not None and len(row) > max(i_dep, i_animal) and row[i_dep]:
                     deployments.setdefault(row[i_dep], row[i_animal])
-                w.writerow(row + [sensors.get(row[i_sensor], "") if i_sensor is not None and i_sensor < len(row) else "",
-                                  name])
+                sensor = row[i_sensor] if i_sensor is not None and i_sensor < len(row) else ""
+                w.writerow(row + [sensors.get(sensor) or sensor, name])
                 if rows % 20000 == 0:
                     if cancelled is not None and cancelled():
                         raise Cancelled()
@@ -380,7 +419,8 @@ def fetch_study(session, rec, folder, date_from=None, date_to=None, step=None, c
     readme = os.path.join(folder, "README_{}.txt".format(stem))
     with open(readme, "w", encoding="utf-8", newline="\r\n") as f:
         f.write(readme_text(rec, session.user, terms_text, date_from, date_to, rows))
-    return {"data": data_path, "reference": reference, "readme": readme, "rows": rows}
+    return {"data": data_path, "reference": reference, "readme": readme, "rows": rows,
+            "sensors_known": sensors_known}
 
 
 class _Chain(object):

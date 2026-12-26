@@ -62,16 +62,28 @@ namespace WildlifeTools.OnlineData.Era5
 
         internal const string NoKey = "No Copernicus key is saved on this computer. Save one on the tab Copernicus account.";
 
-        private readonly HttpClient _http;
+        private readonly HttpClient _http;          // for the requests that carry the key: it follows no redirect
+        private readonly HttpClient _plain;         // for the question that carries none
 
         internal CopernicusAccount()
         {
-            _http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
-            _http.DefaultRequestHeaders.UserAgent.ParseAdd("WildlifeTools-AddIn (Jenness Enterprises; ArcGIS Pro)");
-            _http.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+            // A redirect is not followed with the key. .NET sends a request's own headers on to the address it
+            // is pointed to, so the key would reach another computer (independent review, 25 December 2026;
+            // Copernicus was never seen to answer so).
+            _http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(60) };
+            _plain = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+            foreach (HttpClient client in new[] { _http, _plain })
+            {
+                client.DefaultRequestHeaders.UserAgent.ParseAdd("WildlifeTools-AddIn (Jenness Enterprises; ArcGIS Pro)");
+                client.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+            }
         }
 
-        public void Dispose() => _http.Dispose();
+        public void Dispose()
+        {
+            _http.Dispose();
+            _plain.Dispose();
+        }
 
         /// <summary>The page of a dataset where its licence is accepted.</summary>
         internal static string LicencePage(string dataset) =>
@@ -281,7 +293,7 @@ namespace WildlifeTools.OnlineData.Era5
         internal async Task<List<string>> RequiredLicencesAsync(string dataset, CancellationToken ct)
         {
             using (var req = new HttpRequestMessage(HttpMethod.Get, Api + "/catalogue/v1/collections/" + Uri.EscapeDataString(dataset)))
-            using (HttpResponseMessage resp = await SendAsync(req, ct).ConfigureAwait(false))
+            using (HttpResponseMessage resp = await SendAsync(req, ct, keyed: false).ConfigureAwait(false))
             {
                 if (!resp.IsSuccessStatusCode)
                 {
@@ -380,14 +392,19 @@ namespace WildlifeTools.OnlineData.Era5
             }
         }
 
-        private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
+        private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct, bool keyed = true)
         {
-            return await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            return await (keyed ? _http : _plain).SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         }
 
         private static string Problem(HttpStatusCode status)
         {
             int code = (int)status;
+            if (code >= 300 && code < 400)
+            {
+                return "Copernicus answered by pointing to another address. The window sends your key to Copernicus's own "
+                    + "address only, so it did not follow. Try again later; if it goes on, please report it.";
+            }
             return code == 429
                 ? "Copernicus is limiting requests from this account or this computer. Wait a few minutes and try again."
                 : code >= 500

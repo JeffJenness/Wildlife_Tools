@@ -25,6 +25,10 @@
 //
 //   dotnet build WildlifeTools -c Release        (ArcGIS Pro closed)
 //   dotnet run --project claude_tests/BurnPanelRender -- <output folder>
+//
+// With --offline it makes NO request: it checks only the line under the
+// list (BurnPanel.SearchNote) and stops. With --dll <path> it loads that
+// DLL in place of the built add-in (a compile-only DLL from obj will do).
 
 using System;
 using System.IO;
@@ -46,12 +50,19 @@ internal static class Program
 
     private static int Main(string[] args)
     {
-        string outDir = args.Length > 0 ? args[0] : Directory.GetCurrentDirectory();
-        Directory.CreateDirectory(outDir);
+        bool offline = args.Contains("--offline");
+        int at = Array.IndexOf(args, "--dll");
+        string dllGiven = at >= 0 && at + 1 < args.Length ? args[at + 1] : null;
+        string outDir = args.Where((a, i) => !a.StartsWith("--") && (at < 0 || i != at + 1)).FirstOrDefault()
+            ?? Directory.GetCurrentDirectory();
+        if (!offline)
+        {
+            Directory.CreateDirectory(outDir);
+        }
         int rc = 1;
         var t = new Thread(() =>
         {
-            try { rc = Run(outDir); }
+            try { rc = Run(outDir, offline, dllGiven); }
             catch (Exception ex) { Console.WriteLine("THREW: " + ex); }
         });
         t.SetApartmentState(ApartmentState.STA);
@@ -81,9 +92,9 @@ internal static class Program
         }
     }
 
-    private static int Run(string outDir)
+    private static int Run(string outDir, bool offline, string dllGiven)
     {
-        string dll = FindDll();
+        string dll = dllGiven ?? FindDll();
         if (dll == null || !File.Exists(dll))
         {
             Console.WriteLine("Built add-in DLL not found: " + dll);
@@ -98,7 +109,43 @@ internal static class Program
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
         Assembly asm = Assembly.LoadFrom(dll);
         Type panelType = asm.GetType("WildlifeTools.OnlineData.BurnSeverity.BurnPanel", true);
-        bool ok = true;
+
+        // The line under the list, with no request. The catalog search stops at 2,000 fires, oldest first, and
+        // the note that says so must go by what the catalog gave, not by what a polygon study area kept of it
+        // (independent review, 2026-12-25: with a polygon layer the note was never shown).
+        MethodInfo noteOf = panelType.GetMethod("SearchNote", Any);
+        const string What = "2019 to 2024; touching Forests";
+        string Note(int found, int inRectangle, bool polygons, bool add = false, int added = 0) => (string)noteOf.Invoke(
+            null, new object[] { "MTBS", What, found, inRectangle, polygons, add, added });
+        string most = 2000.ToString("N0"), rest = 1988.ToString("N0");
+        var notes = new (string Name, bool Ok, string Got)[]
+        {
+            ("polygon layer, the catalog gave 2,000: the list may be incomplete, and says so",
+             Note(12, 2000, true).Contains("THE LIST MAY BE INCOMPLETE") && Note(12, 2000, true).Contains(rest + " more in the rectangle"),
+             Note(12, 2000, true)),
+            ("polygon layer, the catalog gave 2,000 and none touches: not a plain 'no fire matches'",
+             Note(0, 2000, true).StartsWith("No MTBS fire among the first " + most + " matches") && Note(0, 2000, true).Contains("THE LIST MAY BE INCOMPLETE"),
+             Note(0, 2000, true)),
+            ("polygon layer, the catalog gave fewer: nothing about the limit",
+             !Note(12, 1999, true).Contains("INCOMPLETE") && Note(12, 1999, true).EndsWith("are not listed."), Note(12, 1999, true)),
+            ("no polygons, 2,000 listed: the note as it was",
+             Note(2000, 2000, false).EndsWith("Only the first " + most + " are listed: narrow the search."), Note(2000, 2000, false)),
+            ("an ordinary search: as it was", Note(3, 3, false) == "3 MTBS fires match (" + What + ").", Note(3, 3, false)),
+            ("nothing found while adding: as it was",
+             Note(0, 0, false, true) == "No MTBS fire matches (" + What + "). The list is unchanged.", Note(0, 0, false, true)),
+            ("one found while adding: as it was",
+             Note(1, 1, false, true, 1) == "1 MTBS fire matches (" + What + "); 1 added to the list.", Note(1, 1, false, true, 1)),
+        };
+        foreach (var n in notes.Where(n => !n.Ok))
+        {
+            Console.WriteLine("NOTE FAILED: " + n.Name + " -> " + n.Got);
+        }
+        Console.WriteLine(notes.All(n => n.Ok) ? "NOTES OK (" + notes.Length + ")" : "NOTES FAILED");
+        if (offline)
+        {
+            return notes.All(n => n.Ok) ? 0 : 1;
+        }
+        bool ok = notes.All(n => n.Ok);
         foreach (string program in new[] { "MTBS", "RAVG", "BAER" })
         {
             var panel = (FrameworkElement)Activator.CreateInstance(panelType);

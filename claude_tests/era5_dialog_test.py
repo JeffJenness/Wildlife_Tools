@@ -30,6 +30,7 @@ Run with Pro's Python:
 import datetime
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -42,7 +43,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLBOXES = os.path.join(HERE, "..", "WildlifeTools", "Toolboxes")
 sys.path.insert(0, HERE)
-from stand_in_service import no_internet, pointed  # noqa: E402
+from stand_in_service import StandIn, no_internet, pointed  # noqa: E402
 
 guard = no_internet()
 import arcpy  # noqa: E402
@@ -172,8 +173,8 @@ d = Dialog()
 names = [p_.name for p_ in d.params]
 check("parameters: these, in this order", names == [
     "study_area", "extent", "dataset", "variables", "time_step", "date_from", "date_to", "day_utc_offset", "units",
-    "out_netcdf", "max_output_gb", "max_wait_minutes", "plan_only", "time_steps_written", "run_summary", "out_layers",
-    "out_waves_netcdf"], str(names))
+    "out_netcdf", "max_output_gb", "max_wait_minutes", "plan_only", "out_file", "time_steps_written", "run_summary",
+    "out_layers", "out_waves_netcdf"], str(names))
 check("parameters: NONE holds the key (it is never in a model, a script or the history)", not any(
     w in (p_.name + " " + p_.displayName).lower() for p_ in d.params for w in ("key", "token", "password", "secret")))
 check("parameters: what the tool starts with", d.P["dataset"].valueAsText == "ERA5" and d.P["time_step"].valueAsText == "Daily"
@@ -187,9 +188,14 @@ check("parameters: the choices offered are the engine's own", d.P["dataset"].fil
 check("parameters: the limits and the look before the run are in one group, which may stay closed (each has a value)",
       {p_.name for p_ in d.params if p_.category} == {"max_output_gb", "max_wait_minutes", "plan_only"}
       and len({p_.category for p_ in d.params if p_.category}) == 1)
-check("parameters: the netCDF file is the tool's output, and four values are given back",
-      d.P["out_netcdf"].direction == "Output" and [p_.name for p_ in d.params if p_.parameterType == "Derived"]
-      == ["time_steps_written", "run_summary", "out_layers", "out_waves_netcdf"])
+# (25 December 2026: while the file to write was an OUTPUT parameter, ArcGIS deleted an existing file of that name
+# before the tool's code ran. It is an input now, and the file written is the first of the values given back.)
+check("parameters: the name of the netCDF file is an INPUT of the tool, so that ArcGIS does not delete an earlier "
+      "file of that name before the run; five values are given back, the file written first",
+      d.P["out_netcdf"].direction == "Input" and [p_.name for p_ in d.params if p_.parameterType == "Derived"]
+      == ["out_file", "time_steps_written", "run_summary", "out_layers", "out_waves_netcdf"]
+      and [p_.name for p_ in d.params if p_.direction == "Output"][0] == "out_file",
+      (d.P["out_netcdf"].direction, [p_.name for p_ in d.params if p_.parameterType == "Derived"]))
 check("the tool is in the toolbox's list and in the Data Tools toolset", pyt.ERA5ClimateData in pyt.Toolbox().tools
       and pyt.ERA5ClimateData().category == "Data Tools" and pyt.ERA5ClimateData().label == "ERA5 Climate Data")
 check("the tool's outputs are checked for where they are written, as every tool's are",
@@ -286,8 +292,20 @@ check("an output in a folder that is not there", s.get("out_netcdf", ("", ""))[0
 with open(os.path.join(folder, "there.nc"), "wb") as fh:
     fh.write(b"an earlier file")
 s = Dialog(**dict(GOOD, out_netcdf=os.path.join(folder, "there.nc"))).said()
-check("an output file that exists: a warning that ArcGIS removes it when the run starts, whatever the run then does",
-      s.get("out_netcdf", ("", ""))[0] == "warning" and "ArcGIS removes it when the run starts" in s["out_netcdf"][1], str(s))
+check("an output file that exists: a warning that a run replaces it only when the new file is whole",
+      s.get("out_netcdf", ("", ""))[0] == "warning" and "A run replaces it when the new file is whole" in s["out_netcdf"][1]
+      and "fails or is cancelled leaves it as it is" in s["out_netcdf"][1], str(s))
+held_ = open(os.path.join(folder, "there.nc"), "rb")
+s = Dialog(**dict(GOOD, out_netcdf=os.path.join(folder, "there.nc"))).said()
+held_.close()
+check("an output file that exists and is open in a program: a warning that the run would stop at its start",
+      s.get("out_netcdf", ("", ""))[0] == "warning" and "is open in a program" in s["out_netcdf"][1]
+      and "would stop at its start" in s["out_netcdf"][1], str(s))
+arcpy.env.overwriteOutput = False
+s = Dialog(**dict(GOOD, out_netcdf=os.path.join(folder, "there.nc"))).said()
+arcpy.env.overwriteOutput = True
+check("an output file that exists, where ArcGIS is set not to let tools replace datasets: an error",
+      s.get("out_netcdf", ("", ""))[0] == "error" and "already exists" in s["out_netcdf"][1], str(s))
 s = Dialog(**dict(GOOD, max_output_gb=0)).said()
 check("a size limit of nothing", s.get("max_output_gb", ("", ""))[0] == "error")
 s = Dialog(**dict(GOOD, variables=[E.T2M.label, E.SST.label, E.SNOW_DEPTH.label], dataset="ERA5-Land")).said()
@@ -318,6 +336,24 @@ check("... and an error where they may not be", s.get("out_netcdf", ("", ""))[0]
 arcpy.env.overwriteOutput = True
 check("... waves alone go to the file that was named, and other choices write no second file: nothing is said",
       Dialog(**dict(GOOD, variables=[E.WAVES.label])).said() == {} and Dialog(**GOOD).said() == {})
+# both files of an earlier run are there (independent review, 2026-12-25: the warning named the first only)
+main_ = GOOD["out_netcdf"]
+made_main_ = not os.path.isfile(main_)
+if made_main_:
+    with open(main_, "wb") as fh:
+        fh.write(b"an earlier file")
+s = Dialog(**dict(GOOD, variables=[E.T2M.label, E.WAVES.label])).said()
+check("waves with other choices, and BOTH files of an earlier run exist: the warning speaks of both",
+      s.get("out_netcdf", ("", ""))[0] == "warning" and s["out_netcdf"][1].startswith("This file exists.")
+      and side in s["out_netcdf"][1] and "replaced when the run ends well" in s["out_netcdf"][1], str(s))
+held_ = open(side, "rb")
+s = Dialog(**dict(GOOD, variables=[E.T2M.label, E.WAVES.label])).said()
+held_.close()
+check("... and when a program has the waves' file open, it says that a run would stop at its start",
+      s.get("out_netcdf", ("", ""))[0] == "warning" and side in s["out_netcdf"][1]
+      and "is open in a program, so a run would stop at its start" in s["out_netcdf"][1], str(s))
+if made_main_:
+    os.remove(main_)
 os.remove(side)
 s = Dialog(**dict(GOOD, max_wait_minutes=0)).said()
 check("a wait of no minutes", s.get("max_wait_minutes", ("", ""))[0] == "error")
@@ -383,6 +419,8 @@ with pointed(E, Service=stand_in, stored_key=lambda: "a-key-from-the-test"):
     check("... four days on the study area's own clock (UTC-6), with the right values",
           got["ws10"].shape[0] == 4 and attrs["days_clock"] == "UTC-6"
           and all(np.allclose(got[c][2], want[c], atol=2e-4) for c in want))
+    check("... the tool gives back the file it wrote", "out_file" in P
+          and str(P["out_file"].valueAsText or "") == out_path, str(P.get("out_file") and P["out_file"].valueAsText))
     check("... the tool gives back the number of time steps and a layer for each variable",
           P["time_steps_written"].value == 4 and sorted(str(P["out_layers"].valueAsText).split(";"))
           == sorted("wind_" + c for c in ("ws10", "wd10", "u10", "v10", "steady10")), str(P["out_layers"].valueAsText))
@@ -526,6 +564,18 @@ with pointed(E, Service=stand_in, stored_key=lambda: "a-key-from-the-test"):
     check("cancelled while waiting: a warning, no error, no file, and the request is taken out of the queue",
           msgs.all("error") == "" and "Cancelled. No netCDF file was written." in msgs.all("warning")
           and not os.path.exists(os.path.join(folder, "cancel.nc")) and fake.dismissed == ["job1"], msgs.all())
+    check("cancelled while waiting: the run says that the request was taken out of Copernicus's queue, and says "
+          "nothing of an earlier file where there was none",
+          "The request was taken out of Copernicus's queue." in msgs.all("message")
+          and "earlier file" not in msgs.all("warning"), msgs.all())
+    fake = Fake(statuses=["accepted"])
+    with open(os.path.join(folder, "cancel_kept.nc"), "wb") as fh:
+        fh.write(b"an earlier file")
+    with pointed(E, _sleep=cancel_at_the_first_wait):
+        P, msgs = run_tool(**dict(GOOD, out_netcdf=os.path.join(folder, "cancel_kept.nc")))
+    check("cancelled while waiting, with an earlier file of the name: the file is as it was, and the run says so",
+          open(os.path.join(folder, "cancel_kept.nc"), "rb").read() == b"an earlier file"
+          and "The earlier file of that name is as it was." in msgs.all("warning"), msgs.all())
     # the add-in's window hands the tool TEXT: a rectangle of degrees with no coordinate system, the dates as
     # year-month-day, the numbers as text (Era5Actions.RunToolAsync)
     fake = Fake()
@@ -565,10 +615,18 @@ for plan_flag, name in ((True, "a look"), (False, "a run")):
         check("through ArcGIS, a look that names an existing file as its output: the file is STILL THERE",
               os.path.isfile(kept) and open(kept, "rb").read() == b"an earlier file" and "no features" in said, said)
     else:
-        # not a wish, a fact to know: ArcGIS removes an existing output before the tool's code runs
-        print("NOTE  through ArcGIS, a run that fails after naming an existing file as its output: the file is %s" % (
-            "still there" if os.path.isfile(kept) else "gone (ArcGIS removed it before the tool's code ran)"))
+        # (until 25 December 2026 ArcGIS removed the file before the tool's code ran: the name was an OUTPUT)
+        check("through ArcGIS, a run that fails after naming an existing file: the file is STILL THERE",
+              os.path.isfile(kept) and open(kept, "rb").read() == b"an earlier file", "the file is gone")
         check("through ArcGIS, the tool's own words reach the user", "no features" in said, said)
+try:
+    arcpy.jenness.ERA5ClimateData(study_area=EMPTY, date_from="2025-01-30", date_to="2025-02-02",
+                                  out_netcdf=os.path.join(folder, "a_new_name.nc"))
+    said = "(no error)"
+except arcpy.ExecuteError:
+    said = arcpy.GetMessages(2)
+check("through ArcGIS, a file name that is not there yet is taken by the input box, and the tool's own code is reached",
+      "no features" in said and "000732" not in said and "does not exist" not in said, said)
 
 # the arguments in the order and the text forms the add-in's window sends them (Era5Actions.RunToolAsync): ArcGIS
 # takes every one, and the tool's own code is reached (it stops at the empty study area, before any request)
@@ -584,6 +642,129 @@ except arcpy.ExecuteError:
     said = arcpy.GetMessages(2)
 check("through ArcGIS, the window's arguments (EVERY choice, each quoted, the units by their words, dates and numbers "
       "as text, in the tool's order) are all accepted", "no features" in said and "000800" not in said and "invalid" not in said.lower(), said)
+
+# ---- whole runs through ArcGIS itself, against a stand-in for the Climate Data Store on this computer ---------------
+# The tool loads its engine afresh at every run, so the stand-in's address is written INTO the copy of the engine,
+# with a made-up key in place of the reader of the stored one: the stored key is never read, and nothing leaves
+# this computer.
+KEY = "11111111-2222-3333-4444-555555555555"
+JSON = {"Content-Type": "application/json"}
+
+
+def keyed(status, answer):
+    def handler(req):
+        if req.headers.get("private-token") != KEY:
+            return 401, JSON, json.dumps({"title": "Authentication failed"})
+        return status, JSON, json.dumps(answer(req) if callable(answer) else answer)
+    return handler
+
+
+with StandIn() as web:
+    maker = Fake()
+
+    def made_file(job_):
+        p_ = os.path.join(work, "store_" + job_ + ".nc")
+        if not os.path.exists(p_):
+            maker.fetch("fake://" + job_, p_)
+        return p_
+
+    web.answer("/api/catalogue/v1/collections/", handler=lambda req: (200, JSON, json.dumps(
+        maker.collection(req.path.split("/")[-1]))))
+    web.answer(lambda req: req.path.endswith("/costing"), json={"id": "size", "cost": 1.0, "limit": 121000.0})
+    web.answer(lambda req: req.path.endswith("/execution"), handler=keyed(201, lambda req: {
+        "jobID": maker.submit(req.path.split("/")[-2], req.json()["inputs"]), "status": "accepted"}))
+    web.answer("/api/retrieve/v1/processes/", json={"inputs": {k: {"schema": {}} for k in (
+        "variable", "year", "month", "day", "time", "area", "data_format", "download_format", "product_type")}})
+    web.answer("/api/profiles/v1/account/verification/pat", handler=keyed(200, {"email": "someone@example.org"}))
+    web.answer("/api/profiles/v1/account/licences", handler=keyed(200, {"licences": [
+        {"id": "cc-by", "revision": 1}, {"id": "terms-of-use-cds", "revision": 13}]}))
+    web.answer(lambda req: req.path.endswith("/results"), handler=keyed(200, lambda req: {"asset": {"value": {
+        "href": web.url + "store/" + req.path.split("/")[-2] + ".nc", "type": "application/netcdf",
+        "file:size": os.path.getsize(made_file(req.path.split("/")[-2]))}}}))
+    web.answer("/api/retrieve/v1/jobs/", method="DELETE", handler=keyed(200, {"status": "dismissed"}))
+    web.answer("/api/retrieve/v1/jobs/", handler=keyed(200, {"status": "successful"}))
+    web.answer("/store/", handler=lambda req: (200, {"Content-Type": "application/netcdf"},
+                                               open(made_file(os.path.basename(req.path)[:-3]), "rb").read()))
+    with io.open(os.path.join(copy_dir, "era5_climate.py"), "a", encoding="utf-8", newline="\n") as fh:
+        fh.write(
+            "\n\n# ---- written by era5_dialog_test.py: a stand-in on this computer, and a made-up key\n"
+            "_RealService = Service\n\n\n"
+            "class Service(_RealService):\n"
+            "    pause = 0\n    waits = (0,)\n    retry_pause = 0\n    trouble_waits = (0.02,)\n    fetch_waits = (0,)\n\n"
+            "    def __init__(self, key=None, base=%r, timeout=10):\n"
+            "        _RealService.__init__(self, key, base, timeout)\n\n\n"
+            "def stored_key():\n    return %r\n" % (web.url + "api", KEY))
+
+    def sent():
+        return len(web.asked(lambda req: req.path.endswith("/execution")))
+
+    def through_arcgis(**values):
+        """(the result or None, the tool's messages)."""
+        try:
+            got_ = arcpy.jenness.ERA5ClimateData(**values)
+            return got_, arcpy.GetMessages()
+        except arcpy.ExecuteError:
+            return None, arcpy.GetMessages()
+
+    ask = dict(study_area=AREA, date_from="2025-01-30", date_to="2025-02-02")
+    first_nc = os.path.join(folder, "arcgis_run.nc")
+    result, text = through_arcgis(out_netcdf=first_nc, **ask)
+    check("through ArcGIS, a whole run under a new name: the file is written, and the first value of the result is the "
+          "file, the second the number of time steps", result is not None and os.path.isfile(first_nc)
+          and os.path.normcase(result.getOutput(0)) == os.path.normcase(first_nc) and result.getOutput(1) == "4",
+          text[-400:])
+    check("through ArcGIS: the stored key was not read (the made-up one went to the stand-in), and two requests were sent",
+          sent() == 2 and all(r.headers.get("private-token") == KEY for r in web.asked(
+              lambda req: req.path.endswith("/execution"))), sent())
+    first_bytes = open(first_nc, "rb").read() if os.path.isfile(first_nc) else b""
+    try:
+        os.rename(first_nc, first_nc)
+        held_now = False
+    except OSError:
+        held_now = True
+    check("through ArcGIS: the layers the tool made keep the file open, as layers of a map do", held_now)
+
+    # the same name again, for other dates: the tool's own layers hold the file; it removes them and replaces the file
+    before_ = sent()
+    result, text = through_arcgis(out_netcdf=first_nc, study_area=AREA, date_from="2025-03-03", date_to="2025-03-04")
+    check("through ArcGIS, the same name again while the tool's own layers show the file: the run goes through, the "
+          "layers are removed when the new file is whole, and the file is replaced",
+          result is not None and os.path.normcase(result.getOutput(0)) == os.path.normcase(first_nc)
+          and result.getOutput(1) == "2" and open(first_nc, "rb").read() != first_bytes
+          and "(a layer of this Python session)" in text and "removed so that the file could be replaced" in text
+          and not os.path.exists(os.path.join(folder, "arcgis_run_2.nc")), text[-600:])
+    now_bytes = open(first_nc, "rb").read()
+
+    # a run that fails at Copernicus leaves the earlier file, though the tool's layers show it
+    web.answer("/api/retrieve/v1/jobs/job4", handler=keyed(200, {"status": "failed", "title": "its reason"}))
+    web._rules.insert(0, web._rules.pop())                       # asked before the rule that answers every job
+    before_ = sent()
+    result, text = through_arcgis(out_netcdf=first_nc, study_area=AREA, date_from="2025-04-03", date_to="2025-04-04")
+    check("through ArcGIS, a run that fails at Copernicus: the earlier file, its statistics and its metadata are as they "
+          "were", result is None and sent() == before_ + 1 and "could not make the data" in text
+          and open(first_nc, "rb").read() == now_bytes and os.path.isfile(first_nc + ".aux.xml")
+          and os.path.isfile(first_nc + ".xml") and not os.path.exists(first_nc + ".part"), text[-400:])
+
+    # a file that a program holds, with no layer of it: the run stops before anything is asked
+    dummy = os.path.join(folder, "held_by_a_program.nc")
+    with open(dummy, "wb") as fh:
+        fh.write(b"an earlier file")
+    hold = open(dummy, "rb")
+    before_, asked_before = sent(), len(web.requests)
+    result, text = through_arcgis(out_netcdf=dummy, **ask)
+    hold.close()
+    check("through ArcGIS, a file that is open in a program and shown by no layer: the run stops before anything is "
+          "asked of Copernicus, and the file is as it was", result is None and "is open in another program" in text
+          and "nothing was asked of Copernicus" in text and len(web.requests) == asked_before
+          and open(dummy, "rb").read() == b"an earlier file", text[-400:])
+    arcpy.env.overwriteOutput = False
+    asked_before = len(web.requests)
+    result, text = through_arcgis(out_netcdf=dummy, **ask)
+    arcpy.env.overwriteOutput = True
+    check("through ArcGIS, where tools may not replace datasets: a file that exists is refused, and nothing is asked",
+          result is None and "already exists" in text and len(web.requests) == asked_before
+          and open(dummy, "rb").read() == b"an earlier file", text[-400:])
+    check("through ArcGIS: every request was one the stand-in expected", web.unanswered == [], str(web.unanswered)[:300])
 
 # ---- the help: the page in the toolbox's table, and the sidecar in step with the tool itself
 import xml.etree.ElementTree as ET  # noqa: E402

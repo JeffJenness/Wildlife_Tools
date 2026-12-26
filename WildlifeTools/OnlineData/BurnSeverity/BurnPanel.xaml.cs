@@ -76,8 +76,8 @@ namespace WildlifeTools.OnlineData.BurnSeverity
             ["BAER"] = new ProgramInfo
             {
                 About = "The Burned Area Emergency Response (BAER) imagery support program, of the USDA Forest Service and the "
-                    + "U.S. Geological Survey, maps fires for BAER teams within days of containment. The team checks the first map "
-                    + "in the field and produces the soil burn severity map, which describes the fire's effect on the soil and "
+                    + "U.S. Geological Survey, classifies fires from satellite images for BAER teams within days of containment. The team checks that classification "
+                    + "in the field and produces the final soil burn severity, which describes the fire's effect on the soil and "
                     + "ground cover, not on the vegetation canopy.",
                 Products = new[] { "Soil burn severity (4 classes)" },
                 ProductNote = "The image service carries the soil burn severity the Forest Service has published, from 2017, and not "
@@ -94,6 +94,7 @@ namespace WildlifeTools.OnlineData.BurnSeverity
         private int _toolMessages;
         private bool _toolSaidCancelled;
         private DispatcherTimer _mapTimer;
+        private string _areaLost;             // what to say of a study area that is no longer there, until another is chosen
 
         /// <summary>MTBS, RAVG or BAER. Set by the window before it is shown.</summary>
         public string Program { get; private set; } = "MTBS";
@@ -161,8 +162,9 @@ namespace WildlifeTools.OnlineData.BurnSeverity
 
         private async Task RefreshAreasAsync()
         {
-            object keep = (AreaBox.SelectedItem as GbifActions.AreaChoice)?.Layer;
-            int keepKind = (AreaBox.SelectedItem as GbifActions.AreaChoice)?.Kind ?? GbifActions.AreaChoice.KindWorld;
+            var kept = AreaBox.SelectedItem as GbifActions.AreaChoice;
+            object keep = kept?.Layer;
+            int keepKind = kept?.Kind ?? GbifActions.AreaChoice.KindWorld;
             List<GbifActions.AreaChoice> list;
             try
             {
@@ -179,6 +181,20 @@ namespace WildlifeTools.OnlineData.BurnSeverity
                 AreaBox.Items.Add(a);
             }
             int pick = list.FindIndex(a => a.Kind == keepKind && ReferenceEquals(a.Layer, keep));
+            // A study area that is no longer in the list (another map became active, or the layer was
+            // removed) cannot be kept, and the window says so: the choice went back to "No study area"
+            // without a word (independent review, 2026-12-25). The note stays until one is chosen again.
+            if (pick < 0 && kept != null)
+            {
+                _areaLost = kept.Kind == GbifActions.AreaChoice.KindLayer
+                    ? "The study area \"" + kept.Label + "\" is not in the map that is active now, so no study area is chosen. "
+                      + "Choose it again when its map is active."
+                    : "No map is active now, so the study area is no longer the map's extent, and no study area is chosen.";
+            }
+            else if (keepKind != GbifActions.AreaChoice.KindWorld)
+            {
+                _areaLost = null;
+            }
             AreaBox.SelectedIndex = pick < 0 ? 0 : pick;
             _filling = false;
             ShowAreaNote();
@@ -220,7 +236,7 @@ namespace WildlifeTools.OnlineData.BurnSeverity
         {
             var a = AreaBox.SelectedItem as GbifActions.AreaChoice;
             AreaNote.Text = a == null ? "" : a.Kind == GbifActions.AreaChoice.KindWorld
-                ? "No study area: fires anywhere. Give a fire name or years."
+                ? (_areaLost == null ? "" : _areaLost + " ") + "No study area: fires anywhere. Give a fire name or years."
                 : a.Note ?? "";
         }
 
@@ -228,6 +244,7 @@ namespace WildlifeTools.OnlineData.BurnSeverity
         {
             if (!_filling)
             {
+                _areaLost = null;             // the user chose for themselves
                 ShowAreaNote();
             }
         }
@@ -235,6 +252,37 @@ namespace WildlifeTools.OnlineData.BurnSeverity
         // =====================================================================
         //  listing the fires
         // =====================================================================
+        /// <summary>What the line under the list says after a search. <paramref name="inRectangle"/> is how
+        /// many fires the catalog gave, BEFORE a polygon study area chose among them: the catalog search
+        /// stops at <see cref="BurnClient.Most"/> fires, oldest first, so it is that number, and not the
+        /// number left after the polygons, that says whether the list may be short. (Tested after the
+        /// polygons, the note was never shown with a polygon layer, and the newest fires were missing
+        /// without a word: independent review, 2026-12-25.)</summary>
+        internal static string SearchNote(string program, string what, int found, int inRectangle, bool polygons,
+            bool add, int added)
+        {
+            bool short_ = inRectangle >= BurnClient.Most;
+            string limit = !short_ ? ""
+                : polygons
+                    ? " THE LIST MAY BE INCOMPLETE: a search reads at most " + N0(BurnClient.Most) + " fires, oldest first, "
+                      + "and the rectangle around the study area holds at least that many, so later fires that touch "
+                      + "the study area may be missing. Narrow the search (fewer years, or a name)."
+                    : " Only the first " + N0(BurnClient.Most) + " are listed: narrow the search.";
+            if (found == 0)
+            {
+                return (short_
+                        ? "No " + program + " fire among the first " + N0(BurnClient.Most) + " matches (" + what + ")."
+                        : "No " + program + " fire matches (" + what + ").")
+                    + (add ? " The list is unchanged." : "") + limit;
+            }
+            return (found == 1 ? "1 " + program + " fire matches" : N0(found) + " " + program + " fires match")
+                + " (" + what + ")"
+                + (polygons && inRectangle > found ? "; " + N0(inRectangle - found)
+                      + " more in the rectangle around the study area do not touch it and are not listed" : "")
+                + (add ? "; " + N0(added) + " added to the list." : ".")
+                + limit;
+        }
+
         private void OnSearchKey(object sender, KeyEventArgs e)
         {
             if (e.Key == Key.Enter)
@@ -367,15 +415,7 @@ namespace WildlifeTools.OnlineData.BurnSeverity
                     y0.HasValue || y1.HasValue ? (y0 == y1 ? y0.ToString() : (y0?.ToString() ?? "the start") + " to " + (y1?.ToString() ?? "now")) : null,
                     hasArea ? "touching " + area.Label : null,
                 }.Where(s => s != null));
-                ListNote.Text = found.Count == 0
-                    ? "No " + Program + " fire matches (" + what + ")." + (add ? " The list is unchanged." : "")
-                    : (found.Count == 1 ? "1 " + Program + " fire matches" : N0(found.Count) + " " + Program + " fires match")
-                      + " (" + what + ")"
-                      + (polygons && inRectangle > found.Count ? "; " + N0(inRectangle - found.Count)
-                            + " more in the rectangle around the study area do not touch it and are not listed" : "")
-                      + (add ? "; " + N0(added) + " added to the list." : ".")
-                      + (found.Count >= BurnClient.Most ? " Only the first " + N0(BurnClient.Most) + " are listed: narrow the search." : "");
-                ListNote.Text += futureNote;
+                ListNote.Text = SearchNote(Program, what, found.Count, inRectangle, polygons, add, added) + futureNote;
                 ShowChecked();
             }
             catch (OperationCanceledException)
@@ -518,9 +558,10 @@ namespace WildlifeTools.OnlineData.BurnSeverity
                     Program = Program,
                     // One entry for each checked ROW. A fire can have several assessments, each a row of its
                     // own, and the fire's identifier alone would bring them all: the map ID after the colon
-                    // names the one that is checked. (The catalog gives some older fires no map ID.)
+                    // names the one that is checked. (The catalog gives some older fires no map ID, which
+                    // is -1 here; a map ID of 0 is a map ID, and is passed as ":0".)
                     FireIds = on.Where(f => f.Id.Length > 0)
-                        .Select(f => f.Fire.MapId > 0 ? f.Id + ":" + f.Fire.MapId.ToString(CultureInfo.InvariantCulture) : f.Id)
+                        .Select(f => f.Fire.MapId >= 0 ? f.Id + ":" + f.Fire.MapId.ToString(CultureInfo.InvariantCulture) : f.Id)
                         .Distinct().ToList(),
                     YearFrom = on.Where(f => f.Year > 0).Select(f => (int?)f.Year).Min(),
                     YearTo = on.Where(f => f.Year > 0).Select(f => (int?)f.Year).Max(),

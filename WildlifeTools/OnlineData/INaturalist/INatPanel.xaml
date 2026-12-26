@@ -209,7 +209,7 @@
               <TextBlock Text="Stated accuracy no more than" VerticalAlignment="Center" />
               <TextBox x:Name="AccuracyBox" Width="80" Height="24" Margin="8,0,0,0" VerticalContentAlignment="Center"
                        LostFocus="OnChoiceChanged"
-                       ToolTip="Keep only observations whose observer stated a location accuracy below this many meters. Observations that state no accuracy are left out. Empty for no limit." />
+                       ToolTip="Keep only observations whose observer stated a location accuracy of this many meters or less. Observations that state no accuracy are left out. Empty for no limit." />
               <TextBlock Text="meters (observations stating none are left out)" VerticalAlignment="Center" Margin="8,0,0,0" />
             </StackPanel>
 

@@ -820,6 +820,266 @@ check("older form, no catalog: a continuous raster is then summarized over its w
       len(rows) == 1 and rows[0][8] == ROWS * COLS and close(rows[0][12], RAMP.mean()), rows)
 B.search = no_catalog
 
+# ---- two bundles saved under one file name; the project's geoprocessing environments
+#      (independent review, 2026-12-25)
+def zip_of(src_dir, name, into):
+    os.makedirs(into)
+    path = os.path.join(into, name)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z_:
+        for base_, _d, files_ in os.walk(src_dir):
+            for fn_ in files_:
+                z_.write(os.path.join(base_, fn_), os.path.relpath(os.path.join(base_, fn_), os.path.dirname(src_dir)))
+    return path
+
+
+home7 = os.path.join(work, "home7")
+os.makedirs(home7)
+gdb7 = arcpy.management.CreateFileGDB(home7, "fires.gdb")[0]
+zip_a = zip_of(os.path.join(bundle, "mtbs"), "Museum.zip", os.path.join(work, "download_1"))
+zip_b = zip_of(os.path.join(bundle, "baer"), "Museum.zip", os.path.join(work, "download_2"))
+m = Msgs()
+ra = BB.run(zip_a, gdb7, out_perimeters=os.path.join(gdb7, "p_a"), messages=m)
+folder_a = os.path.join(home7, BB.FOLDER, "Museum")
+files_a = sorted(os.path.relpath(os.path.join(b, fn), folder_a) for b, _d, fs in os.walk(folder_a) for fn in fs)
+m = Msgs()
+rb = BB.run(zip_b, gdb7, out_perimeters=os.path.join(gdb7, "p_b"), messages=m)
+check("two bundles saved under one file name: the second is unpacked into a folder of its own beside the first, and the "
+      "run loads its fire alone (it loaded the first bundle's fire again)",
+      ra["fires"] == 1 and rb["fires"] == 1 and m.has("Unpacked the zip file into " + folder_a + "_2")
+      and m.has("The bundle holds 1 fire.") and [x[0] for x in arcpy.da.SearchCursor(os.path.join(gdb7, "p_b"), ["fire_name"])]
+      == ["JOHNSON 2"], (ra["fires"], rb["fires"], m.lines[:3]))
+check("two bundles saved under one file name: the first bundle's folder is as it was",
+      files_a == sorted(os.path.relpath(os.path.join(b, fn), folder_a) for b, _d, fs in os.walk(folder_a) for fn in fs)
+      and not os.path.isdir(os.path.join(folder_a, "baer")), files_a[:3])
+m = Msgs()
+BB.run(zip_a, gdb7, messages=m)
+check("the first zip loaded again: its own folder is used again, and no third folder is made",
+      m.has("Unpacked the zip file into " + folder_a + ".") and sorted(os.listdir(os.path.join(home7, BB.FOLDER)))
+      == ["Museum", "Museum_2"], (m.lines[:1], os.listdir(os.path.join(home7, BB.FOLDER))))
+
+# the same fire again under the same zip name, its files of the same names and SIZES and other contents (as the portal's
+# bundle of one fire in another projection): every file that differs is unpacked again
+again = os.path.join(work, "again", "mtbs", MT.lower())
+shutil.copytree(mt_dir, again)
+write_raster(os.path.join(again, os.path.basename(mt + "dnbr.tif")), (DNBR + 7).astype(np.int16), 26912, nodata=-32768)
+same_size = os.path.getsize(os.path.join(again, os.path.basename(mt + "dnbr.tif"))) == os.path.getsize(mt + "dnbr.tif")
+zip_c = zip_of(os.path.join(work, "again", "mtbs"), "Museum.zip", os.path.join(work, "download_3"))
+BB.run(zip_c, gdb7, messages=Msgs())
+got7 = arcpy.RasterToNumPyArray(os.path.join(gdb7, "MTBS_WOODBURY_2019_dnbr"), nodata_to_value=-32768)
+check("a file of the same name and size and other contents is unpacked again: the raster loaded is the later bundle's "
+      "(a file was kept when its size alone was the same)",
+      same_size and np.array_equal(got7[DNBR != -32768], (DNBR + 7)[DNBR != -32768]),
+      (same_size, int(got7[0, 0]), int(DNBR[0, 0])))
+
+gdb8 = arcpy.management.CreateFileGDB(home7, "with_environments.gdb")[0]
+try:
+    arcpy.env.extent = arcpy.Extent(X0 + 2 * CELL, YTOP - 6 * CELL, X0 + 7 * CELL, YTOP - 2 * CELL)
+    arcpy.env.cellSize = 90
+    arcpy.env.outputCoordinateSystem = arcpy.SpatialReference(5070)
+    r8 = BB.run(bundle, gdb8, messages=Msgs())
+    kept8 = (arcpy.env.cellSize, arcpy.env.outputCoordinateSystem.factoryCode, arcpy.env.extent is not None)
+finally:
+    arcpy.env.extent = None
+    arcpy.env.cellSize = None
+    arcpy.env.outputCoordinateSystem = None
+d8 = arcpy.Describe(os.path.join(gdb8, "MTBS_WOODBURY_2019_dnbr6"))
+check("an Extent, a Cell Size and an Output Coordinate System set in the project: each raster is still copied with its own "
+      "cells, extent and projection, and they are as they were after the run",
+      (d8.width, d8.height, d8.meanCellWidth, d8.spatialReference.factoryCode) == (COLS, ROWS, CELL, 26912)
+      and np.array_equal(arcpy.RasterToNumPyArray(os.path.join(gdb8, "MTBS_WOODBURY_2019_dnbr6"), nodata_to_value=0), DNBR6)
+      and kept8 == ("90", 5070, True), (d8.width, d8.height, d8.meanCellWidth, d8.spatialReference.factoryCode, kept8))
+
+# ---- whose raster a name is (independent review, 2026-12-25, and Jeff's decision of that day: "Fire ID.")
+#      Two fires of one name and year had the same raster names, and the second fire's were numbered ..._2; a later
+#      bundle of the second fire alone then replaced the FIRST fire's rasters.
+CA, OR = "CA3982012144020190608", "OR4400012100020190608"
+names_src = os.path.join(work, "names_src")
+
+
+def camp(event, map_id, folder=names_src, assessment="Extended", counts=None):
+    d_ = os.path.join(folder, "mtbs", event.lower())
+    if not os.path.isdir(d_):
+        os.makedirs(d_)
+    stem = os.path.join(d_, "mtbs_%s_%d_20190705_20200707_" % (event.lower(), map_id))
+    write_raster(stem + "dnbr6.tif", classes_inside(counts or DNBR6_COUNTS, 0), 26912, colors=True)
+    write_perimeter(stem + "burn_bndy.shp", 26912, {
+        "Event_ID": event, "Incid_Name": "CAMP", "Incid_Type": "Wildfire", "Map_ID": map_id, "Map_Prog": "MTBS",
+        "Asmnt_Type": assessment, "BurnBndAc": 26.7, "Ig_Date": datetime.datetime(2019, 6, 8)})
+
+
+def summary_text(path):
+    return (arcpy.metadata.Metadata(path).summary or "") if arcpy.Exists(path) else ""
+
+
+def class_counts(path):
+    return sorted((int(v), int(n)) for v, n in arcpy.da.SearchCursor(path, ["Value", "Count"])) if arcpy.Exists(path) else []
+
+
+camp(CA, 5001)
+camp(OR, 5002, counts=[(1, 100), (2, 20)])
+gdb9 = arcpy.management.CreateFileGDB(work, "names.gdb")[0]
+m9 = Msgs()
+r9 = BB.run(names_src, gdb9, messages=m9)
+ca9, or9 = os.path.join(gdb9, "MTBS_CAMP_2019_%s_dnbr6" % CA), os.path.join(gdb9, "MTBS_CAMP_2019_%s_dnbr6" % OR)
+check("names: two fires of one name and year in one bundle BOTH have their fire ID in the raster's name, and none is numbered",
+      sorted(r9["rasters"]) == sorted([ca9, or9]) and not arcpy.Exists(os.path.join(gdb9, "MTBS_CAMP_2019_dnbr6"))
+      and not arcpy.Exists(os.path.join(gdb9, "MTBS_CAMP_2019_dnbr6_2")), r9["rasters"])
+check("names: each is its own fire's raster, and the run says which rasters were named with the fire ID and why",
+      class_counts(ca9) == sorted(DNBR6_COUNTS) and class_counts(or9) == [(1, 100), (2, 20)]
+      and m9.has("2 rasters were named with the fire's ID, in the form MTBS_name_year_fireID_product")
+      and m9.has("MTBS_CAMP_2019_%s_dnbr6 (another fire of this run has the same name and year)" % CA), m9.lines)
+# a bundle of ONE of them, into a workspace where the other fire's raster has the plain name
+one_src = os.path.join(work, "one_src")
+camp(CA, 5001, folder=one_src)
+gdb10 = arcpy.management.CreateFileGDB(work, "one_then_other.gdb")[0]
+r10 = BB.run(one_src, gdb10, messages=Msgs())
+plain10 = os.path.join(gdb10, "MTBS_CAMP_2019_dnbr6")
+check("names: a fire alone in its bundle has the plain name", r10["rasters"] == [plain10] and CA in summary_text(plain10),
+      (r10["rasters"], summary_text(plain10)))
+other_src = os.path.join(work, "other_src")
+camp(OR, 5002, folder=other_src, counts=[(1, 100), (2, 20)])
+m11 = Msgs()
+r11 = BB.run(other_src, gdb10, messages=m11)
+or11 = os.path.join(gdb10, "MTBS_CAMP_2019_%s_dnbr6" % OR)
+check("names: a later bundle of ANOTHER fire of that name and year does not replace the first fire's raster: its own is "
+      "named with its fire ID, and the run says why",
+      r11["rasters"] == [or11] and class_counts(plain10) == sorted(DNBR6_COUNTS) and CA in summary_text(plain10)
+      and class_counts(or11) == [(1, 100), (2, 20)]
+      and m11.has("a raster of the plain name was already there, made for another fire"), (r11["rasters"], m11.lines))
+m12 = Msgs()
+r12 = BB.run(one_src, gdb10, messages=m12)
+check("names: the same fire's bundle again replaces its raster of the plain name, as before, and says nothing of fire IDs",
+      r12["rasters"] == [plain10] and not m12.has("named with the fire's ID"), (r12["rasters"], m12.lines))
+# two assessments of ONE fire in one bundle: the fire's ID is the same, so the later one carries its map ID
+two_src = os.path.join(work, "two_assessments_src")
+camp(CA, 5001, folder=two_src, assessment="Initial")
+camp(CA, 5003, folder=two_src, counts=[(1, 60), (2, 60)])
+gdb13 = arcpy.management.CreateFileGDB(work, "two_assessments.gdb")[0]
+r13 = BB.run(two_src, gdb13, messages=Msgs())
+first13, later13 = os.path.join(gdb13, "MTBS_CAMP_2019_dnbr6"), os.path.join(gdb13, "MTBS_CAMP_2019_5003_dnbr6")
+check("names: two assessments of ONE fire in one bundle: the first has the plain name and the later one its map ID (before: ..._2)",
+      sorted(r13["rasters"]) == sorted([first13, later13]) and class_counts(first13) == sorted(DNBR6_COUNTS)
+      and class_counts(later13) == [(1, 60), (2, 60)], r13["rasters"])
+
+# ---- the minor faults of the independent review (25 December 2026)
+from osgeo import ogr  # noqa: E402
+
+
+def one_fire(folder, event, map_id, name="CAMP", sub="", attrs=None, counts=None):
+    """A bundle folder with one MTBS fire: its six-class raster and its perimeter."""
+    d_ = os.path.join(folder, sub, "mtbs", event.lower()) if sub else os.path.join(folder, "mtbs", event.lower())
+    os.makedirs(d_)
+    stem = os.path.join(d_, "mtbs_%s_%d_20190705_20200707_" % (event.lower(), map_id))
+    write_raster(stem + "dnbr6.tif", classes_inside(counts or DNBR6_COUNTS, 0), 26912, colors=True)
+    a_ = {"Event_ID": event, "Incid_Name": name, "Incid_Type": "Wildfire", "Map_ID": map_id, "Map_Prog": "MTBS",
+          "Asmnt_Type": "Extended", "BurnBndAc": 26.7, "Ig_Date": datetime.datetime(2019, 6, 8)}
+    a_.update(attrs or {})
+    write_perimeter(stem + "burn_bndy.shp", 26912, a_)
+    return stem + "burn_bndy.shp"
+
+
+def perimeter_row(fc):
+    names = ["fire_name", "acres", "dnbr_offset", "dnbr_stddev", "greenness_t", "low_t", "moderate_t", "high_t"]
+    rows_ = [dict(zip(names, row)) for row in arcpy.da.SearchCursor(fc, names)] if arcpy.Exists(fc) else []
+    return rows_[0] if rows_ else {}
+
+
+# numbers that the bundle's perimeter leaves EMPTY. (A shapefile written by ArcGIS has 0 there; the portal's
+# own have nothing, and arcpy reads nothing as 0.)
+empty_src = os.path.join(work, "empty_src")
+shp14 = one_fire(empty_src, CA, 5001, attrs={"dNBR_offst": 0, "dNBR_stdDv": 5, "IncGreen_T": -150, "Low_T": 70,
+                                               "Mod_T": 280, "High_T": 520})
+ds14 = ogr.Open(shp14, 1)
+lyr14 = ds14.GetLayer(0)
+for ft in lyr14:
+    for nm in ("dNBR_stdDv", "IncGreen_T", "Mod_T"):
+        ft.SetFieldNull(ft.GetFieldIndex(nm))
+    lyr14.SetFeature(ft)
+ds14 = None
+check("(the test's own bundle: arcpy reads the perimeter's empty numbers as 0)",
+      [row for row in arcpy.da.SearchCursor(shp14, ["dNBR_stdDv", "IncGreen_T", "Mod_T", "Low_T"])] == [(0, 0, 0, 70)],
+      [row for row in arcpy.da.SearchCursor(shp14, ["dNBR_stdDv", "IncGreen_T", "Mod_T", "Low_T"])])
+gdb14 = arcpy.management.CreateFileGDB(work, "minor.gdb")[0]
+p14 = os.path.join(gdb14, "perims_empty")
+BB.run(empty_src, gdb14, out_perimeters=p14, messages=Msgs())
+row14 = perimeter_row(p14)
+check("numbers that the bundle's perimeter leaves empty are empty in the output, not 0; a number that IS 0 stays 0",
+      [row14.get(k) for k in ("dnbr_stddev", "greenness_t", "moderate_t")] == [None, None, None]
+      and [row14.get(k) for k in ("dnbr_offset", "low_t", "high_t")] == [0, 70, 520], row14)
+
+# 999 and -999 in a threshold
+nines_src = os.path.join(work, "nines_src")
+one_fire(nines_src, CA, 5001, attrs={"dNBR_offst": 3, "dNBR_stdDv": 5, "IncGreen_T": -999, "Low_T": 70, "Mod_T": 280,
+                                      "High_T": 999})
+p15 = os.path.join(gdb14, "perims_nines")
+BB.run(nines_src, gdb14, out_perimeters=p15, messages=Msgs())
+row15 = perimeter_row(p15)
+check("999 and -999 in a threshold of the bundle's perimeter are left empty, as 9999 is",
+      [row15.get(k) for k in ("greenness_t", "low_t", "moderate_t", "high_t")] == [None, 70, 280, None], row15)
+
+# perimeters inside a feature dataset
+arcpy.management.CreateFeatureDataset(gdb14, "utm12", arcpy.SpatialReference(26912))
+raises("refused: perimeters inside a feature dataset, which would take the dataset's coordinate system and not WGS 84",
+       lambda: BB.run(nines_src, gdb14, out_perimeters=os.path.join(gdb14, "utm12", "perims_fds")),
+       "not inside a feature dataset")
+check("... and nothing was written there", not arcpy.Exists(os.path.join(gdb14, "utm12", "perims_fds")))
+
+# a long fire name
+long_src = os.path.join(work, "long_src")
+LONG_NAME = "CALKR COMPLEX OF THE NORTH FORK AND THE SOUTH FORK AND MORE"          # 59 characters
+one_fire(long_src, CA, 5001, name=LONG_NAME)
+gdb16 = arcpy.management.CreateFileGDB(work, "long.gdb")[0]
+r16 = BB.run(long_src, gdb16, messages=Msgs())
+n16 = [os.path.basename(p_) for p_ in r16["rasters"]]
+check("a fire with a long name: the raster's name keeps its year and its product, and the fire's name is what is "
+      "shortened", len(n16) == 1 and n16[0].endswith("_2019_dnbr6") and n16[0].startswith("MTBS_CALKR_COMPLEX")
+      and len(n16[0]) <= 60, n16)
+
+# the same fire twice in one folder (the portal sends a fire in the UTM projection or in Albers)
+twice_src = os.path.join(work, "twice_src")
+one_fire(twice_src, CA, 5001, sub="utm")
+one_fire(twice_src, CA, 5001, sub="albers", counts=[(1, 100), (2, 20)])
+gdb17 = arcpy.management.CreateFileGDB(work, "twice.gdb")[0]
+m17 = Msgs()
+r17 = BB.run(twice_src, gdb17, messages=m17)
+all17 = " | ".join(m17.warnings)
+check("the same fire's bundle twice in one folder: one of the two is loaded, under the plain name",
+      [os.path.basename(p_) for p_ in r17["rasters"]] == ["MTBS_CAMP_2019_dnbr6"]
+      and class_counts(os.path.join(gdb17, "MTBS_CAMP_2019_dnbr6")) == [(1, 100), (2, 20)],
+      ([os.path.basename(p_) for p_ in r17["rasters"]], class_counts(os.path.join(gdb17, "MTBS_CAMP_2019_dnbr6"))))
+check("... and the warning says that the fire is there twice, which folder was loaded and which was not, and does not "
+      "say that the other folder holds nothing the tool can read",
+      "twice" in all17 and os.path.join("albers", "mtbs", CA.lower()) in all17
+      and os.path.join("utm", "mtbs", CA.lower()) in all17 and "no raster or perimeter it can read" not in all17, m17.warnings)
+
+# ---- the catalog says that requests are limited: it is not asked for the next program's fires
+two_old = os.path.join(work, "two_old")
+for prog, ev, nm in (("baer", "AZ3364611101320110529", "wallow"), ("ravg", "AZ3364611101320110601", "horse")):
+    d = os.path.join(two_old, prog, ev.lower())
+    os.makedirs(d)
+    write_raster(os.path.join(d, nm + "_barc4_utm.img"), BARC4, 32612, driver="HFA")
+limited_calls = []
+
+
+def limited(program, cancelled=None, with_geometry=True, limit=None, **criteria):
+    limited_calls.append(program)
+    raise B.FireError(B.limit_words("the.catalog", 120), 429, "", 120)
+
+
+kept_search = B.search
+B.search = limited
+out_two = os.path.join(work, "two_old_out")
+os.makedirs(out_two)
+m18 = Msgs()
+try:
+    r18 = BB.run(two_old, out_two, messages=m18)
+finally:
+    B.search = kept_search
+check("older form of two programs, and the catalog says that requests are limited: it is asked ONCE, the warning is "
+      "given once, and the rasters are loaded",
+      limited_calls == ["BAER"] and len([w for w in m18.warnings if "The fire catalog could not be read" in w]) == 1
+      and m18.warned("limiting requests") and len(r18["rasters"]) == 2, (limited_calls, m18.warnings, r18["rasters"]))
+
 print("\n%d passed, %d failed%s" % (passed, failed, " (and %d known faults not yet fixed)" % known if known else ""))
 B.search = REAL_SEARCH
 arcpy.management.ClearWorkspaceCache()

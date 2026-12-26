@@ -81,12 +81,15 @@ Cancelled = G.Cancelled
 class FireError(Exception):
     """A failure the user can act on; shown without a traceback. ``status``
     is the HTTP status when a service refused a request (None otherwise),
-    and ``detail`` the start of what it sent with the refusal."""
+    ``detail`` the start of what it sent with the refusal, and
+    ``retry_after`` the seconds it asked to be left alone (its Retry-After
+    header), or None."""
 
-    def __init__(self, message, status=None, detail=""):
+    def __init__(self, message, status=None, detail="", retry_after=None):
         Exception.__init__(self, message)
         self.status = status
         self.detail = detail
+        self.retry_after = retry_after
 
 
 def _c(value, name, r, g, b, mask=False):
@@ -194,7 +197,11 @@ FIELDS = [
      "The dNBR value at which the analyst set the start of the moderate class for this fire."),
     ("high_t", "High threshold", "LONG", None, "mod_t",
      "The dNBR value at which the analyst set the start of the high class for this fire."),
-    ("comment", "Comment", "TEXT", 255, "comment", "The analyst's comment on the assessment."),
+    # (2,000 characters. Measured on the whole catalog, 2026-12-25: the longest comment is 1,899 characters
+    # (RAVG; 615 in MTBS, 597 in BAER), and 1,006 of the 1,789 RAVG assessments had a comment longer than the
+    # 255 of the first releases, which cut it without a word, in 30 of them before the words that name the
+    # model used. A value longer than its field is still cut, and now the run says so: see cut_note.)
+    ("comment", "Comment", "TEXT", 2000, "comment", "The analyst's comment on the assessment."),
     ("map_id", "Map ID", "LONG", None, "map_id", "The portal's number for this assessment."),
     ("irwin_id", "IRWIN ID", "TEXT", 60, "irwinid", "The fire's identifier in the interagency IRWIN system, where it has one."),
     ("portal_url", "On the Burn Severity Portal", "TEXT", 200, None,
@@ -207,35 +214,87 @@ FIELDS = [
 # ---------------------------------------------------------------------------
 #  talking to the services
 # ---------------------------------------------------------------------------
-_last = [0.0]
+_last = [0.0]                         # when the last answer ENDED (see _open)
+# The run that is going on: how it looks for Cancel, how it warns, and the
+# servers that have said in this run that requests are limited ({host: the
+# error}). All None outside a run: _run sets them and run empties them.
+_RUN = {"cancelled": None, "warn": None, "refused": None}
+
+
+def limit_words(host, seconds=None):
+    """What is said of a server that answers that requests are limited
+    (429), with the time it asks for when it names one."""
+    return ("The service at {} is limiting requests from this connection just now (error 429{}). It was not "
+            "asked again. Wait {} and run the tool again.".format(
+                host, "; it asks for {}".format(span(seconds)) if seconds else "",
+                "that long" if seconds else "a few minutes"))
+
+
+def _wait(seconds, host=""):
+    """A wait before a request is made again. Outside a run it is one
+    plain sleep. During a run a wait of more than ten seconds is said in a
+    warning, and Cancel is looked at every second and ends the wait."""
+    cancelled, warn = _RUN["cancelled"], _RUN["warn"]
+    if cancelled is None:
+        time.sleep(seconds)
+        return
+    if seconds > 10 and warn is not None:
+        warn("The service at {} asked for {} before the next request. The tool waits that long and then asks "
+             "again; Cancel ends the wait.".format(host, span(seconds)))
+    left = float(seconds)
+    while left > 0:
+        if cancelled():
+            raise Cancelled()
+        time.sleep(min(1.0, left))
+        left -= 1.0
 
 
 def _open(url, data=None, timeout=180, headers=None):
+    # The pause is counted from the END of the last answer, not from when it
+    # was asked for: an answer that took longer than the pause was followed
+    # by the next request with no pause at all (independent review,
+    # 2026-12-25). _read stamps the time again when the body has been read.
     wait = PAUSE - (time.time() - _last[0])
     if wait > 0:
         time.sleep(wait)
-    _last[0] = time.time()
     h = {"User-Agent": USER_AGENT}
     h.update(headers or {})
     req = urllib.request.Request(url, data=data, headers=h)
     try:
-        return urllib.request.urlopen(req, timeout=timeout)
+        resp = urllib.request.urlopen(req, timeout=timeout)
+        _last[0] = time.time()
+        return resp
     except urllib.error.HTTPError as e:
         try:
             detail = e.read(4000).decode("utf-8", "replace")
         except Exception:                                        # noqa: BLE001
             detail = ""
+        _last[0] = time.time()
         raise FireError("The service returned an error ({}) for {}.".format(e.code, url.split("?")[0]),
-                        e.code, detail)
+                        e.code, detail, G.retry_after(e.headers))
     except (urllib.error.URLError, OSError) as e:
+        _last[0] = time.time()
         raise FireError("The service at {} could not be reached ({}). Check the internet connection, or try "
                         "again in a few minutes.".format(urllib.parse.urlsplit(url).netloc, getattr(e, "reason", e)))
 
 
 def _read(url, data=None, timeout=180, headers=None, tries=3):
     """The body and headers of a response. A request that failed for a
-    reason that may pass (the network, a 5xx, 408 or 429) is repeated up to
-    ``tries`` times; any other refusal is raised at once."""
+    reason that may pass (the network, a 5xx or 408) is repeated up to
+    ``tries`` times, after 2 and then 5 seconds, or after the time the
+    server asks for (Retry-After) when that is longer; when it asks for
+    more than G.LONGEST_PAUSE the request is not repeated. Any other
+    refusal is raised at once.
+
+    A server that says requests are limited (429) is NOT asked again: it
+    was asked three times within seven seconds, without a look at the time
+    it named (independent review, 2026-12-25). During a run no further
+    request goes to that server either: the refusal it gave is raised in
+    the request's place."""
+    host = urllib.parse.urlsplit(url).netloc
+    refused = _RUN["refused"]
+    if refused is not None and host in refused:
+        raise refused[host]
     last = None
     for attempt in range(tries):
         try:
@@ -244,15 +303,27 @@ def _read(url, data=None, timeout=180, headers=None, tries=3):
                 return resp.read(), dict(resp.headers)
             finally:
                 resp.close()
+                _last[0] = time.time()
         except FireError as e:
             last = e
-            if e.status is not None and 400 <= e.status < 500 and e.status not in (408, 429):
+            if e.status == 429:
+                limit = FireError(limit_words(host, e.retry_after), 429, e.detail, e.retry_after)
+                if refused is not None:
+                    refused[host] = limit
+                raise limit
+            if e.status is not None and 400 <= e.status < 500 and e.status != 408:
                 raise
         except (http.client.HTTPException, OSError) as e:        # the answer broke off part way
+            _last[0] = time.time()
             last = FireError("The service at {} stopped answering part way ({}). Try again in a few "
-                             "minutes.".format(urllib.parse.urlsplit(url).netloc, e))
+                             "minutes.".format(host, e))
         if attempt + 1 < tries:
-            time.sleep(2 + 3 * attempt)
+            asked = last.retry_after or 0
+            if asked > G.LONGEST_PAUSE:
+                raise FireError("The service at {} is in trouble (error {}) and asks for {} before the next request, "
+                                "which is longer than this tool waits. Run the tool again after that time.".format(
+                                    host, last.status, span(asked)), last.status, last.detail, asked)
+            _wait(max(2 + 3 * attempt, asked), host)
     raise last
 
 
@@ -282,9 +353,17 @@ def split_fire_ids(text):
     entry is a fire's event identifier, which stands for every assessment of
     the fire, or an identifier, a colon and a map ID
     (AZ3525811164320190721:10016328), which stands for that one assessment.
-    A fire named both ways has all its assessments."""
+    A fire named both ways has all its assessments.
+
+    The entries are separated by semicolons, commas, spaces or line ends.
+    Only semicolons and line ends were, so two IDs with a comma between
+    them were read as ONE ID, which found nothing (independent review,
+    2026-12-25); no fire ID or map ID holds a comma or a space."""
     ids, maps, whole = [], {}, set()
-    for entry in G.split_list(text or ""):
+    text = re.sub(r"\s*:\s*", ":", str(text or ""))                # "AZ...: 10016328" is one entry
+    for entry in (e.strip().strip("'\"") for e in re.split(r"[;,\s]+", text)):
+        if not entry:
+            continue
         event, sep, map_id = entry.partition(":")
         event, map_id = event.strip().upper(), map_id.strip()
         if not event:
@@ -412,7 +491,13 @@ def copy_raster_in(src, final, tries=3):
     only in the perimeters' name, so the error is not about the raster. It may therefore arrive after
     the raster has in fact been written: the raster is looked for before the copy is tried again, and
     a cleared workspace cache and a short wait come between tries. A copy that still will not go
-    through raises a FireError that says what to do, in place of the bare geodatabase error."""
+    through raises a FireError that says what to do, in place of the bare geodatabase error.
+
+    The copy is the raster AS IT IS. Copy Raster obeys the geoprocessing environments, so a project's
+    Extent, Cell Size, Snap Raster or Output Coordinate System would clip, resample or reproject the
+    cells here, and a lossy Compression would change their values, while the attribute table, the
+    summary and the messages went on describing the original (independent review, 2026-12-25). Those
+    environments are therefore set aside for this one call and are as they were after it."""
     import arcpy
 
     def there():
@@ -428,7 +513,9 @@ def copy_raster_in(src, final, tries=3):
             if arcpy.Exists(final):
                 arcpy.management.Delete(final)
             gone = not arcpy.Exists(final)
-            arcpy.management.CopyRaster(src, final)
+            with arcpy.EnvManager(extent=None, cellSize=None, snapRaster=None, outputCoordinateSystem=None,
+                                  mask=None, compression="LZ77"):
+                arcpy.management.CopyRaster(src, final)
             return final
         except Exception as e:                                   # noqa: BLE001
             last = e
@@ -443,6 +530,72 @@ def copy_raster_in(src, final, tries=3):
                     "earlier run, of the same name, was still in the map. Give the fire perimeters a new "
                     "name, or remove the earlier run's layers from the map, and run the tool again.".format(
                         os.path.basename(final), " ".join(str(last).split())[:300]))
+
+
+class _StillOpen(Exception):
+    """A raster of an earlier run could not be replaced in its folder: a program holds it open."""
+
+
+class _NotWritten(Exception):
+    """A finished raster could not be copied into the user's folder (no room, no permission)."""
+
+
+def put_in_folder(cut, final):
+    """Puts the finished GeoTIFF ``cut`` in place as ``final`` in the user's folder, with the .aux.xml
+    that holds its statistics and attribute table, replacing a raster of that name from an earlier run.
+
+    The earlier raster is replaced only by a whole new one: the new file is first copied into the
+    folder under another name and then put in the earlier one's place in a single step. Until that
+    step nothing of the earlier run has been touched, so a run that fetches nothing, and a run whose
+    copy fails, leave the earlier raster exactly as it was. (Before 2026-12-25 the raster was cut
+    straight into the folder, and a run in which the image service failed deleted the earlier one.)
+    Raises _StillOpen, with the earlier raster untouched, when Windows will not let the file be
+    replaced, which is what it answers while ArcGIS Pro or another program has it open; and
+    _NotWritten when the new file could not be copied into the folder at all."""
+    import shutil
+
+    temp = "{}.new{}".format(final, os.getpid())
+
+    def drop():
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+
+    try:
+        shutil.copyfile(cut, temp)
+    except OSError as e:
+        drop()
+        raise _NotWritten(str(e))
+    try:
+        os.replace(temp, final)
+    except OSError as e:
+        drop()
+        raise _StillOpen(str(e))
+    # what the earlier raster kept beside it describes the earlier cells: none of it may stay
+    for suffix in (".aux.xml", ".vat.dbf", ".vat.cpg", ".ovr", ".xml"):
+        try:
+            if os.path.exists(final + suffix):
+                os.remove(final + suffix)
+        except OSError:
+            pass
+    try:
+        if os.path.exists(cut + ".aux.xml"):
+            shutil.copyfile(cut + ".aux.xml", final + ".aux.xml")
+    except OSError:
+        pass                              # name_classes then builds the table with the geoprocessing tools
+    return final
+
+
+def cut_note(cut):
+    """The warning for text that was longer than its field and was cut, or None. ``cut`` is
+    {field name: [how many values, the field's length]}."""
+    if not cut:
+        return None
+    return "Some text was longer than its field holds and was cut to fit: {}.".format("; ".join(
+        "{} in {} (the field holds {} characters)".format(
+            "1 value" if n == 1 else "{} values".format(n0(n)), name, n0(length))
+        for name, (n, length) in sorted(cut.items())))
 
 
 def area_of(fire):
@@ -521,9 +674,11 @@ def _refusal(body):
     return text[:300] or "nothing"
 
 
-def fetch_classes(fire, how, tif, cell=30.0, attempt=0):
+def fetch_classes(fire, how, tif, cell=30.0, attempt=0, box=None):
     """Saves the classified cells in the rectangle around a fire as a
-    GeoTIFF (Web Mercator, the service's own grid). False when the
+    GeoTIFF (Web Mercator, the service's own grid). ``box`` is another
+    rectangle to ask for, in longitude and latitude: the one that holds
+    every perimeter of a fire the catalog lists more than once. False when the
     service has no raster for the fire's year; None when there is no
     such ``attempt``. MTBS has two sources: the U.S. Geological
     Survey's server (attempt 0), which lacks some years, and the Forest
@@ -534,7 +689,7 @@ def fetch_classes(fire, how, tif, cell=30.0, attempt=0):
     NoSuchCoverage and InvalidSubsetting; an image service answers such a
     request with an empty raster, which the caller finds). Any other
     refusal, and anything that is not a TIFF, raises FireError."""
-    b = box_of(fire)
+    b = box if box is not None else box_of(fire)
     year = year_of(fire)
     if b is None or year is None:
         return False
@@ -579,6 +734,259 @@ def fetch_classes(fire, how, tif, cell=30.0, attempt=0):
     return True
 
 
+def perimeter_cells(fire, width, height, gt):
+    """True for the cells of a Web Mercator grid (``width`` by ``height``
+    cells, geotransform ``gt``) that a fire's perimeter touches."""
+    from osgeo import gdal, ogr, osr
+
+    sr = osr.SpatialReference()
+    sr.ImportFromEPSG(3857)
+    # "MEM" is the driver's name from GDAL 3.11 on; "Memory", its older name, now brings a deprecation warning
+    mem = (ogr.GetDriverByName("MEM") or ogr.GetDriverByName("Memory")).CreateDataSource("fire")
+    lyr = mem.CreateLayer("p", sr, ogr.wkbMultiPolygon)
+    multi = ogr.Geometry(ogr.wkbMultiPolygon)
+    for poly in rings_of(fire):
+        g = ogr.Geometry(ogr.wkbPolygon)
+        for ring in poly:
+            r = ogr.Geometry(ogr.wkbLinearRing)
+            for lon, lat in ring:
+                r.AddPoint_2D(*merc(lon, lat))
+            r.CloseRings()
+            g.AddGeometry(r)
+        multi.AddGeometry(g)
+    feat = ogr.Feature(lyr.GetLayerDefn())
+    feat.SetGeometry(multi)
+    lyr.CreateFeature(feat)
+    mask_ds = gdal.GetDriverByName("MEM").Create("", width, height, 1, gdal.GDT_Byte)
+    mask_ds.SetGeoTransform(gt)
+    mask_ds.SetProjection(sr.ExportToWkt())
+    gdal.RasterizeLayer(mask_ds, [1], lyr, burn_values=[1], options=["ALL_TOUCHED=TRUE"])
+    return mask_ds.GetRasterBand(1).ReadAsArray() == 1
+
+
+def cells_of(tif):
+    """(the cells of a one-band raster as an array, its geotransform)."""
+    from osgeo import gdal
+
+    gdal.UseExceptions()
+    ds = gdal.Open(tif)
+    a = ds.GetRasterBand(1).ReadAsArray()
+    gt = ds.GetGeoTransform()
+    ds = None
+    return a, gt
+
+
+# ---------------------------------------------------------------------------
+#  which rows are one fire, and what a fire's raster is named
+# ---------------------------------------------------------------------------
+def fire_key(fire, index):
+    """What makes rows of the catalog one fire: its fire ID and year. A
+    row without a fire ID is a fire of its own."""
+    event = str((fire.get("properties") or {}).get("event_id") or "").strip().upper()
+    return (event, year_of(fire)) if event else ("", index)
+
+
+def fire_groups(program, fires):
+    """([(key, [indexes of the fire's rows])] in the order of each fire's
+    first row, the keys of the fires that share a name and a year with
+    another fire of the list). The catalog lists a fire once for each
+    assessment of it (Initial, Extended), so one fire can have several
+    rows; two FIRES of one name and year are another thing, and both get
+    their fire ID in the names of their rasters."""
+    groups, where = [], {}
+    for i, f in enumerate(fires):
+        key = fire_key(f, i)
+        if key not in where:
+            where[key] = len(groups)
+            groups.append((key, []))
+        groups[where[key]][1].append(i)
+    by_name = {}
+    for key, rows in groups:
+        f = fires[rows[0]]
+        plain = raster_name(program, (f.get("properties") or {}).get("incid_name"), year_of(f), "x").lower()
+        by_name.setdefault(plain, []).append(key)
+    shared = set(k for keys in by_name.values() if len(keys) > 1 for k in keys)
+    return groups, shared
+
+
+def raster_name(program, fire_name, year, short, ids=(), most=60):
+    """program_name_year_product, the name of a fire's raster; with
+    ``ids`` (a fire ID, a map ID) program_name_year_ID_product. A plain
+    name of up to ``most`` characters is as it always was. In a longer
+    one, and in a name with IDs, only the fire's NAME is cut, to the room
+    it has in the plain name: the year, the IDs and the product are never
+    cut. (A longer plain name was cut at its END, so the rasters of a fire
+    with a long name lost their product, or their year and product, and
+    were told apart only by _2, _3: independent review, 2026-12-25.)"""
+    ids = [re.sub(r"[^A-Za-z0-9]+", "", str(x)) for x in ids if x not in (None, "")]
+    ids = [x for x in ids if x]
+    tail = re.sub(r"[^A-Za-z0-9]+", "_", "{}_{}".format(year or "", short)).strip("_")
+    if not ids:
+        whole = safe_name("{}_{}_{}_{}".format(program, fire_name or "fire", year or "", short), 10 ** 6)
+        if len(whole) <= most:
+            return whole
+        return "{}_{}".format(safe_name("{}_{}".format(program, fire_name or "fire"),
+                                        max(len(str(program)) + 2, most - len(tail) - 1)), tail)
+    head = safe_name("{}_{}".format(program, fire_name or "fire"), max(len(str(program)) + 2, most - len(tail) - 1))
+    return re.sub(r"_+", "_", "_".join([head] + ([str(year)] if year else []) + ids + [
+        re.sub(r"[^A-Za-z0-9]+", "_", str(short)).strip("_")])).strip("_")
+
+
+def raster_path(ws, name, in_gdb):
+    return os.path.join(ws, name if in_gdb else name + ".tif")
+
+
+def raster_there(ws, name, in_gdb):
+    path = raster_path(ws, name, in_gdb)
+    if not in_gdb:
+        return os.path.isfile(path)
+    try:
+        import arcpy
+
+        return bool(arcpy.Exists(path))
+    except Exception:                                            # noqa: BLE001
+        return False
+
+
+def fire_id_in(raster):
+    """The fire ID a raster's metadata gives, in upper case: both burn
+    severity tools write "(fire ID ...)" into the summary of every raster
+    they make. "" when the metadata gives none or cannot be read."""
+    try:
+        import arcpy
+
+        text = arcpy.metadata.Metadata(raster).summary or ""
+    except Exception:                                            # noqa: BLE001
+        return ""
+    m = re.search(r"\(fire ID ([A-Za-z0-9_\-]+)", text)
+    return m.group(1).upper() if m and m.group(1).lower() != "unknown" else ""
+
+
+NAMED_SHARED = "shared"             # another fire of the run has the same name and year
+NAMED_BEFORE = "before"             # the fire already had a raster under its ID in the workspace
+NAMED_OTHER = "other"               # a raster of the plain name is there for another fire, or says no fire ID
+
+
+def choose_raster_name(ws, in_gdb, program, fire_name, year, short, event, shared, used, extra=None):
+    """(the name of a fire's raster, why it carries the fire ID or None).
+
+    The plain name, program_name_year_product, is the name in the
+    ordinary case. Two fires of one name and year had the same plain
+    name, and the second was written as ..._2, which said nothing of
+    which fire it was and, in a later run that found only that fire,
+    replaced the OTHER fire's raster (independent review, 2026-12-25).
+    The fire ID goes into the name (Jeff, 2026-12-25: "Fire ID.") when:
+      - another fire of this run has the same name and year (``shared``):
+        both get it;
+      - the fire already has a raster under its ID name in the workspace:
+        it goes on being used, so that a fire never ends with two;
+      - a raster of the plain name is already there and its metadata
+        gives another fire's ID, or none: that raster is left alone.
+    ``extra`` is a map ID, for the later of two rasters of ONE fire.
+    ``used`` holds the names this run has given, in lower case; a name
+    that is still taken (a fire without an ID) is numbered as before."""
+    event = re.sub(r"[^A-Za-z0-9]+", "", str(event or "")).upper()
+    more = [extra] if extra not in (None, "") else []
+    plain = raster_name(program, fire_name, year, short, more)
+    why = None
+    name = plain
+    if event:
+        with_id = raster_name(program, fire_name, year, short, [event] + more)
+        if shared:
+            why = NAMED_SHARED
+        elif raster_there(ws, with_id, in_gdb):
+            why = NAMED_BEFORE
+        elif raster_there(ws, plain, in_gdb) and fire_id_in(raster_path(ws, plain, in_gdb)) != event:
+            why = NAMED_OTHER
+        if why:
+            name = with_id
+    base, k = name, 2
+    while name.lower() in used:
+        name = "{}_{}".format(base, k)
+        k += 1
+    used.add(name.lower())
+    return name, why
+
+
+def named_with_id_words(named, program, most=12):
+    """What a run says of the rasters whose names carry the fire ID.
+    ``named`` is [(raster name, why)]."""
+    if not named:
+        return None
+    reasons = {NAMED_SHARED: "another fire of this run has the same name and year",
+               NAMED_BEFORE: "the fire already had a raster under this name, which was replaced",
+               NAMED_OTHER: "a raster of the plain name was already there, made for another fire or with no fire ID "
+                            "in its metadata, and it was left as it was"}
+    return ("{} named with the fire's ID, in the form {}_name_year_fireID_product, so that {} cannot be taken for "
+            "another fire's: {}{}. The raster field of the perimeters holds the name that was used.".format(
+                "1 raster was" if len(named) == 1 else "{} rasters were".format(n0(len(named))), program,
+                "it" if len(named) == 1 else "they",
+                "; ".join("{} ({})".format(n, reasons.get(w, w)) for n, w in named[:most]),
+                " and {} more".format(n0(len(named) - most)) if len(named) > most else ""))
+
+
+def fires_holding(program, fire, tif, cancelled=None, others=None):
+    """(the other fires of the program and the fire's year whose perimeter
+    holds EVERY classified cell of ``tif``, the raster cut for ``fire``;
+    the catalog's fires that were looked at, to be given again as
+    ``others`` for the fire's next raster).
+
+    A raster that covers a small part of its fire may hold the cells of
+    another fire: the image service holds one raster for a year, a mosaic
+    of the year's fires, and this tool keeps the cells inside the fire's
+    perimeter, so where two perimeters overlap it keeps the neighbour's
+    cells (independent review, 2026-12-25: all 863 cells of BAER's
+    Haywire 2022 lie inside Tunnel's perimeter and equal Tunnel's). It
+    cannot be shown which fire a cell was classified for, and a fire can
+    be in several pieces, so no cell is changed: the run names the other
+    fire (Jeff, 2026-12-25: "Leave cells in, but warn user."). The
+    catalog is asked ONCE for a fire, one page, for the fires of that
+    year whose rectangles meet the fire's. Never raises: no fire is named
+    when the catalog cannot be asked."""
+    if others is None:
+        others = []
+        try:
+            year = year_of(fire)
+            b = box_of(fire)
+            if year and b:
+                me = fire_key(fire, -1)[0]
+                seen = set()
+                for o in search(program, cancelled=cancelled, limit=PAGE, year_from=year, year_to=year, box=b):
+                    ev = fire_key(o, -1)[0]
+                    if ev and ev != me and ev not in seen and rings_of(o):
+                        seen.add(ev)
+                        others.append(o)
+        except Cancelled:
+            raise
+        except Exception:                                        # noqa: BLE001
+            others = []
+    holders = []
+    try:
+        a, gt = cells_of(tif)
+        mine = a > 0
+        if mine.any():
+            for o in others:
+                inside = perimeter_cells(o, a.shape[1], a.shape[0], gt)
+                if not (mine & ~inside).any():
+                    holders.append(o)
+    except Exception:                                            # noqa: BLE001
+        holders = []
+    return holders, others
+
+
+def fire_words(fire):
+    """'the TUNNEL fire of 2022 (fire ID AZ...)'."""
+    p = fire.get("properties") or {}
+    return "the {} fire{} (fire ID {})".format(
+        str(p.get("incid_name") or "").strip() or "unnamed",
+        " of {}".format(year_of(fire)) if year_of(fire) else "", p.get("event_id") or "unknown")
+
+
+ONE_RASTER = ("The image service holds one raster for a year, a mosaic of the year's fires, and this tool keeps the "
+              "cells inside the fire's perimeter. The service does not say which fire a cell was classified for, nor, "
+              "for a fire the catalog lists more than once (Initial and Extended), which assessment its cells show.")
+
+
 def cut_to_fire(src_tif, fire, out_tif, classes, keep_outside=False):
     """Writes the cells of ``src_tif`` that lie inside the fire's
     perimeter as a compressed GeoTIFF with a color table. Returns
@@ -603,27 +1011,7 @@ def cut_to_fire(src_tif, fire, out_tif, classes, keep_outside=False):
     sr = osr.SpatialReference()
     sr.ImportFromEPSG(3857)
     if not keep_outside:
-        # "MEM" is the driver's name from GDAL 3.11 on; "Memory", its older name, now brings a deprecation warning
-        mem = (ogr.GetDriverByName("MEM") or ogr.GetDriverByName("Memory")).CreateDataSource("fire")
-        lyr = mem.CreateLayer("p", sr, ogr.wkbMultiPolygon)
-        multi = ogr.Geometry(ogr.wkbMultiPolygon)
-        for poly in rings_of(fire):
-            g = ogr.Geometry(ogr.wkbPolygon)
-            for ring in poly:
-                r = ogr.Geometry(ogr.wkbLinearRing)
-                for lon, lat in ring:
-                    r.AddPoint_2D(*merc(lon, lat))
-                r.CloseRings()
-                g.AddGeometry(r)
-            multi.AddGeometry(g)
-        feat = ogr.Feature(lyr.GetLayerDefn())
-        feat.SetGeometry(multi)
-        lyr.CreateFeature(feat)
-        mask_ds = gdal.GetDriverByName("MEM").Create("", ds.RasterXSize, ds.RasterYSize, 1, gdal.GDT_Byte)
-        mask_ds.SetGeoTransform(gt)
-        mask_ds.SetProjection(sr.ExportToWkt())
-        gdal.RasterizeLayer(mask_ds, [1], lyr, burn_values=[1], options=["ALL_TOUCHED=TRUE"])
-        inside = mask_ds.GetRasterBand(1).ReadAsArray() == 1
+        inside = perimeter_cells(fire, ds.RasterXSize, ds.RasterYSize, gt)
         a = np.where(inside, a, 0).astype(np.uint8)
     else:
         a = a.astype(np.uint8)
@@ -911,8 +1299,37 @@ def safe_name(text, most=40):
 # ---------------------------------------------------------------------------
 #  asking the portal for data bundles
 # ---------------------------------------------------------------------------
+# The address is NEVER printed and never written into an output (Jeff, 2026-12-25: "Remove it."). The tool's
+# parameter is a hidden string, which ArcGIS shows as dots and writes as asterisks into the geoprocessing
+# history and the outputs' metadata; the messages say "the address you gave".
+BAD_ADDRESS = ("The email address for the data bundles does not look like an email address (name@place.org). Type "
+               "it again: the Geoprocessing pane shows the address as dots, so a slip cannot be seen there.")
+
+
 def valid_email(text):
     return bool(re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", str(text or "").strip()))
+
+
+def without_address(text, email):
+    """``text``, the portal's own words, with the email address taken out
+    of it. The address is never printed (see BAD_ADDRESS), and the portal's
+    answer to a request it does not take may repeat it; that answer went
+    into a warning as it came (found while the burn severity tools were
+    read for the independent review's entry on secrets in messages,
+    2026-12-25). The address is replaced in the forms it is known to take:
+    as typed, in any case, and URL-encoded. If the place after the @ is
+    still there after that, the address is there in a form this tool does
+    not know, and the words are not shown at all."""
+    out = str(text or "")
+    e = str(email or "").strip()
+    if not e or not out:
+        return out
+    for form in (e, urllib.parse.quote(e, safe=""), urllib.parse.quote_plus(e)):
+        out = re.sub(re.escape(form), "the address you gave", out, flags=re.I)
+    place = e.partition("@")[2]
+    if place and place.lower() in out.lower():
+        return "(its words are not shown here, because they repeat the address)"
+    return out
 
 
 def bundle_request(fires, products, projection):
@@ -937,7 +1354,7 @@ def request_bundles(email, fires, products, projection="UTM"):
     and to email a download link to ``email``. Returns the portal's
     message. Nothing is downloaded: the bundles arrive by email."""
     if not valid_email(email):
-        raise FireError("That does not look like an email address: {}".format(email))
+        raise FireError(BAD_ADDRESS)
     if len(fires) > MAX_BUNDLE_FIRES:
         raise FireError("The portal takes at most {} fires in one bundle request, and {} were found. Narrow the "
                         "years, the area or the name.".format(n0(MAX_BUNDLE_FIRES), n0(len(fires))))
@@ -957,11 +1374,13 @@ def request_bundles(email, fires, products, projection="UTM"):
     try:
         r = json.loads(text)
     except ValueError:
-        raise FireError("The portal did not confirm the bundle request. It answered: {}".format(text[:300]))
+        raise FireError("The portal did not confirm the bundle request. It answered: {}".format(
+            without_address(text[:300], email)))
     message = str(r.get("message") or "")
     if r.get("success") is True or "successfully" in message:
-        return message or "The request was accepted."
-    raise FireError("The portal did not accept the bundle request: {}".format(message or text[:300]))
+        return without_address(message, email) or "The request was accepted."
+    raise FireError("The portal did not accept the bundle request: {}".format(
+        without_address(message or text[:300], email)))
 
 
 # ---------------------------------------------------------------------------
@@ -988,10 +1407,17 @@ def check_workspace(path):
     return None
 
 
+def _work_folder(arcpy):
+    """The folder, inside ArcGIS's scratch folder, in which this run cuts its rasters before one of them
+    goes to the user's folder or geodatabase. ``run`` removes it however the run ends."""
+    return os.path.join(arcpy.env.scratchFolder, "burn_cut_{}".format(os.getpid()))
+
+
 def run(out_perimeters, **kwargs):
     """See ``_run``. Returns a dict: found, written, rasters (a list of
     paths), bundle_message."""
     import arcpy
+    import shutil
 
     try:
         auto = arcpy.env.autoCancelling
@@ -1002,6 +1428,11 @@ def run(out_perimeters, **kwargs):
             arcpy.env.autoCancelling = False
         return _run(out_perimeters, **kwargs)
     finally:
+        _RUN.update(cancelled=None, warn=None, refused=None)
+        try:
+            shutil.rmtree(_work_folder(arcpy), ignore_errors=True)   # also after a failed or cancelled run
+        except Exception:                                        # noqa: BLE001
+            pass
         if auto is not None:
             try:
                 arcpy.env.autoCancelling = auto
@@ -1036,6 +1467,8 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
         except Exception:                                        # noqa: BLE001
             return False
 
+    # what the requests of this run go by (see _read and _wait); run empties it
+    _RUN.update(cancelled=cancelled, warn=warn, refused={})
     program = str(program or "").upper()
     if program not in PROGRAMS:
         raise FireError("The program must be MTBS, RAVG or BAER.")
@@ -1053,7 +1486,7 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
         if why:
             raise FireError(why)
     if bundle_email and not valid_email(bundle_email):
-        raise FireError("That does not look like an email address: {}".format(bundle_email))
+        raise FireError(BAD_ADDRESS)
     this_year = datetime.date.today().year
     if year_from not in (None, "") and not (1984 <= int(year_from) <= this_year + 1):
         raise FireError("The first year must be between 1984 and this year.")
@@ -1063,10 +1496,20 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
     year_to = int(year_to) if year_to not in (None, "") else None
     if year_from and year_to and year_from > year_to:
         raise FireError("The first year is after the last year.")
+    # A FIRST year later than this one (next year is accepted, above) cannot
+    # bring a fire. It was asked for all the same, and the messages gave the
+    # years the wrong way round, "2027 to 2026" (independent review,
+    # 2026-12-25). The run now says so, asks nothing and writes an empty
+    # output.
+    late = bool(year_from and year_from > this_year)
+    if late:
+        warn("The first year, {0}, is later than this year, so no fire of it can be in the {1} catalog yet. The "
+             "catalog is not asked, and the output is empty.".format(year_from, program))
+        year_to = year_from
     # A last year later than this one is accepted (9999 is the easy way to say
     # "through the latest fires"): it is clamped, and the years that were not
     # available are named.
-    if year_to and year_to > this_year:
+    if year_to and year_to > this_year and not late:
         warn("Fires were asked for through {0}, but {1} not in the {2} catalog yet. The request is made "
              "through {3}.".format(
                  year_to,
@@ -1078,15 +1521,22 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
     # ---- where ---------------------------------------------------------------
     polygons = None
     box = None
+    boxes = [None]
     area_geoms = None
     if study_area is not None or extent is not None:
         try:
             polygons = G.study_area_polygons(study_area, extent)
         except G.GbifError as e:
             raise FireError(str(e))
-        xs = [p[0] for poly in polygons for p in poly[0]]
-        ys = [p[1] for poly in polygons for p in poly[0]]
-        box = (max(-180.0, min(xs)), max(-90.0, min(ys)), min(180.0, max(xs)), min(90.0, max(ys)))
+        # The catalog is searched by rectangle. One rectangle around a study area that lies across 180
+        # degrees of longitude runs from -180 to 180, the whole band of latitude round the world, so such
+        # a study area is asked for as two rectangles, one on each side (independent review, 2026-12-25).
+        import inaturalist_observations as _inat
+
+        boxes = _inat.boxes_for(polygons)
+        box = boxes[0]
+        if extent is not None and G.wide_rectangle_words(extent):
+            warn(G.wide_rectangle_words(extent))
         wgs = arcpy.SpatialReference(4326)
         area_geoms = [arcpy.Polygon(arcpy.Array([arcpy.Array([arcpy.Point(x, y) for x, y in ring]) for ring in poly]), wgs)
                       for poly in polygons]
@@ -1097,9 +1547,36 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
 
     say("{} ({}), a program of the {}. It maps fires in the United States and its territories only.".format(
         program, info["name"], info["agency"]))
-    criteria = dict(name=fire_name, year_from=year_from, year_to=year_to, box=box, fire_ids=ids)
+    criteria = dict(name=fire_name, year_from=year_from, year_to=year_to, fire_ids=ids)
     step(1, "Searching the fire catalog...")
-    fires = search(program, cancelled=cancelled, **criteria)
+    fires = []
+    if not late:
+        got = set()
+        for b in boxes:
+            for f in search(program, cancelled=cancelled, box=b, **criteria):
+                fid = str(f.get("id") or id(f))
+                if fid not in got:                               # a fire on both sides of 180 degrees comes twice
+                    got.add(fid)
+                    fires.append(f)
+        if len(boxes) > 1:
+            fires.sort(key=_catalog_order)
+            say("The study area lies across 180 degrees of longitude, so the catalog was asked for the fires of "
+                "its two parts: {}.".format(" and ".join(
+                    "longitude {} to {}".format(G._num(b[0]), G._num(b[2])) for b in boxes)))
+    # The catalog lists some assessments two or three times, in rows that differ only in the comment
+    # (seen for two RAVG fires, 2026-12-25). Each would be written, fetched and counted in the acres that
+    # many times, so one row of each is kept, the catalog's first, as the window's list does (FireRow.Key).
+    seen, once = set(), []
+    for f in fires:
+        fp = f.get("properties") or {}
+        key = (str(fp.get("event_id") or "").upper(), str(fp.get("map_id") or ""), str(fp.get("asmt_type") or ""),
+               str(fp.get("ig_date") or ""))
+        if key[0] and key[1] not in ("", "0", "None") and key in seen:
+            continue
+        seen.add(key)
+        once.append(f)
+    repeats = len(fires) - len(once)
+    fires = once
     where_words = area_words or ("the study area" if study_area is not None else "the rectangle" if box else None)
     if area_geoms:
         # the catalog searches by rectangle: keep the fires whose perimeter touches the study area itself
@@ -1119,6 +1596,27 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
             if touches:
                 kept.append(f)
         fires = kept
+    # A fire ID that brought no fire was passed over in silence, and the count of fires was followed by the
+    # whole list of IDs (independent review, 2026-12-25).
+    no_fire = []
+    if ids and not late:
+        have = set(str((f.get("properties") or {}).get("event_id") or "").upper() for f in fires)
+        no_fire = [i for i in ids if i not in have]
+        others = [w for w in ("the name" if fire_name and str(fire_name).strip() else None,
+                              "the years" if (year_from or year_to) else None,
+                              "the study area" if box is not None else None) if w]
+        if no_fire:
+            warn("{} brought no {} fire: {}{}. Check {} for a slip. The list is of the fires {} has mapped, so a "
+                 "fire that only another program mapped is not in it{}.".format(
+                     "1 of the fire IDs" if len(no_fire) == 1 and len(ids) > 1
+                     else "The fire ID" if len(ids) == 1
+                     else "{} of the {} fire IDs".format(n0(len(no_fire)), n0(len(ids))),
+                     program, ", ".join(no_fire[:20]),
+                     " and {} more".format(n0(len(no_fire) - 20)) if len(no_fire) > 20 else "",
+                     "it" if len(no_fire) == 1 else "them", program,
+                     "; and a fire must also match {} given with the IDs".format(
+                         " and ".join([", ".join(others[:-1])] + others[-1:]) if len(others) > 1 else others[0])
+                     if others else ""))
     left_out = 0
     if only_maps:
         # an entry "fire ID:map ID" asks for that one assessment of the fire, not for all of them
@@ -1149,6 +1647,11 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
         if (year_from or year_to) else None,
         "perimeters that touch {}".format(where_words) if where_words else None) if x)
     say("{} {} {} ({}).".format(n0(len(fires)), program, "fire matches" if len(fires) == 1 else "fires match", chosen))
+    if repeats:
+        say("The {} catalog lists {} more than once ({}), in rows that differ at most in the comment. Each "
+            "is written once, from the first of its rows.".format(
+                program, "1 of these assessments" if repeats == 1 else "some of these assessments",
+                "1 repeated row was left out" if repeats == 1 else "{} repeated rows were left out".format(n0(repeats))))
     if left_out:
         say("{} of these fires {} left out: the fire IDs name particular assessments (a fire ID, a colon "
             "and a map ID), and only those were asked for.".format(
@@ -1157,7 +1660,12 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
     if area_geoms and fires:
         say("The study area only selects the fires. Each fire that touches it is written whole, with the parts "
             "of it that lie outside the study area; nothing is clipped.")
-    if not fires:
+    if not fires and ids and not late:
+        # (the advice about the size of fires said nothing of a mistyped ID)
+        warn("No {} fire matches, so the output is empty. The request named {}, and {} brought no fire: see the "
+             "warning before this one.".format(
+                 program, "a fire ID" if len(ids) == 1 else "fire IDs", "it" if len(ids) == 1 else "none of them"))
+    elif not fires and not late:
         warn("No {} fire matches, so the output is empty. MTBS maps fires of at least 1,000 acres in the West "
              "and 500 acres in the East; RAVG and BAER map far fewer fires. Try a shorter part of the name, "
              "more years or a larger area.".format(program))
@@ -1174,10 +1682,10 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
             bundle_message = request_bundles(bundle_email, fires, wanted, bundle_projection or "UTM") or "requested"
             say("The request for the data {} of {} {} was sent to the Burn Severity Portal at {}, and the portal "
                 "accepted it. The portal is preparing {} now, while this tool goes on, and will send an email "
-                "to {} with a link.".format(
+                "with a link to the address you gave.".format(
                     "bundle" if len(fires) == 1 else "bundles", n0(len(fires)),
                     "fire" if len(fires) == 1 else "fires", datetime.datetime.now().strftime("%H:%M:%S"),
-                    "it" if len(fires) == 1 else "them", bundle_email))
+                    "it" if len(fires) == 1 else "them"))
         except FireError as e:
             warn("THE REQUEST FOR THE DATA BUNDLES WAS NOT MADE: {} The rest of the run goes on; run the tool "
                  "again with the email address to ask once more.".format(e))
@@ -1188,50 +1696,75 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
     rasters = {}                                   # index of the fire -> [paths]
     all_rasters = []
     if products and fires:
-        if len(fires) * len(products) > MANY_RASTERS:
+        # ONE request for a fire, a year and a product. The catalog lists a fire once for each assessment
+        # of it (Initial, Extended), and a request can name only a rectangle and a year, so every row of
+        # the fire was sent the same cells and wrote them twice (independent review, 2026-12-25:
+        # RAVG_RAMSEY_2012_cbi4 and ..._cbi4_2 differed in 0 of 8,902 cells). The service is now asked
+        # once, for the rectangle that holds every one of the fire's perimeters; each row keeps the cells
+        # inside its own perimeter; rows whose cells are the same name ONE raster.
+        groups, shared_names = fire_groups(program, fires)
+        todo = len(groups) * len(products)
+        if todo > MANY_RASTERS:
             warn("{} classified rasters will be fetched, one request each, which will take about {}. The tool "
-                 "can be cancelled at any time.".format(n0(len(fires) * len(products)),
-                                                        span(len(fires) * len(products) * 4.0)))
+                 "can be cancelled at any time.".format(n0(todo), span(todo * 4.0)))
         ws = str(raster_workspace).strip().replace("/", "\\").rstrip("\\")
         in_gdb = _mh.is_gdb_workspace(ws)
         scratch = arcpy.env.scratchFolder
+        # Every raster is cut in a folder of this run's own, inside the scratch folder, and reaches the
+        # user's folder or geodatabase only when it is whole (see put_in_folder).
+        work = _work_folder(arcpy)
+        os.makedirs(work, exist_ok=True)
+
+        def drop(path):
+            for old in (path, path + ".vat.dbf", path + ".aux.xml", path + ".ovr"):
+                try:
+                    if os.path.exists(old):
+                        os.remove(old)
+                except OSError:
+                    pass
+
         used = set()
         missing = []
         partial = []
         failed = []
+        still_open = []
+        with_id = []                               # (raster name, why its name carries the fire ID)
+        several = []                               # the fires this run has more than one row of
+        one_for_all = 0                            # rasters that more than one row names
+        own_cut = []                               # the later rasters of one fire, named with their map ID
         why_failed = ""
         in_a_row = 0
+        limited = False                            # every source of a raster has said that requests are limited
         done = 0
-        todo = len(fires) * len(products)
         today = datetime.date.today().strftime("%Y-%m-%d")
-        for i, f in enumerate(fires):
-            if in_a_row >= MAX_FAILS:
+        for key, idxs in groups:
+            if in_a_row >= MAX_FAILS or limited:
                 break
+            f = fires[idxs[0]]
             p = f["properties"]
+            boxes = [b for b in (box_of(fires[i]) for i in idxs) if b]
+            box = ((min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes),
+                    max(b[3] for b in boxes)) if boxes else None)
+            if len(idxs) > 1:
+                several.append("{} {} ({} assessments)".format(p.get("incid_name"), year_of(f), n0(len(idxs))))
+            others = None                              # the catalog's other fires near this one: asked for once
             for label in products:
                 if cancelled():
                     raise Cancelled()
-                if in_a_row >= MAX_FAILS:
+                if in_a_row >= MAX_FAILS or limited:
                     break
                 short, classes, how = info["products"][label]
                 done += 1
                 step(5 + 80.0 * done / todo, "Fetching {} of {}: {} {}".format(
                     n0(done), n0(todo), p.get("incid_name") or p.get("event_id"), year_of(f)))
-                base = safe_name("{}_{}_{}_{}".format(program, p.get("incid_name") or "fire", year_of(f), short), 60)
-                name = base
-                k = 2
-                while name.lower() in used:
-                    name = "{}_{}".format(base, k)
-                    k += 1
-                used.add(name.lower())
+                entry = "{} {} ({})".format(p.get("incid_name"), year_of(f), short)
                 raw = os.path.join(scratch, "fire_raw_{}.tif".format(os.getpid()))
-                cut = os.path.join(scratch if in_gdb else ws, name + ".tif")
-                areas = None
+                cuts = []                              # (row, scratch file, areas) from the source that answered
                 trouble = None
                 try:
                     for attempt in (0, 1):
                         try:
-                            got = fetch_classes(f, how, raw, attempt=attempt)
+                            got = fetch_classes(f, how, raw, attempt=attempt, box=box)
                         except FireError as e:
                             trouble = e                   # this source failed: the other one may still answer
                             continue
@@ -1239,62 +1772,173 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
                             break
                         if not got:
                             continue
-                        for old in (cut, cut + ".vat.dbf", cut + ".aux.xml", cut + ".ovr"):
-                            if os.path.exists(old):
-                                os.remove(old)
+                        for _i, part, _a in cuts:
+                            drop(part)
+                        cuts = []
                         try:
-                            areas = cut_to_fire(raw, f, cut, classes)
+                            for i in idxs:
+                                part = os.path.join(work, "cut_{}_{}.tif".format(os.getpid(), i))
+                                drop(part)
+                                cuts.append((i, part, cut_to_fire(raw, fires[i], part, classes)))
                         except Exception as e:                   # noqa: BLE001  (a raster that broke off part way)
                             trouble = FireError("The raster the service sent could not be read ({}).".format(e))
+                            for i in idxs:
+                                drop(os.path.join(work, "cut_{}_{}.tif".format(os.getpid(), i)))
+                            cuts = []
                             continue
-                        if areas is not None:
-                            write_statistics(cut)
+                        if any(a is not None for _i, _c, a in cuts):
                             break
                 finally:
                     try:
                         os.remove(raw)
                     except OSError:
                         pass
-                if areas is None:
+                for i, part, areas in cuts:
+                    if areas is None:
+                        drop(part)                     # this run's own scratch files, nothing else
+                kept = [c for c in cuts if c[2] is not None]
+                if not kept:
                     # a service that failed is not a service that has no raster: the two are reported apart
                     if trouble is not None:
-                        failed.append("{} {} ({})".format(p.get("incid_name"), year_of(f), short))
+                        failed.append(entry)
                         why_failed = str(trouble)
                         in_a_row += 1
+                        # A service that says requests are limited is not asked again in this run (_read).
+                        # When every source of this product has said so, the rasters that are left could
+                        # only fail without a request: the run stops asking and says how many are left.
+                        hosts = [urllib.parse.urlsplit(u).netloc
+                                 for u in ([GEOSERVER, IMAGERY] if how[0] == "wcs" else [IMAGERY])]
+                        if all(h in _RUN["refused"] for h in hosts):
+                            limited = True
                     else:
-                        missing.append("{} {} ({})".format(p.get("incid_name"), year_of(f), short))
+                        missing.append(entry)
                         in_a_row = 0
-                    try:
-                        os.remove(cut)
-                    except OSError:
-                        pass
                     continue
                 in_a_row = 0
-                write_class_table(cut, classes, areas=areas)     # Copy Raster carries the table along
-                whole = area_of(f)
-                have = sum(areas.values())
-                if whole > 0 and have < PARTIAL * whole:
-                    partial.append("{} {} ({}): {} of {} hectares, {}".format(
-                        p.get("incid_name"), year_of(f), short, n0(round(have / 10000.0)),
-                        n0(round(whole / 10000.0)),
-                        "less than 1 percent" if have < 0.01 * whole
-                        else "{} percent".format(int(round(100.0 * have / whole)))))
-                final = cut
-                if in_gdb:
-                    final = os.path.join(ws, name)
-                    copy_raster_in(cut, final)
+                for i, _part, areas in cuts:
+                    if areas is None:                  # this assessment's perimeter holds none of the cells
+                        missing.append("{} {} ({}; the assessment with map ID {})".format(
+                            p.get("incid_name"), year_of(f), short, fires[i]["properties"].get("map_id")))
+                # the rows whose perimeters keep the same cells have ONE raster
+                outs = []                              # [cells, scratch file, areas, [rows]]
+                for i, part, areas in kept:
+                    cells = cells_of(part)[0]
+                    same = next((o for o in outs if o[0].shape == cells.shape and bool((o[0] == cells).all())), None)
+                    if same is not None:
+                        same[3].append(i)
+                        drop(part)
+                    else:
+                        outs.append([cells, part, areas, [i]])
+                for n, (_cells, part, areas, rows_) in enumerate(outs):
+                    fi = fires[rows_[0]]
+                    pi = fi["properties"]
+                    name, why = choose_raster_name(ws, in_gdb, program, pi.get("incid_name"), year_of(fi), short,
+                                                   key[0], key in shared_names, used,
+                                                   extra=pi.get("map_id") if n else None)
+                    cut = os.path.join(work, name + ".tif")
+                    drop(cut)
+                    os.replace(part, cut)
+                    write_statistics(cut)
+                    write_class_table(cut, classes, areas=areas)     # Copy Raster carries the table along
+                    whole = area_of(fi)
+                    have = sum(areas.values())
+                    small = None
+                    notes = []
+                    if whole > 0 and have < PARTIAL * whole:
+                        share = "{} of {} hectares, {}".format(
+                            n0(round(have / 10000.0)), n0(round(whole / 10000.0)),
+                            "less than 1 percent" if have < 0.01 * whole
+                            else "{} percent".format(int(round(100.0 * have / whole))))
+                        holders, others = fires_holding(program, fi, cut, cancelled, others)
+                        inside = ("every cell inside the perimeter of {}".format(
+                            " and of ".join(fire_words(o) for o in holders[:3])) if holders else "")
+                        small = "{} {} ({}): {}{}".format(pi.get("incid_name"), year_of(fi), short, share,
+                                                          ", " + inside if inside else "")
+                        notes.append(
+                            "This raster covers only a small part of its fire ({}): the image service holds "
+                            "classified cells for that part of the fire only, and the percentages are of that "
+                            "part alone.{}".format(
+                                share, " Every one of its cells lies inside the perimeter of {}, so these may be "
+                                       "the cells of that fire. No cell was changed or left out.".format(
+                                           " and of ".join(fire_words(o) for o in holders[:3])) if holders else ""))
+                    if len(rows_) > 1:
+                        notes.append(
+                            "The catalog lists this fire more than once, and the perimeters of {} of its assessments "
+                            "(map IDs {}) keep the same cells, so the rows of those assessments name this one "
+                            "raster.".format(n0(len(rows_)), ", ".join(
+                                str(fires[i]["properties"].get("map_id")) for i in rows_)))
+                    elif len(outs) > 1:
+                        notes.append(
+                            "The catalog lists this fire more than once. This raster holds the cells inside the "
+                            "perimeter of the assessment with map ID {}.".format(pi.get("map_id")))
+                    replaced = True
                     try:
-                        arcpy.management.Delete(cut)
-                    except Exception:                            # noqa: BLE001
-                        pass
-                name_classes(final, classes, messages, areas=areas)
-                stamp_raster(final, program, label, f, today)
-                rasters.setdefault(i, []).append(final)
-                all_rasters.append(final)
+                        final = raster_path(ws, name, in_gdb)
+                        if in_gdb:
+                            copy_raster_in(cut, final)
+                        else:
+                            try:
+                                put_in_folder(cut, final)
+                            except _StillOpen:
+                                # the earlier run's raster stays exactly as it was, and the run goes on
+                                replaced = False
+                                still_open.append(os.path.basename(final))
+                            except _NotWritten as e:
+                                failed.append("{} {} ({})".format(pi.get("incid_name"), year_of(fi), short))
+                                why_failed = "The raster could not be written to {} ({}).".format(ws, e)
+                                continue
+                    finally:
+                        drop(cut)
+                    if replaced:
+                        name_classes(final, classes, messages, areas=areas)
+                        stamp_raster(final, program, label, fi, today, notes)
+                        all_rasters.append(final)
+                        if small:
+                            partial.append(small)
+                        if why:
+                            with_id.append((os.path.basename(final), why))
+                        if len(rows_) > 1:
+                            one_for_all += 1
+                        if n:
+                            own_cut.append(os.path.basename(final))
+                    for i in rows_:
+                        rasters.setdefault(i, []).append(final)
         say("Fetched {} classified {} into {}.".format(
             n0(len(all_rasters)), "raster" if len(all_rasters) == 1 else "rasters", ws))
+        if several:
+            say("{} in the catalog more than once, a row for each assessment (Initial and Extended, for example): "
+                "{}{}. The image service was asked ONCE for each such fire and product, because it holds one "
+                "raster for a fire's year, a mosaic of the year's fires, and does not say which assessment its "
+                "cells show.{}{} A fire's data bundle may hold each assessment's own raster.".format(
+                    "1 of these fires is" if len(several) == 1 else "{} of these fires are".format(n0(len(several))),
+                    "; ".join(several[:12]),
+                    " and {} more".format(n0(len(several) - 12)) if len(several) > 12 else "",
+                    " Where the perimeters of a fire's assessments keep the same cells, their rows of the "
+                    "perimeters name the one raster ({}).".format(
+                        "1 raster" if one_for_all == 1 else "{} rasters".format(n0(one_for_all)))
+                    if one_for_all else "",
+                    " Where they keep different cells, each row has its own raster, cut by its own perimeter, "
+                    "and the later one has its map ID in its name: {}{}.".format(
+                        "; ".join(own_cut[:12]),
+                        " and {} more".format(n0(len(own_cut) - 12)) if len(own_cut) > 12 else "")
+                    if own_cut else ""))
+        if named_with_id_words(with_id, program):
+            say(named_with_id_words(with_id, program))
+        if still_open:
+            warn("{} of an earlier run could not be replaced, most likely because {} open in ArcGIS Pro or in "
+                 "another program: {}{}. {} left exactly as {}, and the perimeters name {}. To replace {}, remove "
+                 "{} from the map (or close the other program) and run the tool again.".format(
+                     "1 raster" if len(still_open) == 1 else "{} rasters".format(n0(len(still_open))),
+                     "it is" if len(still_open) == 1 else "they are",
+                     "; ".join(still_open[:12]),
+                     " and {} more".format(n0(len(still_open) - 12)) if len(still_open) > 12 else "",
+                     "It was" if len(still_open) == 1 else "They were",
+                     "it was" if len(still_open) == 1 else "they were",
+                     "it" if len(still_open) == 1 else "them",
+                     "it" if len(still_open) == 1 else "them",
+                     "it" if len(still_open) == 1 else "them"))
         if failed:
-            not_asked = todo - done if in_a_row >= MAX_FAILS else 0
+            not_asked = todo - done if (in_a_row >= MAX_FAILS or limited) else 0
             warn("{} COULD NOT BE FETCHED, because the image service failed or refused the request: {}{}. The "
                  "last reason given: {} This is not the same as a fire that has no raster: run the tool again "
                  "later for {}.{}".format(
@@ -1302,20 +1946,29 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
                      "; ".join(failed[:12]),
                      " and {} more".format(n0(len(failed) - 12)) if len(failed) > 12 else "",
                      why_failed, "this fire" if len(failed) == 1 else "these fires",
+                     " The service said that requests are limited, so the tool stopped asking, and {} more {} "
+                     "not asked for.".format(n0(not_asked), "raster was" if not_asked == 1 else "rasters were")
+                     if not_asked and limited else
                      " After {} requests in a row had failed the tool stopped asking, so {} more {} not "
                      "asked for.".format(MAX_FAILS, n0(not_asked), "raster was" if not_asked == 1 else "rasters were")
                      if not_asked else ""))
         if partial:
+            named = any("every cell inside the perimeter of" in x for x in partial)
             warn("{} only a small part of {} fire: {}{}. The image service holds classified cells for that part of "
-                 "the fire only, so {} not a map of the whole fire, and {} percentages are of the mapped part "
-                 "alone. The fire's data bundle may hold a complete raster, or none.".format(
+                 "the fire only, so {} not cover the whole fire, and {} percentages are of the part with "
+                 "classified cells alone.{} The fire's data bundle may hold a complete raster, or none.".format(
                      "1 of the rasters covers" if len(partial) == 1
                      else "{} of the rasters cover".format(n0(len(partial))),
                      "its" if len(partial) == 1 else "their",
                      "; ".join(partial[:12]),
                      " and {} more".format(n0(len(partial) - 12)) if len(partial) > 12 else "",
-                     "the raster is" if len(partial) == 1 else "these rasters are",
-                     "its" if len(partial) == 1 else "their"))
+                     "the raster does" if len(partial) == 1 else "these rasters do",
+                     "its" if len(partial) == 1 else "their",
+                     " Where every cell of a raster lies inside another fire's perimeter, as said above, they may "
+                     "be the cells of that fire: the image service holds one raster for a year, a mosaic of the "
+                     "year's fires, and does not say which fire a cell was classified for, so cells where two "
+                     "perimeters of one year overlap cannot be given to one fire. No cell was changed or left "
+                     "out." if named else ""))
         if missing:
             fires_missing = len({m.rsplit(" (", 1)[0] for m in missing})   # one entry for each raster
             warn("The image services hold no classified raster for {} of the fires{}: {}{}. {} {}".format(
@@ -1331,7 +1984,7 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
                           "from 2017, and not for every fire.",
                      "A fire's data bundle may have what the service lacks, and it is the only other source, but "
                      "it does not always hold a soil burn severity raster: for some fires none was published, "
-                     "and the bundles of fires before 2017 are in an older form with the first map (BARC) "
+                     "and the bundles of fires before 2017 are in an older form with the first classification (BARC) "
                      "and no soil burn severity. The Burn Severity Portal sends bundles by email: give an email "
                      "address to this tool to ask for them." if program == "BAER"
                      else "Such a fire has its rasters only in its data bundle, which the Burn Severity Portal "
@@ -1357,6 +2010,7 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
                                                 for name, alias, kind, length, _prop, _d in FIELDS])
     written = 0
     acres = 0.0
+    was_cut = {}
     with arcpy.da.InsertCursor(out_perimeters, ["SHAPE@"] + [f[0] for f in FIELDS]) as cur:
         for i, f in enumerate(fires):
             p = f["properties"]
@@ -1385,10 +2039,18 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
                             v = None
                         if v is not None and kind == "LONG" and name != "map_id" and abs(v) >= 9999:
                             v = None                             # the catalog's "no value" (a map ID is eight digits)
+                        elif v is not None and name.endswith("_t") and abs(v) == 999:
+                            # its other mark, in the thresholds (independent review, 2026-12-25: BAER's
+                            # Haywire 2022 had a high threshold of 999 and a greenness threshold of 999)
+                            v = None
                     elif v in (None, "None", "NULL"):
                         v = None
                     else:
-                        v = str(v)[:length]
+                        # (a geodatabase counts a text field's length in UTF-16 units, not in characters: text
+                        # that fitted by characters failed the whole run with "Field length exceeded")
+                        v, cut_ = G.fit_text(str(v), length)
+                        if cut_:
+                            was_cut.setdefault(name, [0, length])[0] += 1
                 row.append(v)
             cur.insertRow(row)
             written += 1
@@ -1399,14 +2061,15 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
     if written:
         say("Wrote {} {} to {}: {} acres in all, as {} reports them.".format(
             n0(written), "perimeter" if written == 1 else "perimeters", out_perimeters, n0(round(acres)), program))
+    if cut_note(was_cut):
+        warn(cut_note(was_cut))
 
     # ---- the data bundles: the reminder (the request went out first, above) --
     if bundle_message:
-        warn("THE DATA BUNDLES WERE NOT DOWNLOADED. The portal prepares the bundles and sends an email to {} with a link, "
-             "usually within minutes. Open that email and download the zip file yourself; the link works for "
-             "30 days. Then run the Load Burn Severity Bundle tool on the zip file. The "
-             "bundles hold what the image services do not: {}{}, in the {} projection.".format(
-                 bundle_email,
+        warn("THE DATA BUNDLES WERE NOT DOWNLOADED. The portal prepares the bundles and sends an email with a link "
+             "to the address you gave, usually within minutes. Open that email and download the zip file "
+             "yourself; the link works for 30 days. Then run the Load Burn Severity Bundle tool on the zip file. "
+             "The bundles hold what the image services do not: {}{}, in the {} projection.".format(
                  "the continuous dNBR and RdNBR with each fire's true 30-meter cells, the rasters of fires too "
                  "recent for the national mosaics, and each fire's thresholds in its perimeter"
                  if program == "MTBS"
@@ -1414,7 +2077,7 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
                       "and composite burn index, with each fire's true cells, for every fire and not only those "
                       "of 2012 to 2023" if program == "RAVG"
                  else "the continuous dNBR, and the soil burn severity with its true cells where one was "
-                      "published (the bundles of fires before 2017 hold the first map of the fire, BARC, "
+                      "published (the bundles of fires before 2017 hold the first classification of the fire, BARC, "
                       "instead)",
                  ", and the pre-fire and post-fire images" if bundle_images else "",
                  bundle_projection or "UTM"))
@@ -1449,14 +2112,17 @@ DESCRIPTIONS = {
     "BAER": "Perimeters of fires assessed for Burned Area Emergency Response (BAER) teams by the BAER imagery "
             "support program of the USDA Forest Service and the U.S. Geological Survey. Within days of "
             "containment the program makes a Burned Area Reflectance Classification (BARC) from dNBR; the BAER "
-            "team then checks it in the field and produces the soil burn severity map, which describes the "
+            "team then checks it in the field and produces the final soil burn severity, which describes the "
             "fire's effect on the soil and ground cover, not on the vegetation canopy.",
 }
 
 
-def stamp_raster(raster, program, product, fire, today):
+def stamp_raster(raster, program, product, fire, today, notes=None):
     """Title, summary, description and credits for one fetched raster, so
     that the raster says where it came from when it is found on its own.
+    ``notes`` are sentences about this raster alone (it covers a small
+    part of its fire; several rows of the perimeters name it). The
+    summary gives the fire ID in the words fire_id_in() reads.
     Never raises: metadata is a courtesy, not the result."""
     try:
         import arcpy
@@ -1484,7 +2150,9 @@ def stamp_raster(raster, program, product, fire, today):
                 "looking and for overlay. A cell is not 30 meters on the ground (Web Mercator stretches distance "
                 "with latitude), so do not count cells to measure area. The original cells are in the fire's "
                 "data bundle, which the Burn Severity Portal sends by email.") + "</p>"
-            "<p>These data are produced by the United States Government and cover the United States and its "
+            "<p>" + G.html_text(ONE_RASTER) + "</p>"
+            + "".join("<p>" + G.html_text(n) + "</p>" for n in (notes or []))
+            + "<p>These data are produced by the United States Government and cover the United States and its "
             "territories only.</p>"
             "<p><b>Links to the sources:</b></p>" + G.html_list([
                 "The program: " + G.html_link(info["home"], "{} ({})".format(info["name"], program)),
@@ -1525,6 +2193,8 @@ def stamp_metadata(fc, program, summary, today, rasters, messages=None):
             + (" The classified rasters named in the raster field came from the public image services of the "
                "USDA Forest Service and the U.S. Geological Survey: they are Web Mercator copies of the "
                "program's national mosaics, cut to each perimeter." if rasters else "") + "</p>"
+            "<p>A number that the catalog marks as having no value (9999, or 999 in a threshold) is empty "
+            "here.</p>"
             "<p><b>Links to the sources:</b></p>" + G.html_list(links))
         md.credits = ("{} ({}), {}. Burn Severity Portal, {}. Accessed on {}.".format(
             info["name"], program, info["agency"], PORTAL, today))

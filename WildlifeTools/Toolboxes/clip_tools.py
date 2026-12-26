@@ -383,6 +383,32 @@ def run_clip_data(datasets, area, workspace, out_cs=None,
         else:
             seen[k] = n0
 
+    # A shapefile this tool names itself (<prefix><input name><suffix>.shp)
+    # must not be the name of a dBASE table that stands on its own in the
+    # output folder: the shapefile would destroy the table
+    # (mahalanobis.table_beside_shapefile). Asked of every output BEFORE
+    # anything is written.
+    if is_folder:
+        clashes = []
+        for ds in datasets:
+            try:
+                d0, _p0, n0 = _describe(ds)
+                if _is_raster(d0):
+                    continue
+                planned, _safe = _out_name(
+                    os.path.splitext(os.path.basename(n0))[0], workspace,
+                    is_folder, False, prefix, suffix)
+            except Exception:                                    # noqa: BLE001
+                continue
+            why = _mh.output_name_clash(planned, "Feature Class")
+            if why and why not in clashes:
+                clashes.append(why)
+        if clashes:
+            raise arcpy.ExecuteError(
+                "{} This tool names each output after its input: give a name "
+                "prefix or suffix, or choose another output "
+                "workspace.".format(" ".join(clashes)))
+
     def _label(d):
         try:
             return _describe(d)[2]

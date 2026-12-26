@@ -1275,6 +1275,159 @@ def in_gdb_container(path):
     return is_memory_workspace(low)
 
 
+def same_dataset(a, b):
+    """True when two OUTPUT paths name the same dataset, so that the one
+    written second would replace the one written first.
+
+    STANDING CHECK for every tool that writes two datasets (a feature class
+    and a table, say): refuse the pair in updateMessages and again at the
+    start of the run. Without it the run ends as a success that says it wrote
+    both, and one of them is gone (Weather Station Data, independent review of
+    25 December 2026: one name for both outputs left only the table; in a
+    folder, Weather.dbf beside Weather.shp left no shapefile).
+
+    The same dataset is:
+      * the same path, however its slashes and capitals are written;
+      * two paths into one geodatabase (or the memory workspace) that end in
+        the same name: a geodatabase holds a name ONCE, whether it is a
+        feature class, a table or a raster, inside a feature dataset or not;
+      * in one folder, the same name as a shapefile, as a dBASE table or with
+        no extension at all: NAME.shp keeps its attributes in NAME.dbf, and a
+        name without an extension becomes one of the two.
+    """
+    def parts(path):
+        p = str(path or "").strip().strip('"').replace("/", "\\").rstrip("\\")
+        if not p:
+            return None
+        end = container_end(p)
+        if end >= 0:
+            name = p[end:].strip("\\")
+            return (p[:end].lower(), name.split("\\")[-1].lower()) if name else None
+        if is_memory_workspace(p):
+            return ("memory", p.split("\\")[-1].lower())
+        folder, name = os.path.split(p)
+        stem, ext = os.path.splitext(name)
+        return (folder.lower(), stem.lower() if ext.lower() in ("", ".shp", ".dbf") else name.lower())
+
+    pa, pb = parts(a), parts(b)
+    return pa is not None and pa == pb
+
+
+def same_dataset_words(a, what_a, b, what_b):
+    """Why two outputs cannot both be written, when ``same_dataset(a, b)``;
+    else None. ``what_a`` and ``what_b`` name them in the tool's own words
+    ("the station feature class", "the table of values")."""
+    if not same_dataset(a, b):
+        return None
+    first = what_a[:1].upper() + what_a[1:]
+    if in_gdb_container(a):
+        return ("{} and {} have the same name in the same geodatabase, where a name can be used only once: the "
+                "one written second would replace the other. Give them two different names.".format(first, what_b))
+    stem = os.path.splitext(os.path.basename(str(a).strip().strip('"').replace("/", "\\").rstrip("\\")))[0]
+    return ("{0} and {1} would be the same files in that folder: a shapefile named {2} keeps its attributes in "
+            "{2}.dbf, so the one written second would replace the other. Give them two different names.".format(
+                first, what_b, stem))
+
+
+def shapefile_beside_table(table_path):
+    """A sentence when a dBASE table at ``table_path`` (NAME.dbf in a plain folder, or NAME with no ending) has
+    the name of a shapefile that is in the folder (NAME.shp), else None.
+
+    NAME.dbf beside NAME.shp is the shapefile's own attribute table, and ArcGIS takes an output of that name
+    for the shapefile: with overwriting allowed it deletes the WHOLE shapefile (.shp, .shx, .prj, .dbf) before
+    the tool's code starts, the tool writes its table, and nothing says that the shapefile is gone; given as
+    the tool's INPUT, the same shapefile is destroyed at launch (independent review, 2026-12-25). Asked in a
+    tool's updateMessages, the error stops that deletion; asked again at the start of the run, it covers the
+    engine called on its own."""
+    text = str(table_path or "").strip().strip("'\"").rstrip("\\/")
+    if not text or in_gdb_container(text):
+        return None
+    folder, name = os.path.split(text)
+    stem, ext = os.path.splitext(name)
+    if ext.lower() not in ("", ".dbf") or not stem or not folder:
+        return None
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return None
+    for n in names:
+        if n.lower() == stem.lower() + ".shp":
+            return ("{0} holds the shapefile {1}, and {2}.dbf is the file of that shapefile's attributes: a table "
+                    "written under that name would destroy the shapefile. ArcGIS would delete all of the "
+                    "shapefile's files ({2}.shp, .shx, .dbf and .prj), and only the new table would be left. "
+                    "Give the table another name. Nothing has been changed.".format(folder, n, stem))
+    return None
+
+
+def table_beside_shapefile(features_path):
+    """The mirror of ``shapefile_beside_table``: a sentence when a shapefile at ``features_path`` (NAME.shp in
+    a plain folder, or NAME with no ending, which a folder makes a shapefile) has the name of a dBASE table
+    that stands on its own in the folder (NAME.dbf with no NAME.shp), else None.
+
+    A shapefile keeps its attributes in NAME.dbf, so the two cannot both be there. Measured in ArcGIS Pro 3.8
+    on 25 December 2026, with CopyFeatures and with CreateFeatureclass, overwriting allowed or not: ArcGIS
+    deleted the table (NAME.dbf and NAME.cpg) and then failed to write the shapefile (ERROR 000210, ERROR
+    999999), so the table was lost and nothing was gained. NAME.dbf beside NAME.shp is the shapefile's own
+    file, and writing over a shapefile that is there is ordinary overwriting: this says nothing then."""
+    text = str(features_path or "").strip().strip("'\"").rstrip("\\/")
+    if not text or in_gdb_container(text):
+        return None
+    folder, name = os.path.split(text)
+    stem, ext = os.path.splitext(name)
+    if ext.lower() not in ("", ".shp") or not stem or not folder:
+        return None
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return None
+    low = set(n.lower() for n in names)
+    if stem.lower() + ".shp" in low:
+        return None
+    for n in names:
+        if n.lower() == stem.lower() + ".dbf":
+            return ("{0} holds the dBASE table {1}, which stands on its own (there is no {2}.shp). A shapefile "
+                    "keeps its attributes in a file named {2}.dbf, so a shapefile written under that name would "
+                    "destroy the table: ArcGIS would delete {1} and then fail to write the shapefile. Give the "
+                    "output another name. Nothing has been changed.".format(folder, n, stem))
+    return None
+
+
+# the kinds of output that the two checks above are asked of, as arcpy names a parameter's datatype
+TABLE_KINDS = ("Table", "dBASE Table", "DETable", "DEDbaseTable")
+FEATURE_KINDS = ("Feature Class", "Shapefile", "DEFeatureClass", "DEShapeFile")
+
+
+def output_name_clash(path, kinds=None):
+    """A sentence when an output written at ``path`` would destroy a dataset of the same name in its folder,
+    else None: a table NAME.dbf where the shapefile NAME.shp is (``shapefile_beside_table``), or a shapefile
+    NAME.shp where the table NAME.dbf stands on its own (``table_beside_shapefile``).
+
+    ``kinds`` is what the output can be (a parameter's datatype, one name or several); it settles a name
+    with no ending, which a folder makes a .dbf for a table and a .shp for features. Without it the ending
+    alone decides. Jeff's rule of 25 December 2026: every tool that writes a table or a shapefile to a folder
+    refuses such a name, in its dialog and again at the start of the run, and both cases get the same check."""
+    text = str(path or "").strip().strip("'\"").rstrip("\\/")
+    if not text or in_gdb_container(text):
+        return None
+    if isinstance(kinds, str):
+        kinds = [kinds]
+    kinds = [str(k) for k in (kinds or [])]
+    table = any(k in TABLE_KINDS for k in kinds)
+    features = any(k in FEATURE_KINDS for k in kinds)
+    if kinds and not (table or features):
+        return None
+    ext = os.path.splitext(text)[1].lower()
+    if ext == ".dbf" and (table or not kinds):
+        return shapefile_beside_table(text)
+    if ext == ".shp" and (features or not kinds):
+        return table_beside_shapefile(text)
+    if ext == "" and table and not features:
+        return shapefile_beside_table(text)
+    if ext == "" and features and not table:
+        return table_beside_shapefile(text)
+    return None
+
+
 def split_gdb_dataset(path):
     """``(gdb, name)`` for a dataset inside a FILE geodatabase, else None.
 
@@ -2227,6 +2380,13 @@ class TableTarget(object):
             dbf_table_path(str(out_table).strip()))
         self.is_csv = is_csv_table(self.final)
         self.is_dbf = not self.is_csv and is_shapefile_target(self.final)
+        if self.is_dbf:
+            # NAME.dbf where the shapefile NAME.shp is: writing the table would destroy the shapefile. Every
+            # tool's dialog refuses the name (the toolbox's _guard_output_names); this is the same refusal
+            # for a table whose name a tool works out itself, and for an engine called on its own.
+            why = shapefile_beside_table(self.final)
+            if why:
+                raise arcpy.ExecuteError(why)
         self.build = self.final
         if self.is_csv:
             import hashlib

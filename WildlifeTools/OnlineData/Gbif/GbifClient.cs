@@ -41,10 +41,23 @@ namespace WildlifeTools.OnlineData.Gbif
         public string Authorship;
         public string Rank;             // KINGDOM ... SPECIES, SUBSPECIES, ...
         public string Status;           // ACCEPTED, SYNONYM, DOUBTFUL, ...
+        public string AcceptedKey;      // an older name (a synonym): the key of the name GBIF now uses, when it says
+        public string AcceptedName;     // and that name, when GBIF gives it with the answer
         public string Group;            // e.g. "Chordates" (suggest only)
         public string Context;          // e.g. the family (suggest only)
         public string ParentKey;
         public int ChildCount = -1;     // children service only
+
+        /// <summary>GBIF treats the name as an older name (a synonym, or a
+        /// misapplied name) of another, and says of which.</summary>
+        public bool IsOlderName => !string.IsNullOrEmpty(AcceptedKey) && AcceptedKey != Key && !string.IsNullOrEmpty(Status)
+            && (Status.IndexOf("SYNONYM", StringComparison.OrdinalIgnoreCase) >= 0
+                || Status.IndexOf("MISAPPLIED", StringComparison.OrdinalIgnoreCase) >= 0);
+
+        /// <summary>The key the records are searched and counted under: the
+        /// accepted name's for an older name, which returns the records filed
+        /// under either name (the geoprocessing tool does the same).</summary>
+        public string SearchKey => IsOlderName ? AcceptedKey : Key;
 
         public override string ToString() =>
             ScientificName + (string.IsNullOrEmpty(Rank) ? "" : " (" + Rank.ToLowerInvariant() + ")");
@@ -241,6 +254,11 @@ namespace WildlifeTools.OnlineData.Gbif
                         Rank = Str(u, "rank"),
                         Status = Str(u, "status"),
                     };
+                    if (root.TryGetProperty("acceptedUsage", out JsonElement au) && au.ValueKind == JsonValueKind.Object)
+                    {
+                        m.Taxon.AcceptedKey = Str(au, "key");
+                        m.Taxon.AcceptedName = Str(au, "canonicalName") ?? Str(au, "name");
+                    }
                 }
                 if (root.TryGetProperty("classification", out JsonElement c) && c.ValueKind == JsonValueKind.Array)
                 {
@@ -319,9 +337,11 @@ namespace WildlifeTools.OnlineData.Gbif
 
         /// <summary>What the suggestions table shows beside a name: GBIF's
         /// common name for the taxon, the class and kingdom it belongs to, and
-        /// its name without the author (any of them null when GBIF has none).</summary>
-        internal async Task<(string Common, string Class, string Kingdom, string Canonical)> TaxonSummaryAsync(string key,
-            CancellationToken ct = default)
+        /// its name without the author (any of them null when GBIF has none);
+        /// and, for an older name (a synonym), its status with the key and the
+        /// name of the name GBIF now uses.</summary>
+        internal async Task<(string Common, string Class, string Kingdom, string Canonical, string Status,
+            string AcceptedKey, string AcceptedName)> TaxonSummaryAsync(string key, CancellationToken ct = default)
         {
             using (JsonDocument doc = await GetJsonAsync(V1 + "species/" + Uri.EscapeDataString(key), false, ct)
                 .ConfigureAwait(false))
@@ -329,7 +349,8 @@ namespace WildlifeTools.OnlineData.Gbif
                 string name = Str(doc.RootElement, "vernacularName");
                 return (string.IsNullOrWhiteSpace(name) ? null : name.Trim(),
                         Str(doc.RootElement, "class"), Str(doc.RootElement, "kingdom"),
-                        Str(doc.RootElement, "canonicalName"));
+                        Str(doc.RootElement, "canonicalName"), Str(doc.RootElement, "taxonomicStatus"),
+                        Str(doc.RootElement, "acceptedKey"), Str(doc.RootElement, "accepted"));
             }
         }
 
@@ -370,6 +391,8 @@ namespace WildlifeTools.OnlineData.Gbif
                         Authorship = Str(e, "authorship"),
                         Rank = Str(e, "rank"),
                         Status = Str(e, "taxonomicStatus"),
+                        AcceptedKey = Str(e, "acceptedKey"),
+                        AcceptedName = Str(e, "accepted"),
                         Context = Str(e, "family"),
                         ParentKey = Str(e, "parentKey"),
                     });
@@ -788,6 +811,8 @@ namespace WildlifeTools.OnlineData.Gbif
                 Authorship = Str(e, "scientificNameAuthorship"),
                 Rank = Str(e, "taxonRank") ?? Str(e, "rank"),
                 Status = Str(e, "taxonomicStatus") ?? Str(e, "status"),
+                AcceptedKey = Str(e, "acceptedNameUsageID") ?? Str(e, "acceptedKey"),
+                AcceptedName = Str(e, "acceptedNameUsage") ?? Str(e, "accepted"),
                 Group = Str(e, "group") ?? Str(e, "taxonomicGroup"),
                 Context = Str(e, "context"),
                 ParentKey = Str(e, "parentNameUsageID"),

@@ -170,6 +170,13 @@ namespace WildlifeTools.OnlineData.Movebank
             catch (Exception ex)
             {
                 SearchNote.Text = Short(ex);
+                if (_page > 0)
+                {
+                    // Show more failed: the page is asked for again by the next click. The button stayed
+                    // disabled, and the rest of the list could be had only by searching again.
+                    _page--;
+                    MoreButton.IsEnabled = _rows.Count < _total;
+                }
             }
         }
 
@@ -208,8 +215,8 @@ namespace WildlifeTools.OnlineData.Movebank
                     p.Authors.Count > 0 ? "Authors: " + string.Join("; ", p.Authors) : null,
                     string.IsNullOrEmpty(p.Issued) ? null : "Published: " + p.Issued,
                     p.Keywords.Count > 0 ? "Keywords: " + string.Join("; ", p.Keywords) : null,
-                    string.IsNullOrEmpty(p.Paper) ? null : "Related publication: " + p.Paper
-                        + (string.IsNullOrEmpty(p.Journal) ? "" : " (" + p.Journal + ")"),
+                    p.Papers.Count == 0 ? null : (p.Papers.Count == 1 ? "Related publication: " : "Related publications: ")
+                        + string.Join("; ", p.Papers) + (string.IsNullOrEmpty(p.Journal) ? "" : " (" + p.Journal + ")"),
                     "Where: the record holds no coordinates. Look for the place in the title, the keywords and the summary below.",
                 }.Where(s => s != null)),
                 p.Abstract ?? "");
@@ -417,21 +424,52 @@ namespace WildlifeTools.OnlineData.Movebank
             SearchBox.Focus();
         }
 
+        // above this many bytes the window says, as soon as a dataset is selected, that the dataset is large
+        // (the tool warns at the same size when it runs: movebank_tracks.LARGE_FETCH)
+        internal const long LargeFetch = 500L * 1024 * 1024;
+
         /// <summary>What a dataset's files are and how much will be fetched.</summary>
         internal static string FilesSentence(List<MovebankFile> files)
         {
             List<MovebankFile> data = files.Where(f => f.Kind == "data").ToList();
-            if (data.Count == 0)
+            List<MovebankFile> zipped = files.Where(f => f.Kind == "zipped").ToList();
+            List<MovebankFile> other = files.Where(f => f.Kind == "other").ToList();
+            if (data.Count == 0 && zipped.Count == 0)
             {
                 return "This dataset has no data file in Movebank's CSV format, so it cannot be loaded here. Its files: "
-                    + (files.Count == 0 ? "none" : string.Join("; ", files.Select(f => f.Name))) + ".";
+                    + (files.Count == 0 ? "none" : string.Join("; ", files.Select(f => f.Name + " (" + Bytes(f.Size) + ")"))) + "."
+                    + (other.Count > 0 ? " Check \"Also fetch the dataset's other files\" on tab 2 to fetch them all the same." : "");
             }
-            long fetch = files.Where(f => f.Kind != "other").Sum(f => f.Size);
-            return "Files to fetch: " + (data.Count == 1 ? "1 data file" : data.Count + " data files")
+            // What is certain to be fetched, and what may be: a zipped data file is looked into by the tool when it
+            // runs (its first 64 KB), and fetched only if it has location columns.
+            long sure = files.Where(f => f.Kind != "other" && f.Kind != "zipped").Sum(f => f.Size);
+            long zip = zipped.Sum(f => f.Size);
+            string text = data.Count == 0 ? "" : "Files to fetch: " + (data.Count == 1 ? "1 data file" : data.Count + " data files")
                 + (files.Any(f => f.Kind == "reference") ? ", the reference data about the animals and tags" : "")
                 + (files.Any(f => f.Kind == "readme") ? ", the README" : "")
-                + " (" + Bytes(fetch) + " in all)."
-                + (fetch > 500L * 1024 * 1024 ? " This is a large dataset: fetching and reading it will take a while." : "");
+                + " (" + Bytes(sure) + " in all).";
+            if (zipped.Count > 0)
+            {
+                text += (text.Length > 0 ? " " : "") + (zipped.Count == 1 ? "1 data file is zipped" : zipped.Count + " data files are zipped")
+                    + " (" + Bytes(zip) + "). The tool looks into " + (zipped.Count == 1 ? "it" : "each one") + " when it runs: a zipped file "
+                    + "with location columns is fetched and read inside the zip file, and one without (accelerometer data, for example) is "
+                    + "named in the report and not fetched.";
+            }
+            if (other.Count > 0)
+            {
+                text += " " + (other.Count == 1 ? "1 other file" : other.Count + " other files") + " (" + Bytes(other.Sum(f => f.Size))
+                    + ") " + (other.Count == 1 ? "is" : "are") + " not fetched.";
+            }
+            if (zipped.Count > 0 || other.Count > 0)
+            {
+                text += " Check \"Also fetch the dataset's other files\" on tab 2 to have every file of the dataset in the folder.";
+            }
+            if (sure + zip > LargeFetch)
+            {
+                text += " THIS IS A LARGE DATASET: as much as " + Bytes(sure + zip) + " may be fetched, and fetching and reading it will "
+                    + "take a while. The run can be cancelled at any time: files that have come whole are kept and are not fetched again.";
+            }
+            return text;
         }
 
         private void OnTitleLink(object sender, RoutedEventArgs e)
@@ -470,6 +508,8 @@ namespace WildlifeTools.OnlineData.Movebank
             }
             // the license terms belong to a study in use: not to a published dataset, not to files on disk
             TermsPanel.Visibility = _folder == null && _study != null ? Visibility.Visible : Visibility.Collapsed;
+            // a published dataset's other files: not for a study, which Movebank hands over as one file, nor for files on disk
+            OtherFilesBox.Visibility = _folder == null && _study == null && _chosen != null ? Visibility.Visible : Visibility.Collapsed;
             // shown only while a folder on disk is in use: it is the way back to the dataset of tab 1
             ClearFolderButton.Visibility = _folder != null ? Visibility.Visible : Visibility.Collapsed;
         }
@@ -539,10 +579,12 @@ namespace WildlifeTools.OnlineData.Movebank
                 Say("The points and the track lines need different output names.");
                 return;
             }
+            bool otherFiles = _folder == null && !study && OtherFilesBox.IsChecked == true;
             if (_folder == null && ResultsGrid.SelectedItem is PackageRow row && row.Files != null
-                && row.Files.All(f => f.Kind != "data"))
+                && row.Files.All(f => f.Kind != "data" && f.Kind != "zipped") && !otherFiles)
             {
-                Say("This dataset has no data file in Movebank's CSV format, so it cannot be loaded here.");
+                Say("This dataset has no data file in Movebank's CSV format, so it cannot be loaded here. Check \"Also fetch the "
+                    + "dataset's other files\" to fetch its files all the same.");
                 return;
             }
             SetStatus(null);
@@ -558,6 +600,7 @@ namespace WildlifeTools.OnlineData.Movebank
                     points && lines ? MovebankActions.OutBoth : points ? MovebankActions.OutPoints : MovebankActions.OutLines,
                     outPoints, outLines, AnimalsBox.Text.Trim(), FlaggedBox.IsChecked == true,
                     study && AcceptBox.IsChecked == true,
+                    otherFiles,
                     (text, severity) => Dispatcher.BeginInvoke(new Action(() => OnToolMessage(text, severity))),
                     (label, percent) => Dispatcher.BeginInvoke(new Action(() =>
                     {
@@ -961,6 +1004,7 @@ namespace WildlifeTools.OnlineData.Movebank
             // read from the map each time the box is opened, so the list is never out of date
             object keep = (AreaBox.SelectedItem as Gbif.GbifActions.AreaChoice)?.Layer;
             int keepKind = (AreaBox.SelectedItem as Gbif.GbifActions.AreaChoice)?.Kind ?? Gbif.GbifActions.AreaChoice.KindWorld;
+            string keepLabel = (AreaBox.SelectedItem as Gbif.GbifActions.AreaChoice)?.Label ?? "";
             List<Gbif.GbifActions.AreaChoice> list;
             try
             {
@@ -982,6 +1026,18 @@ namespace WildlifeTools.OnlineData.Movebank
             }
             AreaBox.SelectedIndex = pick < 0 ? 0 : pick;
             _fillingAreas = false;
+            if (pick < 0 && keepKind != Gbif.GbifActions.AreaChoice.KindWorld)
+            {
+                // The study area that was chosen is not in the map that is active now. The box went to
+                // "Anywhere" without a word, and the list stayed as the lost area had left it: the list is
+                // made anew, and the change is said.
+                if (_studyMode && IsLoaded && MovebankAccount.SignedInAs() != null)
+                {
+                    await SearchStudiesAsync();
+                }
+                Say("The study area \"" + keepLabel + "\" is not in the map that is active now, so no study area is chosen. "
+                    + "Choose it again when its map is active.");
+            }
         }
 
         private bool _fillingAreas;

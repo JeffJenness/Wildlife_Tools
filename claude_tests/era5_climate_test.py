@@ -33,6 +33,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import zipfile
 
 import numpy as np
@@ -68,6 +69,9 @@ def raises(name, kind, fn, has=None):
 
 
 work = tempfile.mkdtemp(prefix="era5_test_")
+# (the engine's own function is kept for ONE check, which calls it with the reader of Windows Credential Manager
+# replaced and a made-up text in the environment variable: the stored key itself is never read)
+STORED_KEY_ITSELF = E.stored_key
 E.stored_key = lambda: (_ for _ in ()).throw(AssertionError("the test must never read the stored key"))
 
 # ---- the cells --------------------------------------------------------------------------------------------
@@ -86,8 +90,77 @@ w = E.window_for_box(E.SET_ERA5, (-180.0, 88.0, -179.0, 90.0))
 check("cells: nothing beyond the pole or the 180th meridian", w.lat_centers()[0] == 90.0
       and w.lon_centers()[0] == -180.0 and w.north == 90.0, str(w.area()))
 check("cells: the row at the pole is a half row", abs(w.lat_edges()[0] - w.lat_edges()[1] - 0.125) < 1e-12)
-raises("cells: a box across the 180th meridian is refused in plain words", E.Era5Error,
-       lambda: E.window_for_box(E.SET_ERA5, (170.0, 0.0, 190.0, 5.0)), "180th meridian")
+# ---- across the 180th meridian (Jeff, 25 December 2026: a study area may lie across it, and a band may be wider
+# than half the globe). The form of the request and of the file is the one SEEN at Copernicus that day.
+def cells_of(box, **more):
+    """The cells of a rectangle, or None where the engine refuses it (as one from before that day does)."""
+    try:
+        return E.window_for_box(E.SET_ERA5, box, **more)
+    except E.Era5Error:
+        return None
+
+
+def crosses(w_):
+    return bool(getattr(w_, "crosses_180", lambda: False)())
+
+
+w = cells_of((170.0, 0.0, 190.0, 5.0))
+check("180 degrees: a rectangle from 170 to 190 takes the cells across the meridian, their longitudes running on "
+      "past 180", w is not None and crosses(w) and w.cols == 83
+      and (w.lon_centers()[0], w.lon_centers()[-1]) == (169.75, 190.25), str(w and w.lon_centers()[:2]))
+check("180 degrees: ... and is asked of Copernicus with its west edge GREATER than its east edge",
+      w is not None and w.area() == [5.25, 169.75, -0.25, -169.75], str(w and w.area()))
+w2 = cells_of((-190.0, 0.0, -170.0, 5.0))
+check("180 degrees: -190 to -170 is the same rectangle", None not in (w, w2)
+      and (w2.k_west, w2.cols, w2.area()) == (w.k_west, w.cols, w.area()))
+w = cells_of((179.0, -18.0, 181.0, -17.0), margin=0)
+check("180 degrees: the very request Copernicus was seen to take (north -17, west 179, south -18, east -179), "
+      "for 9 longitudes and 5 latitudes", w is not None
+      and w.area() == [-17.0, 179.0, -18.0, -179.0] and w.lon_centers() == [179.0 + i * 0.25 for i in range(9)] and w.rows == 5)
+as_read = [-179.75, -179.5, -179.25, -179.0, 179.0, 179.25, 179.5, 179.75, 180.0]
+check("180 degrees: a file as it is read (longitudes between -180 and 180, rising) is matched to the cells column by "
+      "column", w is not None and w.columns_of(w.lat_centers(), as_read) == [4, 5, 6, 7, 8, 0, 1, 2, 3]
+      and w.same_cells(w.lat_centers(), [179.0 + i * 0.25 for i in range(9)])
+      and not w.same_cells(w.lat_centers(), as_read)
+      and w.columns_of(w.lat_centers(), as_read[:-1] + [179.9]) is None
+      and w.columns_of(w.lat_centers(), as_read[:-1] + [179.0]) is None)
+w = cells_of((0.0, 10.0, 360.0, 20.0))
+check("180 degrees: a rectangle all the way round is the whole circle, every cell once, from 180 W", w is not None
+      and w.cols == 1440 and w.lon_centers()[0] == -180.0 and (w.area()[1], w.area()[3]) == (-180.0, 179.75))
+w = cells_of((100.0, 10.0, 300.0, 20.0), margin=0)
+check("180 degrees: a band wider than half the globe (100 to 300) is one piece", w is not None
+      and w.cols == 801 and (w.area()[1], w.area()[3]) == (100.0, -60.0), str(w and w.area()))
+w = cells_of((-200.0, 0.0, 100.0, 5.0), margin=0)
+check("180 degrees: a band given from below -180 to east of Greenwich (-200 to 100, which is 160 E round to 100 E) "
+      "keeps its numbers, so that no longitude is past 360; it is asked for as west 160, east 100", w is not None
+      and (w.lon_centers()[0], w.lon_centers()[-1]) == (-200.0, 100.0) and w.cols == 1201 and crosses(w)
+      and (w.area()[1], w.area()[3]) == (160.0, 100.0), str(w and (w.lon_centers()[0], w.lon_centers()[-1], w.area())))
+w = cells_of((170.0, 0.0, 180.0, 5.0))
+check("180 degrees: a rectangle that ends AT the meridian stops there, as before",
+      w.lon_centers()[-1] == 179.75 and not crosses(w) and w.area()[1] == 169.75)
+for bad in ((10.0, 0.0, 5.0, 1.0), (-200.0, 0.0, 170.0, 1.0), (-400.0, 0.0, -390.0, 1.0), (0.0, 5.0, 10.0, 1.0),
+            (0.0, 0.0, 10.0, 91.0)):
+    raises("180 degrees: a rectangle that cannot be %s is refused, and told what one across the meridian looks like"
+           % (bad,), E.Era5Error, lambda: E.window_for_box(E.SET_ERA5, bad), "170 and 190")
+check("180 degrees: the days' clock of an area across the meridian is that of its middle",
+      [E.offset_for(b) for b in ((179.6, -18, 181.2, -17), (170, 0, 185, 1), (170, 0, 180, 1), (-180, 0, -170, 1))]
+      == [-12, 12, 12, -12], str([E.offset_for(b) for b in ((179.6, -18, 181.2, -17), (170, 0, 185, 1))]))
+band_of = getattr(E, "longitude_band", lambda spans, any_width=False: (None, None, None, None, None))
+band = band_of([(179.6, 179.6), (-178.8, -178.8)])
+check("180 degrees: two points at 179.6 E and 178.8 W: the band across the meridian, 1.6 degrees wide, and the plain "
+      "one for the message", band[2] is True and abs(band[0] - 179.6) < 1e-9 and abs(band[1] - 181.2) < 1e-9
+      and band[3] == (-178.8, 179.6) and band[4] is None, str(band))
+spread = [(80.0, 80.0), (-80.0, -80.0), (170.0, 170.0), (-170.0, -170.0)]
+band = band_of(spread)
+check("180 degrees: features spread over more than half the globe keep the plain band, and the narrower band across "
+      "the meridian is offered", band[:3] == (-170.0, 170.0, False) and band[4] == (80.0, 280.0), str(band))
+check("180 degrees: ONE connected shape is across the meridian whenever that is its narrower band",
+      band_of([(100.0, 180.0), (-180.0, -60.0)], any_width=True)[:3] == (100.0, 300.0, True)
+      and band_of([(100.0, 180.0), (-180.0, -60.0)])[:3] == (-180.0, 180.0, False))
+check("180 degrees: a stretch given past 180 (170 to 190) is across it; the whole circle is not",
+      band_of([(170.0, 190.0)])[:3] == (170.0, 190.0, True)
+      and band_of([(-180.0, 180.0)])[:3] == (-180.0, 180.0, False)
+      and band_of([(0.0, 360.0)])[:3] == (-180.0, 180.0, False))
 a = E.cell_areas_km2([40.125, 39.875], 0.25)[0]
 check("cells: a quarter-degree cell at 40 N is about 592 square kilometers", abs(a - 592.3) < 1.0, repr(a))
 total = sum(E.cell_areas_km2([90.0 - i * 0.5 for i in range(361)], 0.5)) * 720
@@ -480,6 +553,21 @@ check("size: a year of hours on a large study area is cut so that no file is too
       len(asks) == 12 and all(a.values(239 * 103) <= E.MAX_REQUEST_VALUES for a in asks), str([a.words() for a in asks]))
 raises("size: one day too large to read at once is said in plain words", E.Era5Error, lambda: E.plan_asks(
     "x", E.KIND_HOURLY, ["a", "b"], [(2025, 1)], [1, 2, 3, 4], Fake(), cells=3600 * 1801), "smaller study area")
+# (independent review, 2026-12-25: the list of days 01 to 31 was halved as it stood, so a February on a large study
+# area came down to a request for the days 30 and 31, and the run crashed after its first download)
+for year_, last_ in ((2025, 28), (2024, 29)):
+    asks = E.plan_asks("x", E.KIND_HOURLY, ["a", "b", "c", "d"], [(year_, 2)], [1, 2, 3, 4], Fake(), cells=140000)
+    days_ = [d for a in asks for d in a.days]
+    check("size: a February of %d cut into runs of days asks for each of its %d days once, and for no day it lacks"
+          % (year_, last_), len(asks) > 4 and sorted(days_) == ["%02d" % d for d in range(1, last_ + 1)]
+          and all(a.fields() > 0 and a.values(140000) <= E.MAX_REQUEST_VALUES for a in asks), str([a.words() for a in asks]))
+check("180 degrees: two points at 179.6 E and 178.8 W lie across it; so do the Aleutians in two parts",
+      E.lies_across_180([(179.6, 179.6), (-178.8, -178.8)]) and E.lies_across_180([(172.0, 180.0), (-180.0, -165.0)]))
+check("180 degrees: one stretch, two stretches with the usual gap the widest, and features spread round the globe "
+      "(no gap of 180 degrees) do not",
+      not E.lies_across_180([(-112.0, -110.0)]) and not E.lies_across_180([(-112.0, -110.0), (-100.0, -95.0)])
+      and not E.lies_across_180([(-170.0, -170.0), (-60.0, -60.0), (30.0, 30.0), (120.0, 120.0), (175.0, 175.0)])
+      and not E.lies_across_180([(-170.0, -60.0), (30.0, 175.0)]))
 asks = E.plan_asks("x", E.KIND_HOURLY, ["a"], [(y, 1) for y in (2021, 2022, 2023)], [1, 2, 3, 4], Fake(cost_known=False))
 check("size: with no word from Copernicus on cost, hours are asked a year at a time", [a.years for a in asks] == [[2021], [2022], [2023]])
 
@@ -568,7 +656,7 @@ check("cancel: nothing is left, and the waiting request is taken out of Copernic
       nothing_left("cancel.nc") and fake.dismissed == ["job1"])
 fake = Fake(statuses=["accepted"])
 raises("wait: a request that never finishes is given up in plain words", E.Era5Error,
-       lambda: run_daily("slow.nc", fake, max_wait_minutes=0), "taken out of the queue")
+       lambda: run_daily("slow.nc", fake, max_wait_minutes=0), "taken out of Copernicus's queue")
 check("wait: ... and is taken out of the queue", fake.dismissed == ["job1"] and nothing_left("slow.nc"))
 gone = [H(datetime.datetime(2025, 1, 11, 9))]
 fake = Fake(drop_hours=gone)
@@ -619,6 +707,280 @@ class Wrong(Fake):
 raises("answer: a file on other cells than were asked for is refused", E.Era5Error, lambda: run_daily("wrong.nc", Wrong()),
        "not on the cells")
 check("answer: ... and leaves nothing", nothing_left("wrong.nc"))
+
+# ---- a run across the 180th meridian ----------------------------------------------------------------------------
+ACROSS = (179.6, -18.0, 181.2, -17.0)                           # two points 1.6 degrees apart, one on each side
+for wrapped_, form_ in ((False, "longitudes running on past 180, as SEEN"),
+                        (True, "longitudes between -180 and 180, a form not seen")):
+    fake = Fake()
+    fake.wrap_lons = wrapped_
+    out_nc = os.path.join(work, "across%d.nc" % wrapped_)
+    try:
+        out = E.build(out_nc, ACROSS, E.SET_ERA5, E.STEP_DAILY, "wind10", "2025-01-10", "2025-01-11", day_offset=0,
+                      service=fake, **kw)
+    except E.Era5Error as e_:
+        check("across 180 degrees (%s): the run is made" % form_, False, str(e_)[:150])
+        continue
+    got, _a, _v = read_out(out_nc)
+    wn = out["window"]
+    want = expect(H(datetime.datetime(2025, 1, 10)), 24, wn.lat_centers(), wn.lon_centers())
+    check("across 180 degrees (%s): ONE request, for north -16.75, west 179.25, south -18.25, east -178.5" % form_,
+          len(fake.sent) == 1 and fake.sent[0][1]["area"] == [-16.75, 179.25, -18.25, -178.5], str(fake.sent[0][1]["area"]))
+    check("across 180 degrees (%s): the file is one piece whose longitudes run from 179.25 on past 180 to 181.5" % form_,
+          np.allclose(got["lon"], [179.25 + i * 0.25 for i in range(10)]) and got["lon_bnds"][0][0] == 179.125
+          and got["lon_bnds"][-1][1] == 181.625, str(got["lon"]))
+    check("across 180 degrees (%s): every cell has the value of its own meridian" % form_,
+          all(np.allclose(got[c][0], want[c], atol=2e-4) for c in want)
+          and not np.allclose(got["ws10"][0][:, :5], got["ws10"][0][:, 5:], atol=2e-4))
+
+
+# ---- a failure at Copernicus that may pass (Jeff, 25 December 2026: go on asking, say so, and let me cancel) ------
+def passing_error(text, code=503, passing=True):
+    try:
+        return E.Era5Error(text, code, passing, "a made-up cause")
+    except TypeError:                                            # an engine from before 25 December 2026
+        return E.Era5Error(text, code)
+
+
+class Shaky(Fake):
+    """A Climate Data Store that does not answer some of what it is asked."""
+    give_up_after = 30.0
+    trouble_waits = (0.02,)
+    fetch_waits = (0,)
+
+    def __init__(self, fail_status=(), fail_results=0, fail_fetch=0, fail_submit=False, code=503, passing=True,
+                 gone=None, **more):
+        Fake.__init__(self, **more)
+        self.fail_status = set(fail_status)                      # the looks, counted from 1, that get no answer
+        self.fail_results, self.fail_fetch, self.fail_submit = fail_results, fail_fetch, fail_submit
+        self.code, self.passing, self.gone = code, passing, gone
+        self.asked_status = self.asked_results = self.fetched = self.submitted = 0
+
+    def submit(self, dataset_id, inputs):
+        self.submitted += 1
+        if self.fail_submit:
+            raise passing_error("made-up failure of the sending", self.code, self.passing)
+        return Fake.submit(self, dataset_id, inputs)
+
+    def status(self, job):
+        self.asked_status += 1
+        if self.asked_status in self.fail_status:
+            raise passing_error("made-up failure of a question", self.code, self.passing)
+        return Fake.status(self, job)
+
+    def results(self, job):
+        self.asked_results += 1
+        if self.asked_results <= self.fail_results:
+            raise passing_error("made-up failure of the question for the file", self.code, self.passing)
+        return Fake.results(self, job)
+
+    def fetch(self, href, path, size=None, cancelled=None, progress=None):
+        self.fetched += 1
+        if self.fetched <= self.fail_fetch:
+            raise passing_error("made-up failure of the download", self.code, self.passing)
+        return Fake.fetch(self, href, path, size, cancelled, progress)
+
+    def dismiss(self, job):
+        Fake.dismiss(self, job)
+        return self.gone
+
+
+def attempt(name, service, **more):
+    """(what the run gave, or the error it ended in)."""
+    try:
+        return run_daily(name, service, **more), None
+    except BaseException as e_:                                  # noqa: BLE001
+        return None, e_
+
+
+calm, _e = attempt("calm.nc", Fake())
+calm_values = read_out(os.path.join(work, "calm.nc"))[0]["ws10"]
+fake = Shaky(fail_status=(2, 3, 4))
+said[:], warned[:], bar[:] = [], [], []
+out, err = attempt("shaky.nc", fake)
+check("a passing failure: three questions about a request that get no answer do not end the run",
+      err is None and out is not None and np.array_equal(read_out(os.path.join(work, "shaky.nc"))[0]["ws10"], calm_values),
+      repr(err)[:150])
+check("a passing failure: the request is sent ONCE, and the questions go on until one is answered",
+      fake.submitted == 1 and len(fake.sent) == 1 and fake.asked_status >= 5, (fake.submitted, fake.asked_status))
+told = [x for x in warned if "A question to Copernicus about the request for" in x]
+check("a passing failure: it is said once, with what the tool does, for how long, and that the run can be cancelled",
+      len(told) == 1 and "not sent a second time" in told[0] and "for up to 30 seconds" in told[0]
+      and "cancel the run at any time" in told[0] and "a made-up cause" in told[0], str(warned)[:300])
+check("a passing failure: the progress line says that Copernicus is not answering, when it is asked again and when "
+      "the run would stop", any("is not answering; asking again in" in x and "the run stops in" in x for _pc, x in bar),
+      str([x for _pc, x in bar][-6:])[:300])
+check("a passing failure: the run says when Copernicus answers again",
+      sum("is answering again" in x for x in said) == 1, str(said)[-300:])
+
+fake = Shaky(fail_status=range(2, 100000), gone=False)
+fake.give_up_after, fake.trouble_waits = 0.4, (0.05,)
+began_ = time.time()
+out, err = attempt("gaveup.nc", fake)
+check("a passing failure: when Copernicus has not answered for the time allowed, the run stops and says so",
+      isinstance(err, E.Era5Error) and "The questions to Copernicus about the request for" in str(err)
+      and "have failed for" in str(err) and "(the last time: a made-up cause)" in str(err)
+      and 0.3 < time.time() - began_ < 5.0, repr(err)[:200])
+check("a passing failure: ... and says that the request may still be in Copernicus's queue, and where to remove it",
+      err is not None and "could not be taken out of Copernicus's queue" in str(err)
+      and "list of your requests" in str(err) and E.SITE in str(err) and fake.dismissed == ["job1"], str(err)[-250:])
+check("a passing failure: ... the request was sent once, and nothing is left of the output",
+      fake.submitted == 1 and nothing_left("gaveup.nc"))
+
+fake = Shaky(fail_status=(2,), code=429, passing=False)
+out, err = attempt("limited.nc", fake)
+check("a passing failure: after Copernicus says it is limiting requests (429), nothing more is asked",
+      isinstance(err, E.Era5Error) and fake.asked_status == 2 and err.status == 429
+      and "taken out of Copernicus's queue" in str(err), (repr(err)[:120], fake.asked_status))
+
+fake = Shaky(fail_status=range(2, 100000))
+fake.trouble_waits = (60,)
+flag = {"stop": False}
+
+
+def notice(pc, text):
+    if "is not answering" in text:
+        flag["stop"] = True
+
+
+said[:], warned[:] = [], []
+began_ = time.time()
+out, err = attempt("cancelled_in_trouble.nc", fake, step=notice, cancelled=lambda: flag["stop"])
+check("a passing failure: a run that waits to ask again (a minute here) is cancelled within a second or two",
+      isinstance(err, E.Cancelled) and time.time() - began_ < 3.0, (repr(err)[:80], time.time() - began_))
+check("a passing failure: ... its request is taken out of the queue, and the run says so",
+      fake.dismissed == ["job1"] and any("taken out of Copernicus's queue" in x for x in said)
+      and nothing_left("cancelled_in_trouble.nc"), str(said)[-200:])
+fake = Shaky(fail_status=range(2, 100000), gone=False)
+fake.trouble_waits = (60,)
+flag["stop"] = False
+said[:], warned[:] = [], []
+out, err = attempt("cancelled_unreachable.nc", fake, step=notice, cancelled=lambda: flag["stop"])
+check("a passing failure: a run cancelled while Copernicus cannot be reached WARNS that the request may still be in "
+      "the queue", isinstance(err, E.Cancelled)
+      and any("could not be taken out of Copernicus's queue" in x and "list of your requests" in x for x in warned)
+      and not any("was taken out of Copernicus's queue" in x for x in said), str(warned)[-200:])
+
+fake = Shaky(fail_submit=True)
+out, err = attempt("unsent.nc", fake)
+check("a passing failure: the SENDING of a request is never repeated: the run stops and says that it is not known "
+      "whether Copernicus took the request", isinstance(err, E.Era5Error) and fake.submitted == 1
+      and "not known whether Copernicus took it" in str(err) and "never sends a request a second time" in str(err)
+      and fake.dismissed == [], (repr(err)[:200], fake.submitted))
+
+fake = Shaky(fail_results=2)
+out, err = attempt("where.nc", fake)
+check("a passing failure: the question where the file is, is asked again too",
+      err is None and fake.asked_results == 3 and fake.submitted == 1, (repr(err)[:120], fake.asked_results))
+
+fake = Shaky(fail_fetch=2)
+said[:], warned[:] = [], []
+out, err = attempt("twice_cut.nc", fake)
+check("a download that fails: the file is downloaded again, up to three times in all, and the run says so each time",
+      err is None and fake.fetched == 3 and fake.submitted == 1
+      and [("try 2 of 3" in x, "try 3 of 3" in x) for x in warned if "is downloaded again" in x]
+      == [(True, False), (False, True)]
+      and np.array_equal(read_out(os.path.join(work, "twice_cut.nc"))[0]["ws10"], calm_values),
+      (repr(err)[:120], fake.fetched, str(warned)[:200]))
+fake = Shaky(fail_fetch=3)
+out, err = attempt("thrice_cut.nc", fake)
+check("a download that fails three times ends the run in plain words; the request is taken out of the queue",
+      isinstance(err, E.Era5Error) and "could not be downloaded in 3 tries" in str(err) and fake.fetched == 3
+      and fake.dismissed == ["job1"] and nothing_left("thrice_cut.nc"), (repr(err)[:200], fake.fetched))
+fake = Shaky(fail_fetch=1, code=404, passing=False)
+out, err = attempt("no_file.nc", fake)
+check("a download that fails for good (the file is not there) is not tried again",
+      isinstance(err, E.Era5Error) and fake.fetched == 1, (repr(err)[:120], fake.fetched))
+
+if hasattr(E, "_in_thread"):
+    looks = {"n": 0}
+
+    def cancel_second_look():
+        looks["n"] += 1
+        return looks["n"] > 1
+
+    began_ = time.time()
+    raises("a question: one that hangs (three seconds here) does not keep a cancel waiting", E.Cancelled,
+           lambda: E._in_thread(lambda: time.sleep(3) or 1, cancel_second_look))
+    check("a question: ... the cancel came through within a second", time.time() - began_ < 1.5, time.time() - began_)
+    check("a question: its answer comes back, and so does its error", E._in_thread(lambda: 7, lambda: False) == 7)
+    raises("a question: ...", E.Era5Error, lambda: E._in_thread(
+        lambda: (_ for _ in ()).throw(E.Era5Error("made up")), lambda: False), "made up")
+else:
+    check("a question: asked so that a cancel does not wait for it", False, "the engine has no _in_thread")
+
+
+# ---- the file of an earlier run is replaced only when the new file is whole ---------------------------------------
+class Shown(object):
+    """What stands in for the layers that show a file: they keep it open until they are removed."""
+
+    def __init__(self, path, names, lets_go=True):
+        self.path, self.names, self.lets_go = path, list(names), lets_go
+        self.handle, self.asked, self.removed_at = open(path, "rb"), 0, None
+
+    def callers(self, path):
+        def holders():
+            return list(self.names) if (path == self.path and not self.handle.closed) else []
+
+        def release():
+            self.asked += 1
+            if path != self.path:
+                return []
+            if self.lets_go:
+                self.handle.close()
+            return list(self.names)
+
+        return holders, release
+
+
+earlier = os.path.join(work, "earlier.nc")
+attempt("earlier.nc", Fake())
+before = open(earlier, "rb").read()
+stats_before = open(earlier + ".aux.xml", "rb").read()
+fake = Fake(statuses=["accepted", "failed"])
+out, err = attempt("earlier.nc", fake)
+check("output: a run that fails leaves the earlier file of its name, and the statistics beside it, as they were",
+      isinstance(err, E.Era5Error) and open(earlier, "rb").read() == before
+      and open(earlier + ".aux.xml", "rb").read() == stats_before and not os.path.exists(earlier + ".part"))
+held = open(earlier, "rb")
+fake = Fake()
+out, err = attempt("earlier.nc", fake)
+held.close()
+check("output: a file that is open in a program, with no layer of it to remove, stops the run BEFORE anything is "
+      "asked of Copernicus", isinstance(err, E.Era5Error) and "is open in another program" in str(err)
+      and "nothing was asked of Copernicus" in str(err) and fake.costed == 0 and not fake.sent
+      and open(earlier, "rb").read() == before, (repr(err)[:200], fake.costed))
+shown = Shown(earlier, ["earlier_ws10 (in the map Map)", "earlier_wdir10 (in the map Map)"])
+
+
+class WhileWaiting(Fake):
+    def status(self, job):
+        shown.still_there = not shown.handle.closed and open(earlier, "rb").read() == before
+        return Fake.status(self, job)
+
+
+said[:], warned[:] = [], []
+out, err = attempt("earlier.nc", WhileWaiting(), first="2025-01-12", last="2025-01-13", layer_callers=shown.callers)
+check("output: layers that show the earlier file do not stop the run; file and layers are as they were while "
+      "Copernicus is waited for", err is None and getattr(shown, "still_there", False)
+      and any("is shown by 2 layers" in x and "Until then the earlier file and its layers are as they were" in x
+              for x in said), (repr(err)[:200], str(said)[:200]))
+check("output: ... the layers are removed just before the new file takes the name, and the run gives their names",
+      out is not None and out["path"] == earlier and out["removed_layers"] == shown.names and shown.handle.closed
+      and open(earlier, "rb").read() != before and out["first"] == "2025-01-12", str(out and out.get("removed_layers")))
+shown = Shown(earlier, ["earlier_ws10 (in the map Map)"], lets_go=False)
+now_ = open(earlier, "rb").read()
+out, err = attempt("earlier.nc", Fake(), layer_callers=shown.callers)
+beside = os.path.join(work, "earlier_2.nc")
+check("output: a file that still cannot be replaced when the new one is whole: the new file is kept BESIDE it, as "
+      "earlier_2.nc, with its statistics, and the earlier file is as it was",
+      err is None and out["path"] == beside and out["asked"] == earlier and os.path.isfile(beside)
+      and os.path.isfile(beside + ".aux.xml") and open(earlier, "rb").read() == now_ and shown.asked == 1
+      and out["files"][0]["path"] == beside, (repr(err)[:200], out and out["path"]))
+shown.handle.close()
+for left_ in (beside, beside + ".aux.xml"):
+    if os.path.exists(left_):
+        os.remove(left_)
 
 
 # ---- the other variables: days of ERA5 ----------------------------------------------------------------------------
@@ -1254,17 +1616,41 @@ with StandIn() as web:
               "out of service" in str(e) and KEY not in str(e) and "<key>" in str(e) and e.status == 503)
     check("web: a request that Copernicus may have taken is NOT sent a second time",
           len(web.asked("/api/retrieve/v1/processes/busy/execution")) == 1)
+    # (25 December 2026: a question about a request is asked ONCE by the service; the run asks again by itself, for
+    # up to ten minutes, with a cancel seen all the while)
     web.answer("/api/retrieve/v1/jobs/shaky", status=500, body="<html>Internal Server Error</html>", times=2)
     web.answer("/api/retrieve/v1/jobs/shaky", handler=keyed(200, {"status": "running"}))
-    check("web: a question that fails twice and then works is asked again", svc.status("shaky")[0] == "running"
-          and len(web.asked("/api/retrieve/v1/jobs/shaky")) == 3)
+    svc.trouble_waits, svc.give_up_after = (0.02,), 30.0
+    def through(question, service, cancelled, what):
+        if not hasattr(E, "_through_trouble"):
+            raise E.Era5Error("this engine does not go on asking")
+        return E._through_trouble(question, service, cancelled, what)
+
+    try:
+        answer_ = through(lambda: svc.status("shaky"), svc, lambda: False, "the request")[0]
+    except E.Era5Error as e_:
+        answer_ = str(e_)
+    check("web: a question that fails twice and then works is asked again", answer_ == "running"
+          and len(web.asked("/api/retrieve/v1/jobs/shaky")) == 3, (answer_, len(web.asked("/api/retrieve/v1/jobs/shaky"))))
     web.answer("/api/retrieve/v1/jobs/down", status=500, body="<html>Internal Server Error</html>")
     try:
         svc.status("down")
         check("web: a service that stays down", False)
     except E.Era5Error as e:
-        check("web: a service that stays down is said in plain words, without its web page",
-              "busy or out of service" in str(e) and "<html" not in str(e) and len(web.asked("/api/retrieve/v1/jobs/down")) == 3)
+        check("web: a service that is down is said in plain words, without its web page, after ONE question, and is "
+              "marked as a failure that may pass",
+              "busy or out of service" in str(e) and "<html" not in str(e) and len(web.asked("/api/retrieve/v1/jobs/down")) == 1
+              and getattr(e, "passing", None) is True and e.status == 500 and "number 500" in getattr(e, "cause", ""),
+              (len(web.asked("/api/retrieve/v1/jobs/down")), getattr(e, "passing", None)))
+    svc.give_up_after = 0.3
+    raises("web: a service that stays down for the time allowed ends the run's asking", E.Era5Error,
+           lambda: through(lambda: svc.status("down"), svc, lambda: False, "the request for January"),
+           "The questions to Copernicus about the request for January have failed for")
+    svc.give_up_after = 30.0
+    web.answer("/api/retrieve/v1/jobs/limited", status=429, json={"title": "too many requests"})
+    raises("web: after a 429 nothing more is asked", E.Era5Error,
+           lambda: through(lambda: svc.status("limited"), svc, lambda: False, "the request"), "Wait a few minutes")
+    check("web: ... the question went out once", len(web.asked("/api/retrieve/v1/jobs/limited")) == 1)
     web.answer("/api/retrieve/v1/jobs/page", body="<html><body>Please sign in</body></html>", headers={"Content-Type": "text/html"})
     raises("web: a web page in place of data", E.Era5Error, lambda: svc.status("page"), "not the expected data")
     web.answer("/api/retrieve/v1/jobs/nojob/results", handler=keyed(200, {"asset": {}}))
@@ -1281,6 +1667,36 @@ with StandIn() as web:
         check("web: a service that does not answer", False)
     except E.Era5Error as e:
         check("web: a service that does not answer is said as that", "did not answer in time" in str(e), str(e))
+    patient = E.Service(KEY, base=web.url + "api", timeout=30)
+    patient.question_timeout = 1
+    began_ = time.time()
+    try:
+        patient.status("silent")
+        check("web: a question about a request has a short time-out of its own", False)
+    except E.Era5Error as e:
+        check("web: a question about a request has a short time-out of its own, and no answer in that time is a "
+              "failure that may pass", time.time() - began_ < 3.5 and getattr(e, "passing", None) is True,
+              (time.time() - began_, str(e)))
+    for how, name in (("cut", "cut"), ("cut_stream", "cut_stream")):
+        try:
+            svc.fetch(web.url + "file/" + how, dest, len(FILE_BYTES))
+            check("web: a download that stops halfway may be tried again (%s)" % name, False)
+        except E.Era5Error as e:
+            check("web: a download that stops halfway may be tried again (%s)" % name, getattr(e, "passing", None) is True)
+    try:
+        svc.fetch(web.url + "file/gone", dest)
+        check("web: a file that is not there is not tried again", False)
+    except E.Era5Error as e:
+        check("web: a file that is not there is not tried again", getattr(e, "passing", None) is False)
+    try:
+        svc.fetch(web.url + "file/whole", os.path.join(work, "no_such_folder", "x.bin"), len(FILE_BYTES))
+        check("web: a download that cannot be WRITTEN", False)
+    except E.Era5Error as e:
+        check("web: a download that cannot be written is the computer's own trouble: it is said as that, Copernicus "
+              "is not blamed, and it is not tried again", "could not be written" in str(e) and "no_such_folder" in str(e)
+              and "stopped part way" not in str(e) and getattr(e, "passing", None) is False, str(e))
+    except OSError as e:
+        check("web: a download that cannot be written is said in plain words", False, repr(e))
     bad = E.Service("wrong-key-000", base=web.url + "api", timeout=10)
     try:
         bad.check_key()
@@ -1291,8 +1707,48 @@ with StandIn() as web:
         check("web: the key is never in a message", "wrong-key-000" not in str(e))
     raises("web: a call that needs the key says so when there is none, and asks nothing", E.Era5Error,
            lambda: E.Service(None, base=web.url + "api").check_key(), "No Copernicus key is saved")
+    # (independent review, 2026-12-25: a saved key with a line break in it was quoted whole in the tool's messages
+    # and in the error report that asks to be e-mailed. The text below is made up.)
+    broken_ = "abcd1234\n-made-up-5678"
+    check("the key: text that cannot be a key is told from text that can",
+          [E.could_be_key(t) for t in (KEY, "wrong-key-000", broken_, "with a space 12", "short", "x" * 201, "", None)]
+          == [True, True, False, False, False, False, False, False])
+    n_before_ = len(web.requests)
+    try:
+        E.Service(broken_, base=web.url + "api", timeout=10).check_key()
+        got_ = None
+    except BaseException as e_:                                      # noqa: BLE001
+        got_ = e_
+    check("the key: one with a line break in it is refused in plain words, no part of it is in the message, and "
+          "nothing is sent", isinstance(got_, E.Era5Error) and "cannot be a key" in str(got_)
+          and "abcd1234" not in str(got_) and "5678" not in str(got_) and len(web.requests) == n_before_,
+          (type(got_).__name__, len(web.requests) - n_before_))
+    read_was_, env_was_ = E.G._read_windows_credential, os.environ.get(E.KEY_ENV)
+    try:
+        E.G._read_windows_credential = lambda target: None
+        os.environ[E.KEY_ENV] = broken_
+        try:
+            STORED_KEY_ITSELF()
+            got_ = None
+        except BaseException as e_:                                  # noqa: BLE001
+            got_ = e_
+        check("the key: a saved one that cannot be a key is not handed to the run: the message says where it is kept "
+              "and holds no part of it", isinstance(got_, E.Era5Error) and "in the environment variable " + E.KEY_ENV in str(got_)
+              and "abcd1234" not in str(got_) and "5678" not in str(got_), repr(got_)[:60])
+        os.environ[E.KEY_ENV] = "  " + KEY + "\n"
+        check("the key: spaces and a line break AROUND a key are no fault", STORED_KEY_ITSELF() == KEY)
+    finally:
+        E.G._read_windows_credential = read_was_
+        if env_was_ is None:
+            os.environ.pop(E.KEY_ENV, None)
+        else:
+            os.environ[E.KEY_ENV] = env_was_
     web.answer("/api/retrieve/v1/jobs/whoknows", method="DELETE", status=500, body="no")
-    check("web: taking a request out of the queue never raises", svc.dismiss("whoknows") is None)
+    check("web: taking a request out of the queue never raises, and says when Copernicus could not be told",
+          svc.dismiss("whoknows") is False and svc.dismiss("j1") is True)
+    web.answer("/api/retrieve/v1/jobs/nothere", method="DELETE", status=404, json={"title": "job not found"})
+    check("web: ... a request Copernicus no longer has is not one that may still be in its queue",
+          svc.dismiss("nothere") is True)
 
 # a whole run with the engine's own web code: every address, in order, and what carries the key
 with StandIn() as web:
@@ -1369,6 +1825,64 @@ with StandIn() as web:
         service=real, cancelled=cancel_later, **kw))
     check("a run over the web, cancelled: the waiting request is deleted at Copernicus and no file is left",
           [r.path for r in web.asked(method="DELETE")] == ["/api/retrieve/v1/jobs/job3"] and nothing_left("web_cancel.nc"))
+
+# a whole run over the web while Copernicus is out of service for a moment and its file store cuts a download
+with StandIn() as web:
+    maker = Fake()
+
+    def made2(job_):
+        p_ = os.path.join(work, "store2_" + job_ + ".nc")
+        if not os.path.exists(p_):
+            maker.fetch("fake://" + job_, p_)
+        return p_
+
+    web.answer("/api/catalogue/v1/collections/", handler=lambda req: (200, JSON, json.dumps(
+        maker.collection(req.path.split("/")[-1]))))
+    web.answer(lambda req: req.path.endswith("/costing"), json={"id": "size", "cost": 1.0, "limit": 121000.0})
+    web.answer(lambda req: req.path.endswith("/execution"), handler=keyed(201, lambda req: {
+        "jobID": maker.submit(req.path.split("/")[-2], req.json()["inputs"]), "status": "accepted"}))
+    web.answer("/api/retrieve/v1/processes/", json={"inputs": {k: {"schema": {}} for k in (
+        "variable", "year", "month", "day", "time", "area", "data_format", "download_format", "product_type")}})
+    web.answer("/api/profiles/v1/account/verification/pat", handler=keyed(200, {"email": "someone@example.org"}))
+    web.answer("/api/profiles/v1/account/licences", handler=keyed(200, {"licences": [{"id": "cc-by", "revision": 1}]}))
+    web.answer(lambda req: req.path.endswith("/results"), status=502, body="<html>Bad Gateway</html>", times=1)
+    web.answer(lambda req: req.path.endswith("/results"), handler=keyed(200, lambda req: {"asset": {"value": {
+        "href": web.url + "store2/" + req.path.split("/")[-2] + ".nc", "type": "application/netcdf",
+        "file:size": os.path.getsize(made2(req.path.split("/")[-2]))}}}))
+    web.answer("/api/retrieve/v1/jobs/", method="DELETE", handler=keyed(200, {"status": "dismissed"}))
+    web.answer("/api/retrieve/v1/jobs/job1", handler=keyed(200, {"status": "accepted"}), times=1)
+    web.answer("/api/retrieve/v1/jobs/job1", status=503, json={"title": "Service Unavailable"}, times=2)
+    web.fail("/api/retrieve/v1/jobs/job1", "refuse", times=1)
+    web.answer("/api/retrieve/v1/jobs/", handler=keyed(200, {"status": "successful"}))
+    web.fail("/store2/", "cut", times=1, body=FILE_BYTES)
+    web.answer("/store2/", handler=lambda req: (200, {"Content-Type": "application/netcdf"},
+                                                open(made2(os.path.basename(req.path)[:-3]), "rb").read()))
+    real = E.Service(KEY, base=web.url + "api", timeout=10)
+    real.pause, real.waits, real.retry_pause = 0, (0,), 0
+    real.trouble_waits, real.fetch_waits = (0.02,), (0,)
+    said[:], warned[:] = [], []
+    out_nc = os.path.join(work, "through_trouble.nc")
+    try:
+        out = E.build(out_nc, BOX, E.SET_ERA5, E.STEP_DAILY, "wind10", "2025-02-03", "2025-02-04", day_offset=0,
+                      service=real, **kw)
+        got, _a, _v = read_out(out_nc)
+        want = expect(H(datetime.datetime(2025, 2, 3)), 24, out["window"].lat_centers(), out["window"].lon_centers())
+        check("a run over the web through trouble (two answers 503, a dropped connection, a 502 and a download cut "
+              "short): the file is whole and right", all(np.allclose(got[c][0], want[c], atol=2e-4) for c in want))
+    except E.Era5Error as e_:
+        check("a run over the web through trouble: the run is made", False, str(e_)[:200])
+    check("a run over the web through trouble: the request was sent ONCE, and nothing was taken out of the queue",
+          len(web.asked(lambda req: req.path.endswith("/execution"))) == 1 and not web.asked(method="DELETE"),
+          len(web.asked(lambda req: req.path.endswith("/execution"))))
+    check("a run over the web through trouble: the questions and the download were made again (5 questions, 2 for the "
+          "file's address, 2 downloads)", len(web.asked("/api/retrieve/v1/jobs/job1", method="GET")) == 7
+          and len(web.asked("/store2/")) == 2, (len(web.asked("/api/retrieve/v1/jobs/job1", method="GET")),
+                                              len(web.asked("/store2/"))))
+    check("a run over the web through trouble: the run said what happened: a warning for each stretch without an "
+          "answer and for the download, and a line when Copernicus answered again",
+          sum("A question to Copernicus about the request for" in x and "failed: it " in x for x in warned) == 2
+          and sum("is downloaded again" in x for x in warned) == 1
+          and sum("is answering again" in x for x in said) == 2, (str(warned)[:300], len(said)))
 
 
 # ---- potential evapotranspiration: ECMWF's name for what Copernicus lists as potential evaporation
@@ -1512,6 +2026,345 @@ check("citations: where the catalogue's DOI is not the wording's, the file and i
           'on its page: ' + E.SITE + "/datasets/reanalysis-era5-land " + E.SITE)
       and "How to cite the data." in md["description"] and "Catalogue entry" not in md["description"]
       and "/datasets/reanalysis-era5-land" in md["credits"], attrs["references"])
+
+# ---- a projected study area of many vertices with one long straight side (independent review, 2026-12-25) ----------
+# 400 km wide in UTM zone 12, 604 vertices, 600 of them along the south side: the straight north side bows north
+# when it is unprojected. Shapes of 400 vertices or more were not given vertices along their sides before. (The
+# one part of this suite that needs arcpy.)
+import arcpy  # noqa: E402
+
+utm12_ = arcpy.SpatialReference(26912)
+many_ = arcpy.Polygon(arcpy.Array([arcpy.Point(300000, 4000000), arcpy.Point(700000, 4000000)]
+                                  + [arcpy.Point(700000 - 400000.0 * i_ / 600, 3960000) for i_ in range(601)]), utm12_)
+mid_ = arcpy.PointGeometry(arcpy.Point(500000, 4000000), utm12_).projectAs(arcpy.SpatialReference(4326)).firstPoint
+end_ = arcpy.PointGeometry(arcpy.Point(300000, 4000000), utm12_).projectAs(arcpy.SpatialReference(4326)).firstPoint
+many_gdb_ = arcpy.management.CreateFileGDB(work, "many_vertices.gdb")[0]
+many_fc_ = arcpy.management.CreateFeatureclass(many_gdb_, "many", "POLYGON", spatial_reference=utm12_)[0]
+with arcpy.da.InsertCursor(many_fc_, ["SHAPE@"]) as cur_:
+    cur_.insertRow([many_])
+box_ = E.study_area_box(layer=many_fc_)
+check("study area: a projected polygon of 604 vertices with a straight side 400 km long: the rectangle reaches the "
+      "latitude of the side's middle, which lies %.4f degrees north of its ends" % (mid_.Y - end_.Y),
+      mid_.Y - end_.Y > 0.005 and box_[3] >= mid_.Y - 1e-4, (box_, mid_.Y, end_.Y))
+two_fc_ = arcpy.management.CreateFeatureclass(many_gdb_, "two_sides", "POINT", spatial_reference=arcpy.SpatialReference(4326))[0]
+with arcpy.da.InsertCursor(two_fc_, ["SHAPE@XY"]) as cur_:
+    cur_.insertRow([(179.6, -17.0)])
+    cur_.insertRow([(-178.8, -18.0)])
+notes_ = []
+try:
+    box_ = E.study_area_box(two_fc_, None, notes_)
+except (E.Era5Error, TypeError) as e_:
+    box_, notes_ = (0, 0, 0, 0), [str(e_)]
+check("study area: points on both sides of the 180th meridian give the rectangle ACROSS it, 1.6 degrees wide, not a "
+      "band round the globe", abs(box_[0] - 179.6) < 1e-9 and abs(box_[2] - 181.2) < 1e-9
+      and abs(box_[1] + 18.0) < 1e-9 and abs(box_[3] + 17.0) < 1e-9, str(box_))
+check("study area: ... and the run is told to say so, with the numbers for the band the other way round",
+      len(notes_) == 1 and "taken across that meridian" in notes_[0] and "181.2 (178.8 W)" in notes_[0]
+      and "1.6 degrees wide" in notes_[0] and "(358.4 degrees wide)" in notes_[0]
+      and "west -178.8, east 179.6" in notes_[0], str(notes_)[:500])
+if hasattr(E, "longitude_band"):
+    notes_ = []
+    check("study area: a rectangle typed as 170 to 190 is taken as typed, and the run says that it lies across the "
+          "meridian", E.study_area_box(None, arcpy.Extent(170, -20, 190, -10), notes_) == (170.0, -20.0, 190.0, -10.0)
+          and len(notes_) == 1 and "190 (170 W)" in notes_[0], str(notes_))
+    notes_ = []
+    check("study area: ... typed as -190 to -170 it is the same rectangle, and the run says how it was given",
+          E.study_area_box(None, arcpy.Extent(-190, -20, -170, -10), notes_) == (170.0, -20.0, 190.0, -10.0)
+          and "given as -190 to -170" in notes_[0], str(notes_))
+    notes_ = []
+    check("study area: a rectangle between -180 and 180 is as before, without a word; so is a band through Greenwich",
+          E.study_area_box(None, arcpy.Extent(-112, 34, -110, 36), notes_) == (-112.0, 34.0, -110.0, 36.0)
+          and E.study_area_box(None, arcpy.Extent(-170, -5, 170, 5), notes_) == (-170.0, -5.0, 170.0, 5.0) and notes_ == [])
+
+    class Numbers(object):
+        spatialReference = None
+
+        def __init__(self, x0, y0, x1, y1):
+            self.XMin, self.YMin, self.XMax, self.YMax = x0, y0, x1, y1
+
+    for bad_ in ((10, 0, 5, 1), (-200, 0, 170, 1), (500000, 4000000, 600000, 4100000)):
+        raises("study area: numbers that are no rectangle of degrees %s" % (bad_,), E.Era5Error,
+               lambda: E.study_area_box(None, Numbers(*bad_)), "170 and 190")
+    notes_ = []
+    box_ = E.study_area_box(None, arcpy.Extent(170, 50, 190, 55, spatial_reference=arcpy.SpatialReference(4269)), notes_)
+    check("study area: a rectangle across the meridian in another geographic coordinate system (NAD 83) is projected "
+          "side by side", abs(box_[0] - 170) < 0.01 and abs(box_[2] - 190) < 0.01 and abs(box_[1] - 50) < 0.01
+          and abs(box_[3] - 55) < 0.01 and len(notes_) == 1, str(box_))
+    # a rectangle drawn on a projected map of the Pacific (WGS 1984 PDC Mercator, central meridian 150 E)
+    pdc_ = arcpy.SpatialReference(3832)
+    per_ = 111319.490793
+    notes_ = []
+    box_ = E.study_area_box(None, arcpy.Extent((170 - 150) * per_, -1000000, (190 - 150) * per_, 1000000,
+                                               spatial_reference=pdc_), notes_)
+    check("study area: a rectangle drawn on a projected map of the Pacific, from 170 E to 170 W, is taken across the "
+          "meridian", abs(box_[0] - 170) < 0.01 and abs(box_[2] - 190) < 0.01 and len(notes_) == 1
+          and "taken across that meridian" in notes_[0], (box_, notes_))
+    notes_ = []
+    box_ = E.study_area_box(None, arcpy.Extent((100 - 150) * per_, -1000000, (300 - 150) * per_, 1000000,
+                                               spatial_reference=pdc_), notes_)
+    check("study area: ... one 200 degrees wide, from 100 E to 60 W, is taken across it too (it is one shape)",
+          abs(box_[0] - 100) < 0.01 and abs(box_[2] - 300) < 0.01, (box_, notes_))
+    notes_ = []
+    check("study area: a rectangle typed as -200 to 100 keeps its numbers, and the run says that it lies across the "
+          "meridian", E.study_area_box(None, arcpy.Extent(-200, 0, 100, 5), notes_) == (-200.0, 0.0, 100.0, 5.0)
+          and len(notes_) == 1 and "from -200 (160 E) to 100 degrees" in notes_[0] and "given as" not in notes_[0],
+          str(notes_))
+    # a map centered on 160 W that shows 30 E round to 10 E: the band would end at 370, and is written from -330
+    m160_ = arcpy.SpatialReference()
+    m160_.loadFromString(
+        'PROJCS["Mercator_160W",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,'
+        '298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mercator"],'
+        'PARAMETER["False_Easting",0.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",-160.0],'
+        'PARAMETER["Standard_Parallel_1",0.0],UNIT["Meter",1.0]]')
+    notes_ = []
+    try:
+        box_ = E.study_area_box(None, arcpy.Extent(-170 * per_, -1000000, 170 * per_, 1000000,
+                                                   spatial_reference=m160_), notes_)
+        cells_ = E.window_for_box(E.SET_ERA5, box_, margin=0)
+        check("study area: a rectangle 340 degrees wide on a map centered on 160 W (30 E round to 10 E) is one band, "
+              "no longitude of it past 360", abs(box_[0] + 330) < 0.01 and abs(box_[2] - 10) < 0.01
+              and abs(cells_.area()[1] - 30) < 0.01 and abs(cells_.area()[3] - 10) < 0.01, (box_, cells_.area()))
+    except E.Era5Error as e_:
+        check("study area: a rectangle 340 degrees wide on a map centered on 160 W is one band", False, str(e_)[:200])
+    wide_fc_ = arcpy.management.CreateFeatureclass(many_gdb_, "wide", "POINT", spatial_reference=arcpy.SpatialReference(4326))[0]
+    with arcpy.da.InsertCursor(wide_fc_, ["SHAPE@XY"]) as cur_:
+        for x_ in (80.0, -80.0, 170.0, -170.0):
+            cur_.insertRow([(x_, 0.0)])
+    notes_ = []
+    box_ = E.study_area_box(wide_fc_, None, notes_)
+    check("study area: features spread over more than half the globe keep the band through Greenwich, and the run "
+          "offers the narrower band across the meridian with its numbers",
+          abs(box_[0] + 170.0) < 1e-9 and abs(box_[2] - 170.0) < 1e-9 and len(notes_) == 1
+          and "more than half the globe" in notes_[0] and "from -170 to 170 degrees of longitude" in notes_[0]
+          and "(340 degrees wide)" in notes_[0] and "in 200 degrees" in notes_[0]
+          and "west 80, east 280" in notes_[0], (box_, notes_))
+
+# =====================================================================================================================
+#  The minor faults of the independent review (25 December 2026). The check of each fault was seen to fail on the
+#  engine as it stood before the fix. The checks that say "as before" pass on both, and so does the one on the
+#  waves' own file, which the earlier change to how an output is replaced had already put right.
+# =====================================================================================================================
+def tried(fn):
+    """(what fn gave, None) or (None, the error it raised): a check must FAIL on an engine without the fix, and
+    not stop the suite."""
+    try:
+        return fn(), None
+    except Exception as e_:                                      # noqa: BLE001
+        return None, e_
+
+
+edges_gdb = arcpy.management.CreateFileGDB(work, "edges.gdb")[0]
+
+
+def poly_layer(name, w_, s_, e_, n_):
+    fc_ = arcpy.management.CreateFeatureclass(edges_gdb, name, "POLYGON", spatial_reference=arcpy.SpatialReference(4326))[0]
+    with arcpy.da.InsertCursor(fc_, ["SHAPE@"]) as cur_:
+        cur_.insertRow([arcpy.Polygon(arcpy.Array([arcpy.Point(w_, s_), arcpy.Point(w_, n_), arcpy.Point(e_, n_),
+                                                   arcpy.Point(e_, s_)]), arcpy.SpatialReference(4326))])
+    return fc_
+
+
+# -- a layer that ends exactly at the 180th meridian
+notes_ = []
+box_, err_ = tried(lambda: E.study_area_box(layer=poly_layer("to_180", 178, -18, 180, -16), notes=notes_))
+check("180 degrees: a polygon layer that ends exactly AT the meridian is not across it, and nothing says that it is",
+      err_ is None and box_ is not None and abs(box_[0] - 178.0) < 1e-9 and box_[2] == 180.0 and notes_ == [],
+      (box_, notes_, err_))
+notes_ = []
+box_, err_ = tried(lambda: E.study_area_box(layer=poly_layer("from_180", -180, -18, -176, -16), notes=notes_))
+check("180 degrees: ... nor is one that begins at it, as before", err_ is None and box_ is not None
+      and abs(box_[0] + 180.0) < 1e-9 and abs(box_[2] + 176.0) < 1e-9 and notes_ == [], (box_, notes_, err_))
+snap_ = getattr(E, "_snapped", lambda v_, l_: None)
+check("a coordinate a hair past 180 or 90 is the edge itself; one that is farther past is left as it is",
+      snap_(180.0000000000001, 180.0) == 180.0 and snap_(-180.0000004, 180.0) == -180.0
+      and snap_(90.0000001, 90.0) == 90.0 and snap_(180.00001, 180.0) == 180.00001 and snap_(12.5, 180.0) == 12.5
+      and snap_(-180.0, 180.0) == -180.0, snap_(180.0000000000001, 180.0))
+
+# -- the column of cells centered on the meridian
+w_ = E.window_for_box(E.SET_ERA5, (179.95, -17.0, 179.95, -17.0))
+check("180 degrees: a point at 179.95 E: the window stops at the meridian, and knows that the point's own cell is "
+      "not in it", w_.lon_centers() == [179.75] and getattr(w_, "cut_east", None) == 179.875, (w_.lon_centers(), getattr(w_, "cut_east", "none")))
+w_ = E.window_for_box(E.SET_LAND, (179.2, -18.0, 179.96, -16.0))
+check("180 degrees: ... for ERA5-Land's cells the last half cell begins at 179.95",
+      abs((getattr(w_, "cut_east", None) or 0) - 179.95) < 1e-9 and abs(w_.lon_centers()[-1] - 179.9) < 1e-9, getattr(w_, "cut_east", "none"))
+check("180 degrees: a rectangle whose own cells are all there is not cut (only its added cell is), and neither is "
+      "one west of the meridian, one across it, or one far from it",
+      all(getattr(E.window_for_box(E.SET_ERA5, b_), "cut_east", "none") is None for b_ in (
+          (179.2, -18.0, 179.8, -16.0), (-179.95, -17.0, -179.95, -17.0), (179.0, -18.0, 181.0, -17.0), BOX)),
+      [getattr(E.window_for_box(E.SET_ERA5, b_), "cut_east", "none") for b_ in (
+          (179.2, -18.0, 179.8, -16.0), (-179.95, -17.0, -179.95, -17.0), (179.0, -18.0, 181.0, -17.0), BOX)])
+del warned[:]
+near_ = (179.2, -18.0, 179.95, -16.0)
+out_, err_ = tried(lambda: E.build(os.path.join(work, "near180.nc"), near_, E.SET_ERA5, E.STEP_DAILY, "t2m",
+                                   "2025-01-10", "2025-01-10", day_offset=0, service=Fake(), **kw))
+cut_ = [w for w in warned if "last half cell before the 180th meridian" in w]
+check("180 degrees: a run on a study area that reaches into the last half cell says which strip the file does not "
+      "hold, and how to get it", err_ is None and len(cut_) == 1
+      and "reaches to 179.95 degrees east" in cut_[0] and "from 179.875 to 180 degrees" in cut_[0]
+      and "west 179.2, east 180.5" in cut_[0], (repr(err_), warned))
+del warned[:]
+out_, err_ = tried(lambda: E.build(os.path.join(work, "past180.nc"), (179.2, -18.0, 180.5, -16.0), E.SET_ERA5,
+                                   E.STEP_DAILY, "t2m", "2025-01-10", "2025-01-10", day_offset=0, service=Fake(), **kw))
+check("180 degrees: ... and the rectangle that message offers holds the strip, with no such message",
+      err_ is None and out_ is not None and 180.0 in out_["window"].lon_centers()
+      and not [w for w in warned if "last half cell" in w], (repr(err_), warned))
+
+# -- variables that come with different hours
+first_ = day0("2025-03-01")
+
+
+class LateAmounts(Fake):
+    late = {"accum": first_ + 7}                                 # the amounts begin seven hours after the rest
+
+
+del warned[:]
+late_nc = os.path.join(work, "late.nc")
+out_, err_ = tried(lambda: E.build(late_nc, BOX, E.SET_ERA5, E.STEP_DAILY, ["t2m", "tp"], "2025-03-01", "2025-03-02",
+                                   day_offset=0, service=LateAmounts(), **kw))
+check("hours: amounts that begin later than the other variables do not stop the run", err_ is None and out_ is not None,
+      repr(err_)[:300])
+if err_ is None:
+    got_, _a, _v = read_out(late_nc)
+    la_, lo_ = out_["window"].lat_centers(), out_["window"].lon_centers()
+    check("hours: ... the day that draws on the hours without amounts has no precipitation, and its temperature is whole",
+          bool((got_["tp"][0] == E.FILL).all()) and close(got_["t2m"][0], mean_of(167, first_, 24, la_, lo_) - 273.15),
+          (float(got_["tp"][0].min()), float(got_["tp"][0].max())))
+    check("hours: ... and the next day is whole",
+          close(got_["tp"][1], 1000.0 * total_of(228, first_ + 24, 24, la_, lo_))
+          and close(got_["t2m"][1], mean_of(167, first_ + 24, 24, la_, lo_) - 273.15))
+    lack_ = [w for w in warned if "without 7 hours" in w]
+    check("hours: ... the run says which variable came without which hours",
+          len(lack_) == 1 and "between 2025-03-01 00:00 and 2025-03-01 06:00 UTC" in lack_[0]
+          and "hold no value" in lack_[0] and out_.get("hours_lacking") == lack_, warned)
+store_ = E.HourStore()
+grid_ = np.arange(6, dtype="f4").reshape(1, 2, 3)
+f_ = lambda q_, hh_, base_: E.Field(q_, "v%d" % q_, "", np.array(hh_, dtype="int64"), [1.0, 0.0], [0.0, 1.0, 2.0],
+                                    np.concatenate([grid_ + base_ + h_ for h_ in hh_]))      # noqa: E731
+_x, err_ = tried(lambda: store_.feed([f_(1, [10, 11, 12], 0.0), f_(2, [11, 12], 100.0)]))
+_x, err2_ = tried(lambda: store_.feed([f_(1, [12, 13], 0.0), f_(2, [10, 12, 13], 100.0)]))
+check("hours: the store lays each variable on all the hours of an answer, and an hour that comes again fills what "
+      "its first copy lacked",
+      err_ is None and err2_ is None and list(store_.t) == [10, 11, 12, 13]
+      and bool(np.isnan(store_.a[1]).sum() == 0) and float(store_.a[2][0, 0, 0]) == 110.0
+      and float(store_.a[2][1, 0, 0]) == 111.0 and float(store_.a[1][3, 1, 2]) == 18.0
+      and store_.gap_words() == [],
+      (repr(err_), repr(err2_), list(getattr(store_, "t", []))))
+gappy_ = E.HourStore()
+_x, err_ = tried(lambda: gappy_.feed([f_(1, [10, 11, 12], 0.0), f_(2, [12], 100.0)]))
+check("hours: ... and an hour that never comes for a variable is told, with the variable's name",
+      err_ is None and len(gappy_.gap_words()) == 1 and "the variable v2 without 2 hours" in gappy_.gap_words()[0],
+      repr(err_) if err_ else getattr(gappy_, "gap_words", lambda: None)())
+same_ = E.HourStore()
+same_.feed([f_(1, [10, 11], 0.0), f_(2, [10, 11], 100.0)])
+check("hours: variables that share their hours are stored as before, and nothing is said",
+      list(same_.t) == [10, 11] and getattr(same_, "gaps", {}) == {} and float(same_.a[2][1, 1, 2]) == 116.0)
+
+# -- the licence follows the catalogue
+class OtherLicence(Fake):
+    licence_ids = ("licence-to-use-copernicus-products",)
+
+    def __init__(self, **more):
+        Fake.__init__(self, licences=("cc-by", "terms-of-use-cds", "licence-to-use-copernicus-products"), **more)
+
+
+del warned[:]
+out_, err_ = tried(lambda: E.build(os.path.join(work, "licence.nc"), BOX, E.SET_ERA5, E.STEP_DAILY, "t2m", "2025-01-10",
+                                   "2025-01-10", day_offset=0, service=OtherLicence(), **kw))
+if err_ is None:
+    _g, attrs_, _v = read_out(os.path.join(work, "licence.nc"))
+    md_ = E.metadata_parts(out_)
+    page_ = "https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels"
+    check("licence: when the catalogue names another licence, the file, the citation and the metadata name the "
+          "dataset's page and not CC-BY 4.0, and the run says so",
+          "CC-BY" not in attrs_["license"] and page_ in attrs_["license"] and "Licence: CC-BY" not in out_["citation"]
+          and page_ in out_["citation"] and "CC-BY 4.0: they may be used" not in md_["accessConstraints"]
+          and page_ in md_["accessConstraints"]
+          and any("names the licence licence-to-use-copernicus-products" in w and "read it there" in w for w in warned),
+          (attrs_["license"], warned))
+else:
+    check("licence: a run where the catalogue names another licence", False, repr(err_)[:300])
+del warned[:]
+out_ = E.build(os.path.join(work, "licence2.nc"), BOX, E.SET_ERA5, E.STEP_DAILY, "t2m", "2025-01-10", "2025-01-10",
+               day_offset=0, service=Fake(), **kw)
+_g, attrs_, _v = read_out(os.path.join(work, "licence2.nc"))
+check("licence: while the catalogue names cc-by the words are the ones of before, and nothing is said",
+      attrs_["license"] == "CC-BY 4.0 (https://creativecommons.org/licenses/by/4.0/)"
+      and "Licence: CC-BY 4.0. " in out_["citation"] and not [w for w in warned if "licence" in w]
+      and "under the licence CC-BY 4.0: they may be used" in E.metadata_parts(out_)["accessConstraints"], warned)
+
+# -- what time_bnds holds
+_g, _a, va_ = read_out(os.path.join(work, "licence2.nc"))
+check("time_bnds: a daily file on UTC says that its pairs are midnights of UTC",
+      va_["time_bnds"].get("comment") == "Each pair is midnight of the day's date and midnight of the next date, in UTC.",
+      va_["time_bnds"].get("comment"))
+out_ = E.build(os.path.join(work, "bounds_local.nc"), BOX, E.SET_ERA5, E.STEP_DAILY, "t2m", "2025-01-10", "2025-01-10",
+               service=Fake(), **kw)
+_g, _a, va_ = read_out(os.path.join(work, "bounds_local.nc"))
+check("time_bnds: a daily file on a local clock says that its pairs are dates of that clock, and how UTC differs",
+      "ON THE CLOCK OF THE DAYS (UTC-6)" in str(va_["time_bnds"].get("comment"))
+      and "begins and ends 6 hours later than its pair says" in str(va_["time_bnds"].get("comment")),
+      va_["time_bnds"].get("comment"))
+out_ = E.build(os.path.join(work, "bounds_hours.nc"), BOX, E.SET_ERA5, E.STEP_HOURLY, ["t2m", "tp"], "2025-01-10",
+               "2025-01-10", service=Fake(), **kw)
+_g, _a, va_ = read_out(os.path.join(work, "bounds_hours.nc"))
+check("time_bnds: an hourly file says that an amount is that of the hour BEFORE the pair",
+      "the hour that ENDS at the first of the two" in str(va_["time_bnds"].get("comment"))
+      and "the hour BEFORE the pair" in str(va_["time_bnds"].get("comment")), va_["time_bnds"].get("comment"))
+bn_ = getattr(E, "bounds_note", lambda *a_: "")
+check("time_bnds: a clock ahead of UTC begins earlier; one hour is one hour; a month is of UTC",
+      "10 hours earlier" in bn_(E.STEP_DAILY, 10) and "one hour later" in bn_(E.STEP_DAILY, -1)
+      and bn_(E.STEP_MONTHLY, 0).startswith("Each pair is the first day of the month"), bn_(E.STEP_DAILY, 10))
+
+# -- small numbers in the metadata's ranges
+rn_ = getattr(E, "range_number", lambda v_: "{:,.2f}".format(v_))
+check("metadata: a small number keeps three digits that say something; a number of 1 or more is written as before",
+      [rn_(v_) for v_ in (0.000123456, 0.0, 0.5, 0.04567, -0.00081234, 1.0, 12.3456, 101325.0, -3.14159)]
+      == ["0.000123", "0", "0.5", "0.0457", "-0.000812", "1.00", "12.35", "101,325.00", "-3.14"],
+      [rn_(v_) for v_ in (0.000123456, 0.0, 0.5, 0.04567, -0.00081234, 1.0, 12.3456, 101325.0, -3.14159)])
+out_ = E.build(os.path.join(work, "small.nc"), BOX, E.SET_ERA5, E.STEP_DAILY, ["tp"], "2025-01-10", "2025-01-10",
+               day_offset=0, units=E.UNITS_SOURCE, service=Fake(), **kw)
+md_ = E.metadata_parts(out_)["description"]
+check("metadata: the range of precipitation in meters is not '0.00 to 0.00'",
+      "values run from 0.00 to 0.00" not in md_ and "In this file its values run from 0.0" in md_,
+      md_[md_.find("In this file its values run"):][:80])
+
+# -- the key is not sent on after a redirect
+with StandIn() as web, StandIn() as elsewhere:
+    svc = E.Service(KEY, base=web.url + "api", timeout=10)
+    svc.retry_pause = 0
+    web.answer("/api/profiles/v1/account/licences", status=302, headers={"Location": elsewhere.url + "api/taken"})
+    web.answer("/api/catalogue/v1/collections/ds", status=302, headers={"Location": elsewhere.url + "api/moved"})
+    elsewhere.answer("/api/taken", json={"licences": [{"id": "cc-by"}]})
+    elsewhere.answer("/api/moved", json={"title": "A dataset that moved", "links": []})
+    got_, err_ = tried(svc.licences)
+    check("the key: an answer that points to another address is not followed, so the key reaches no other computer",
+          isinstance(err_, E.Era5Error) and "pointing to another address" in str(err_) and KEY not in str(err_)
+          and not [r for r in elsewhere.requests if r.headers.get("private-token")] and len(elsewhere.requests) == 0,
+          (repr(err_ or got_)[:200], [(r.target, r.headers.get("private-token")) for r in elsewhere.requests]))
+    check("the key: ... a question that carries no key is followed as before",
+          svc.collection("ds").get("title") == "A dataset that moved" and len(elsewhere.requests) == 1
+          and "private-token" not in elsewhere.requests[0].headers)
+
+# -- the waves' own file, when a program has it open
+both_nc = os.path.join(work, "gulf.nc")
+E.build(both_nc, COAST, E.SET_ERA5, E.STEP_DAILY, ["t2m", "waves"], "2025-01-15", "2025-01-15", day_offset=0,
+        service=Fake(), **kw)
+main_before_ = open(both_nc, "rb").read()
+waves_before_ = open(E.waves_path(both_nc), "rb").read()
+held_ = open(E.waves_path(both_nc), "rb")
+fake = Fake()
+out_, err_ = tried(lambda: E.build(both_nc, COAST, E.SET_ERA5, E.STEP_DAILY, ["t2m", "waves"], "2025-01-16", "2025-01-16",
+                                   day_offset=0, service=fake, overwrite=True, **kw))
+held_.close()
+check("waves: their own file open in a program stops the run BEFORE anything is asked of Copernicus, by its name, and "
+      "both earlier files are as they were",
+      isinstance(err_, E.Era5Error) and E.waves_path(both_nc) in str(err_) and "is open in another program" in str(err_)
+      and not fake.sent and open(both_nc, "rb").read() == main_before_
+      and open(E.waves_path(both_nc), "rb").read() == waves_before_, (repr(err_)[:300], len(fake.sent)))
+try:
+    arcpy.management.ClearWorkspaceCache()
+except Exception:                                                # noqa: BLE001
+    pass
 
 check("nothing in this suite reached, or tried to reach, another computer", guard.attempts == [], guard.attempts)
 guard.stop()

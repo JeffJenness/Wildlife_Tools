@@ -58,7 +58,11 @@ namespace WildlifeTools.OnlineData.INaturalist
         private readonly List<CheckBox> _months = new List<CheckBox>();
         private CancellationTokenSource _taxonCts, _placeCts, _countCts, _speciesCts, _workCts;
         private (double West, double South, double East, double North)? _areaBox;
+        // two rectangles when the study area lies on both sides of 180 degrees of longitude, else one
+        private List<(double West, double South, double East, double North)> _areaBoxes;
+        private bool _areaFilled = true;      // the study area fills its rectangle (a projected map extent does not)
         private bool _areaBoxKnown;
+        private string _areaLost;             // the study area that is no longer in the active map, until another is chosen
         private string _countSig, _speciesSig;
         private int _speciesPage;
         private long _speciesTotal;
@@ -406,8 +410,9 @@ namespace WildlifeTools.OnlineData.INaturalist
 
         private async Task RefreshAreasAsync()
         {
-            object keep = (AreaBox.SelectedItem as GbifActions.AreaChoice)?.Layer;
-            int keepKind = (AreaBox.SelectedItem as GbifActions.AreaChoice)?.Kind ?? GbifActions.AreaChoice.KindWorld;
+            var kept = AreaBox.SelectedItem as GbifActions.AreaChoice;
+            object keep = kept?.Layer;
+            int keepKind = kept?.Kind ?? GbifActions.AreaChoice.KindWorld;
             List<GbifActions.AreaChoice> list;
             try
             {
@@ -425,6 +430,18 @@ namespace WildlifeTools.OnlineData.INaturalist
             }
             // the study area the user chose is kept; a new window starts with none
             int pick = list.FindIndex(a => a.Kind == keepKind && ReferenceEquals(a.Layer, keep));
+            // A study area that is no longer in the list (another map became active, or
+            // the layer was removed) cannot be kept, and the window says so: until
+            // 2026-12-25 the choice went back to "No study area" without a word
+            // (independent review). The note stays until a study area is chosen again.
+            if (pick < 0 && kept != null)
+            {
+                _areaLost = kept.Label;
+            }
+            else if (keepKind != GbifActions.AreaChoice.KindWorld)
+            {
+                _areaLost = null;
+            }
             AreaBox.SelectedIndex = pick < 0 ? 0 : pick;
             _filling = false;
             ShowAreaNote();
@@ -454,8 +471,13 @@ namespace WildlifeTools.OnlineData.INaturalist
                         }
                         try
                         {
+                            string lostBefore = _areaLost;
                             await RefreshAreasAsync();
                             await RefreshOpenTabAsync();
+                            if (_areaLost != null && _areaLost != lostBefore)
+                            {
+                                SetStatus(AreaLostWords());
+                            }
                         }
                         catch (Exception)
                         {
@@ -471,9 +493,14 @@ namespace WildlifeTools.OnlineData.INaturalist
         {
             var a = AreaBox.SelectedItem as GbifActions.AreaChoice;
             AreaNote.Text = a == null ? "" : a.Kind == GbifActions.AreaChoice.KindWorld
-                ? "No study area from the map. Choose a species or group, or a place on iNaturalist."
+                ? (_areaLost == null ? "" : AreaLostWords() + " ")
+                  + "No study area from the map. Choose a species or group, or a place on iNaturalist."
                 : a.Note ?? "";
         }
+
+        private string AreaLostWords() =>
+            "The study area \"" + _areaLost + "\" is not in the map that is active now, so no study area is chosen. "
+            + "Choose it again when its map is active.";
 
         private void OnAreaChanged(object sender, SelectionChangedEventArgs e)
         {
@@ -481,6 +508,7 @@ namespace WildlifeTools.OnlineData.INaturalist
             {
                 return;
             }
+            _areaLost = null;                 // the user chose for themselves
             ShowAreaNote();
             _areaBoxKnown = false;
             Stale();
@@ -545,7 +573,8 @@ namespace WildlifeTools.OnlineData.INaturalist
                 return;
             }
             PlaceNote.Text = PlaceList.SelectedItem is INatPlace p
-                ? "Observations inside iNaturalist's own boundary of " + p.DisplayName + ". With a study area from the map as well, "
+                ? "Observations inside iNaturalist's own boundary of " + p.DisplayName
+                  + (p.Center.Length > 0 ? " (" + p.Center + ")" : "") + ". With a study area from the map as well, "
                   + "the observations are those in both."
                 : "No place is chosen. A place and a study area can be used together: the observations are then those in both.";
             Stale();
@@ -646,7 +675,11 @@ namespace WildlifeTools.OnlineData.INaturalist
                     // the map's extent changes as the user pans, so it is read every time
                     if (!_areaBoxKnown || area.Kind == GbifActions.AreaChoice.KindExtent)
                     {
-                        _areaBox = await INatActions.AreaBoxAsync(area);
+                        var found = await INatActions.AreaRectanglesAsync(area);
+                        _areaBoxes = found?.Boxes;
+                        _areaFilled = found?.Filled ?? true;
+                        _areaBox = _areaBoxes == null ? ((double West, double South, double East, double North)?)null
+                            : INatActions.Around(_areaBoxes);
                         _areaBoxKnown = true;
                     }
                     if (!_areaBox.HasValue)
@@ -654,6 +687,7 @@ namespace WildlifeTools.OnlineData.INaturalist
                         throw new FormatException("The study area \"" + area.Label + "\" has no polygons to use.");
                     }
                     q.Box = _areaBox;
+                    q.Boxes = _areaBoxes != null && _areaBoxes.Count > 1 ? _areaBoxes : null;
                 }
                 if (!q.HasScope)
                 {
@@ -677,8 +711,34 @@ namespace WildlifeTools.OnlineData.INaturalist
             }
         }
 
-        private bool AreaIsLayer =>
-            (AreaBox.SelectedItem as GbifActions.AreaChoice)?.Kind == GbifActions.AreaChoice.KindLayer;
+        /// <summary>The words that say where iNaturalist counted, when that
+        /// is more than the study area itself (iNaturalist searches by
+        /// rectangles of longitude and latitude; the tool cuts to the study
+        /// area when it writes). <paramref name="byParts"/>: the request was
+        /// made for each of the two rectangles of a study area that lies on
+        /// both sides of 180 degrees of longitude (the count is; the species
+        /// list and the photographs are not). As read by the last
+        /// BuildQueryAsync.</summary>
+        private string WhereWords(bool byParts)
+        {
+            int kind = (AreaBox.SelectedItem as GbifActions.AreaChoice)?.Kind ?? GbifActions.AreaChoice.KindWorld;
+            if (kind == GbifActions.AreaChoice.KindWorld)
+            {
+                return "";
+            }
+            if (_areaBoxes != null && _areaBoxes.Count > 1)
+            {
+                return byParts ? " in the two rectangles around the study area (it lies on both sides of 180 degrees of longitude)"
+                    : " in the whole band of latitude that holds the study area (the study area lies on both sides of 180 "
+                      + "degrees of longitude, and this is not asked for its two parts)";
+            }
+            if (kind == GbifActions.AreaChoice.KindLayer)
+            {
+                return " in the rectangle around the study area";
+            }
+            // the extent of a map in a projected coordinate system is not a rectangle of longitude and latitude
+            return _areaFilled ? "" : " in the longitude-latitude rectangle around the map extent";
+        }
 
         /// <summary>The choices in plain words.</summary>
         private string Describe(INatQuery q)
@@ -781,7 +841,7 @@ namespace WildlifeTools.OnlineData.INaturalist
                 }
                 _countSig = sig;
                 SetOverLimit(n > MaxObservations);
-                string where = AreaIsLayer ? " in the rectangle around the study area" : "";
+                string where = WhereWords(true);
                 CountText.Text = n == 0 ? "iNaturalist has no observations that match" + where + "."
                     : (n == 1 ? "iNaturalist has 1 observation that matches" : "iNaturalist has " + N0(n) + " observations that match")
                       + where + "."
@@ -871,7 +931,7 @@ namespace WildlifeTools.OnlineData.INaturalist
                 {
                     _species.Add(new TaxonRow(taxon, count));
                 }
-                string where = AreaIsLayer ? " in the rectangle around the study area" : "";
+                string where = WhereWords(false);
                 SpeciesNote.Text = _species.Count == 0 ? "No observations match" + where + ", so there are no species to list."
                     : N0(_speciesTotal) + (_speciesTotal == 1 ? " species has" : " species have") + " matching observations" + where
                       + (_species.Count < _speciesTotal ? "; showing the " + N0(_species.Count) + " most observed." : ".");
@@ -1244,7 +1304,7 @@ namespace WildlifeTools.OnlineData.INaturalist
                     _ = LoadThumbAsync(img, p.Sized("small"), cts.Token);
                 }
                 _photoShown += photos.Count;
-                string where = AreaIsLayer ? " in the rectangle around the study area" : "";
+                string where = WhereWords(false);
                 PhotoNote.Text = total == 0
                     ? "No matching observations of " + taxon.Name + where + " have a photograph."
                     : taxon.Name + ": " + N0(total) + (total == 1 ? " matching observation" : " matching observations") + where
