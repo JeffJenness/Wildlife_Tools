@@ -169,8 +169,10 @@ def _open(url, accept="application/json", timeout=120):
         if e.code == 404:
             raise MovebankError("The Movebank Data Repository has nothing at {}.".format(url), 404)
         if e.code in (401, 403):
-            raise MovebankError("The Movebank Data Repository refused the request ({}). The file may be "
-                                "under embargo or restricted by its owner.".format(e.code), e.code)
+            # (said of every request, also of a search and of a list of files: "The file may be ..." was
+            # advice for one of them only; tracker entry 96)
+            raise MovebankError("The Movebank Data Repository refused the request ({}). What was asked for may "
+                                "be under embargo or restricted by its owner.".format(e.code), e.code)
         if e.code == 429:
             raise MovebankError(pause_words("The Movebank Data Repository", 429, wait), 429, wait)
         raise MovebankError("The Movebank Data Repository returned an error ({}).".format(e.code), e.code, wait)
@@ -178,7 +180,7 @@ def _open(url, accept="application/json", timeout=120):
         raise MovebankError("The Movebank Data Repository could not be reached ({}). Check the internet "
                             "connection.".format(getattr(e, "reason", e)))
     except (TimeoutError, OSError) as e:
-        raise MovebankError("The Movebank Data Repository did not answer in time ({}). Try again.".format(e))
+        raise MovebankError(G.silence_words("The Movebank Data Repository", e))
 
 
 def _json(url, tries=3):
@@ -294,12 +296,32 @@ def describe_item(item):
     }
 
 
+# TEXT A USER TYPED IS ONLY EVER TEXT. Jeff, 26 December 2026: "I can see no circumstance where search text
+# from our tools should be used as commands." The repository's search reads its query in a language of its
+# own, in which the characters below are commands (a field's name before a colon, a phrase between quotation
+# marks, a range between brackets, wildcards, groups), a + or a - at the start of a word means "must" or
+# "must not", and so do the words AND, OR and NOT in capitals. None of that is sent: each of the characters
+# goes as a space, so the words on either side of it are still searched for; a word loses the + or - it
+# starts with; and the three words go in small letters. Before that day the text went as typed: a bracket
+# or a quotation mark without its partner stopped the search (422), and a title pasted whole ("Data from:
+# Study ...") found nothing (both in a reviewer's recorded searches).
+_SEARCH_SIGNS = '\\!():^[]"{}~*?|&/'
+
+
+def search_words(text):
+    """The typed search text as the words to search for, and nothing else."""
+    plain = "".join(" " if c in _SEARCH_SIGNS else c for c in str(text or ""))
+    words = (w.lstrip("+-") for w in plain.split())
+    return " ".join(w.lower() if w in ("AND", "OR", "NOT") else w for w in words if w)
+
+
 def search(text=None, taxon=None, sensor=None, page=0, size=25):
     """Published data packages that match. Returns (list of dicts, total)."""
     q = ["dsoType=ITEM", "f.entityType=Datapackage,equals", "size={}".format(int(size)),
          "page={}".format(int(page)), "sort=dc.date.accessioned,DESC"]
-    if text and text.strip():
-        q.append("query=" + urllib.parse.quote(text.strip()))
+    words = search_words(text)
+    if words:
+        q.append("query=" + urllib.parse.quote(words))
     if taxon and taxon.strip():
         q.append("f.scientificName=" + urllib.parse.quote(taxon.strip()) + ",contains")
     if sensor and sensor.strip():
@@ -307,12 +329,10 @@ def search(text=None, taxon=None, sensor=None, page=0, size=25):
     try:
         r = _json(REPO + "discover/search/objects?" + "&".join(q))
     except MovebankError as e:
-        if e.status == 422 and text and text.strip():
-            # seen in the review's recorded searches: a bracket or a quotation mark without its partner
-            raise MovebankError("The Movebank Data Repository could not read the search text (422). It reads "
-                                "brackets and quotation marks as commands of its own, and one without its "
-                                "partner stops the search: take them out of the text, or search for fewer "
-                                "words.", 422)
+        if e.status == 422 and words:
+            # before search_words, a bracket or a quotation mark without its partner did this
+            raise MovebankError("The Movebank Data Repository could not read the search text (422). Search "
+                                "for fewer or plainer words.", 422)
         raise
     res = r["_embedded"]["searchResult"]
     objs = res.get("_embedded", {}).get("objects", [])
@@ -321,7 +341,8 @@ def search(text=None, taxon=None, sensor=None, page=0, size=25):
 
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
-_DOI = re.compile(r"10\.\d{4,9}/[^\s\"<>]+")
+# no quotation mark and no backslash: find_package puts the DOI between quotation marks in a query
+_DOI = re.compile(r"10\.\d{4,9}/[^\s\"<>\\]+")
 
 
 def find_package(dataset):
@@ -371,9 +392,14 @@ def list_files(package):
         if b.get("name") != "ORIGINAL":
             continue
         url = b["_links"]["bitstreams"]["href"] + "?size=100"
+        listed, counted = 0, None
         while url:
             r = _json(url)
+            n = (r.get("page") or {}).get("totalElements") if isinstance(r.get("page"), dict) else None
+            if isinstance(n, int) and not isinstance(n, bool):
+                counted = n
             for bs in r.get("_embedded", {}).get("bitstreams", []):
+                listed += 1
                 name = bs.get("name") or ""
                 low = name.lower()
                 kind = ("readme" if "readme" in low and not low.endswith(".zip")
@@ -388,9 +414,19 @@ def list_files(package):
                     repeated.append(name)
                     continue
                 seen.add((name, size))
-                files.append({"name": name, "size": size,
+                check = bs.get("checkSum") if isinstance(bs.get("checkSum"), dict) else {}
+                md5 = str(check.get("value") or "").strip().lower()
+                if str(check.get("checkSumAlgorithm") or "").upper() != "MD5" or not re.fullmatch(r"[0-9a-f]{32}", md5):
+                    md5 = ""                                 # the repository's own checksum of the file, if it gives one
+                files.append({"name": name, "size": size, "md5": md5,
                               "url": bs["_links"]["content"]["href"], "kind": kind})
             url = r.get("_links", {}).get("next", {}).get("href")
+        if counted is not None and listed < counted:
+            # the repository's own count of the files, against the files it listed (never compared until
+            # 2026-12-26): a list that stops short would be loaded as the whole dataset
+            raise MovebankError("The Movebank Data Repository listed {} of the {} files of this dataset and "
+                                "then stopped. Nothing was loaded. Try again in a few minutes.".format(
+                                    listed, counted))
     if isinstance(package, dict):
         package["repeated_files"] = repeated
     return files
@@ -483,14 +519,37 @@ def _safe_name(name):
     return re.sub(r'[<>:"/\\|?*]+', "_", name).strip() or "file"
 
 
+def md5_of(path, cancelled=None):
+    """The MD5 checksum of a file, in small letters; None where this computer does not allow MD5."""
+    import hashlib
+    try:
+        h = hashlib.md5(usedforsecurity=False)
+    except (ValueError, TypeError):
+        return None
+    with open(path, "rb") as src:
+        while True:
+            if cancelled is not None and cancelled():
+                raise Cancelled()
+            buf = src.read(1 << 20)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
 def download_file(f, folder, step, cancelled, base, width):
-    """Saves one file (through a .part file). A file already there with
-    the same size is not fetched again. A transfer that is cut off part
-    way is tried once more; a file that has not come whole is never kept
-    (see ``gbif_occurrences.promised_length``). Returns its path."""
+    """Saves one file (through a .part file). A file already there is not
+    fetched again when it has the size the repository lists and, where the
+    repository gives the file's MD5 checksum, that checksum too (the size
+    alone was taken for the file until 2026-12-26). A transfer that is cut
+    off part way, or whose bytes do not have the repository's checksum, is
+    tried once more; a file that has not come whole is never kept (see
+    ``gbif_occurrences.promised_length``). Returns its path."""
     path = os.path.join(folder, _safe_name(f["name"]))
+    listed = f.get("md5") or ""
     if os.path.isfile(path) and f["size"] and os.path.getsize(path) == f["size"]:
-        return path, False
+        if not listed or md5_of(path, cancelled) in (None, listed):
+            return path, False
     tmp = path + ".part"
 
     def drop():
@@ -529,10 +588,26 @@ def download_file(f, folder, step, cancelled, base, width):
             raise
         finally:
             resp.close()
-        if cut is None:
-            os.replace(tmp, path)
+        try:
+            wrong = cut is None and bool(listed) and md5_of(tmp, cancelled) not in (None, listed)
+        except BaseException:                                # Cancel while the checksum is taken
+            drop()
+            raise
+        if cut is None and not wrong:
+            try:
+                os.replace(tmp, path)
+            except OSError as e:
+                # a kept file of that name that a program holds open (this ended in the unexpected-error report)
+                drop()
+                raise MovebankError("{} could not be put in the folder {} ({}). A file of that name is there, "
+                                    "most likely open in another program. Close it and run the tool "
+                                    "again.".format(f["name"], folder, e))
             return path, True
         drop()
+    if cut is None:
+        raise MovebankError("{} came from the Movebank Data Repository twice with bytes that do not have the "
+                            "checksum the repository lists for it, so it was not kept. Run the tool again in a "
+                            "few minutes.".format(f["name"]))
     raise MovebankError("{} was cut off on its way from the Movebank Data Repository, twice ({}), so it was not "
                         "kept. Run the tool again.".format(f["name"], cut))
 
@@ -1235,9 +1310,15 @@ def _run(dataset, output=OUT_BOTH, out_points=None, out_lines=None, animals=None
                        ("contact person " + _acct.plain(rec.get("contact_person_name") or ""))
                        if rec.get("contact_person_name") and _acct.plain(rec.get("contact_person_name") or "")
                        != _acct.plain(rec.get("principal_investigator_name") or "") else "") if x)}
-        say("The study's data are kept in {} as Movebank sent them ({}), with the reference data about the "
-            "animals and a README that holds the study's terms of use.".format(
-                folder, size_words(os.path.getsize(got["data"]))))
+        # The reference data are a second request, and the run goes on when it fails. The message named them
+        # as kept all the same, and nothing said why sex and life stage were empty (tracker entries 111, 117).
+        say("The study's data are kept in {} as Movebank sent them ({}), with {}a README that holds the study's "
+            "terms of use.".format(folder, size_words(os.path.getsize(got["data"])),
+                                   "the reference data about the animals and " if got["reference"] else ""))
+        if not got["reference"]:
+            warn("Movebank did not give the reference data about the study's animals when the tool asked for "
+                 "them, so what comes from them (such as an animal's sex and life stage) is empty in the output. "
+                 "The fixes are whole. Run the tool again later to have the reference data.")
     elif os.path.isdir(src) or os.path.isfile(src):
         folder = src if os.path.isdir(src) else os.path.dirname(src)
         if os.path.isdir(src):
@@ -1282,6 +1363,14 @@ def _run(dataset, output=OUT_BOTH, out_points=None, out_lines=None, animals=None
         # The data files do not say which dataset they are. The README beside them does, when it is one
         # this tool wrote for a study or one the Movebank Data Repository publishes with a dataset.
         disk = describe_readme(read_readme(folder))
+        readmes = readme_files(folder)
+        if len(readmes) > 1:
+            warn("The folder holds {} README files ({}), so it may hold the files of more than one dataset. What "
+                 "the output's metadata say of the dataset (its description, its citation and its terms of use) "
+                 "is read from the first of them by name, {}. If the data files are of another dataset, keep "
+                 "each dataset in a folder of its own.".format(
+                     n0(len(readmes)), "; ".join(readmes[:6]) + (" and more" if len(readmes) > 6 else ""),
+                     readmes[0]))
         if disk and disk["kind"] == "study":
             say("The README beside {} says what {}: the Movebank study \"{}\" (study ID {}){}. A study is not "
                 "a published dataset: its owner may have added to it or corrected it since.".format(
@@ -1709,6 +1798,13 @@ def _run(dataset, output=OUT_BOTH, out_points=None, out_lines=None, animals=None
             if single else ""))
     if left:
         say("Left out: {}.".format("; ".join(left)))
+    # A plain CSV file of a study, or one that other software wrote, can lack columns that Movebank's published
+    # files have. Their fields were empty and nothing said so (tracker entry 99, as GBIF's Simple format).
+    without = [field_name(c) for c in CORE if c not in sc.columns and c not in POSITIONS]
+    if without and want_points and written:
+        say("The data {} no column for {} of the standard fields, so {} empty in the points: {}.".format(
+            "file has" if len(data_paths) == 1 else "files have", n0(len(without)),
+            "it is" if len(without) == 1 else "they are", ", ".join(without)))
     if include_flagged and flagged_written:
         # counted as they are written: the count of the whole file was given, whatever was asked for
         warn("{} that the data owner flagged as {} included. {} \"visible\" field is false.".format(
@@ -1904,21 +2000,25 @@ def describe_readme(text):
     return None
 
 
-def read_readme(folder):
-    """The text of the dataset's README in a folder of Movebank files, or
-    None when there is none (a folder of files downloaded by hand may
-    have none)."""
+def readme_files(folder):
+    """The names of the README files in a folder that hold text, sorted. More than one means that the folder
+    may hold more than one dataset: the first is read, and the run says so (the pass of 26 December 2026;
+    until then the others were passed over without a word)."""
     try:
         names = sorted(n for n in os.listdir(folder)
                        if "readme" in n.lower() and not n.lower().endswith(".zip")
                        and os.path.isfile(os.path.join(folder, n)))
     except OSError:
-        return None
-    for name in names:
-        text = read_text_file(os.path.join(folder, name))
-        if text:
-            return text
-    return None
+        return []
+    return [n for n in names if read_text_file(os.path.join(folder, n))]
+
+
+def read_readme(folder):
+    """The text of the dataset's README in a folder of Movebank files, or
+    None when there is none (a folder of files downloaded by hand may
+    have none). The first by name of those that hold text."""
+    names = readme_files(folder)
+    return read_text_file(os.path.join(folder, names[0])) if names else None
 
 
 def read_text_file(path):

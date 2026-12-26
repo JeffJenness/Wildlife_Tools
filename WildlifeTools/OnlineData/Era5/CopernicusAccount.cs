@@ -245,6 +245,10 @@ namespace WildlifeTools.OnlineData.Era5
         internal async Task<HashSet<string>> AcceptedLicencesAsync(CancellationToken ct)
         {
             string key = StoredKey() ?? throw new InvalidOperationException(NoKey);
+            if (!CouldBeKey(key))
+            {
+                throw new KeyRefusedException();          // a saved text that cannot be a key is not sent anywhere
+            }
             using (var req = new HttpRequestMessage(HttpMethod.Get, Api + "/profiles/v1/account/licences"))
             {
                 req.Headers.TryAddWithoutValidation("PRIVATE-TOKEN", key);

@@ -890,12 +890,30 @@ with StandIn() as web:
         web.answer("/stac/search", handler=lambda req: {"features": five[:2], "links": [
             {"rel": "next", "href": web.url + "stac/search", "method": "POST", "body": dict(req.json(), token="again")}]})
         images, complete = pc.search(BOX, most_pages=3)
+        # (the same two images three times are two images: an image listed twice is kept once, 26 December 2026)
         check("a catalog that always says there is more: reading stops at the limit, and says it is not complete",
-              len(web.requests) == 3 and len(images) == 6 and complete is False, (len(web.requests), complete))
+              len(web.requests) == 3 and len(images) == 2 and complete is False,
+              (len(web.requests), len(images), complete))
         web.forget()
         web.answer("/stac/search", json={"features": [], "links": [{"rel": "next", "href": web.url + "stac/search?token=x"}]})
         images, complete = pc.search(BOX)
-        check("an empty answer: no images, and no second request", images == [] and complete and len(web.requests) == 1)
+        check("a catalog that sends only empty pages, each naming a next one: asked twice, no more, and the list "
+              "is not called complete", images == [] and complete is False and len(web.requests) == N.EMPTY_PAGES == 2,
+              (len(images), complete, len(web.requests)))
+
+        def gap(req):                                          # an empty page in the middle of the list
+            token = req.json().get("token")
+            if token == "t2":
+                return {"features": [], "links": [{"rel": "next", "href": web.url + "stac/search?token=t3"}]}
+            if token == "t3":
+                return {"features": five[2:], "links": []}
+            return {"features": five[:2], "links": [{"rel": "next", "href": web.url + "stac/search?token=t2"}]}
+
+        web.forget()
+        web.answer("/stac/search", handler=gap)
+        images, complete = pc.search(BOX)
+        check("an empty page in the middle of the list does not end it: the next page is read too",
+              len(images) == 5 and complete is True and len(web.requests) == 3, (len(images), complete, len(web.requests)))
         web.forget()
         web.answer("/stac/search", json={"features": [stac_item("ok", 2023, "2023-07-01"), {"id": "bare"},
                                                       stac_item("nohref", 2023, "2023-07-01", drop=("href",))], "links": []})

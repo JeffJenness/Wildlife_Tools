@@ -122,6 +122,7 @@ BUFFER_MOST = 720                       # the most straight pieces to a quarter 
 PAGE = 250                              # images asked of the catalog at a time
 MOST_PAGES = 400                        # 100,000 images: far more than any raster that fits a disk
 DIALOG_PAGES = 4                        # what the dialog will wait for
+EMPTY_PAGES = 2                         # pages in a row with no image, after which the catalog is asked no more
 FIRST_YEAR = 2010                       # the catalog's first year of NAIP (its own record of the collection)
 FEW = 5                                 # images asked for where the question is whether a year has any
 DIALOG_WAIT = 15.0                      # seconds the dialog gives the questions about single years
@@ -244,6 +245,7 @@ class PlanetaryComputer(object):
               "the US Virgin Islands, from 2010 on.")
 
     def __init__(self):
+        self.passed_over = set()         # ids of catalog items that lacked what the tool needs (see search)
         self._token = None
         self._expires = 0.0
         self._renewed = False
@@ -278,7 +280,8 @@ class PlanetaryComputer(object):
     def search(self, box, year=None, cancelled=None, most_pages=MOST_PAGES, timeout=60, limit=PAGE):
         """The images that lie on ``box`` (west, south, east, north in degrees), of one year or of all.
         Returns (images, complete): ``complete`` is False when the catalog had more than ``most_pages``
-        pages and the rest were not asked for. ``limit`` is how many images a page holds."""
+        pages and the rest were not asked for, or when it sent ``EMPTY_PAGES`` pages in a row with no image
+        that each named a next page. ``limit`` is how many images a page holds."""
         body = {"collections": ["naip"], "bbox": [float(v) for v in box], "limit": int(limit),
                 "fields": {"include": ["id", "bbox", "properties.datetime", "properties.gsd",
                                        "properties.naip:year", "properties.naip:state", "properties.proj:epsg",
@@ -293,7 +296,8 @@ class PlanetaryComputer(object):
             # review). The catalog answers this question with that one image of the eight on its ground
             # (asked 2026-12-25).
             body["query"] = {"naip:year": {"eq": str(int(year))}}
-        url, images, pages = STAC + "/search", [], 0
+        url, images, pages, empty = STAC + "/search", [], 0, 0
+        ids = set()                                          # an image the catalog lists twice is kept once
         while True:
             if cancelled is not None and cancelled():
                 raise Cancelled()
@@ -307,14 +311,24 @@ class PlanetaryComputer(object):
             feats = got.get("features") if isinstance(got.get("features"), list) else []
             for item in feats:
                 im = image_from_item(item) if isinstance(item, dict) else None
-                if im is not None and (year is None or im.year == int(year)):
+                if im is None:
+                    # left out, and counted: the run says so (until 2026-12-26 it was left out in silence)
+                    self.passed_over.add(str(item.get("id")) if isinstance(item, dict) and item.get("id")
+                                         else "item {} of page {}".format(feats.index(item) + 1, pages + 1))
+                if im is not None and (year is None or im.year == int(year)) and im.id not in ids:
+                    ids.add(im.id)
                     images.append(im)
             pages += 1
+            empty = 0 if feats else empty + 1
             links = got.get("links") if isinstance(got.get("links"), list) else []
             nxt = [ln for ln in links if isinstance(ln, dict) and ln.get("rel") == "next"]
-            if not nxt or not feats:
+            # (a page with no images that still names a next page is not the last: until 2026-12-26 it
+            # ended the list, which was then called complete. The next page is asked for, but a catalog
+            # that goes on sending empty pages is not asked page after page up to most_pages: after
+            # EMPTY_PAGES of them in a row the reading ends, and the list is not called complete.)
+            if not nxt:
                 return images, True
-            if pages >= most_pages:
+            if pages >= most_pages or empty >= EMPTY_PAGES:
                 return images, False
             ln = nxt[0]
             if isinstance(ln.get("body"), dict):
@@ -1558,7 +1572,8 @@ def study_area(layer=None, extent=None, most=None):
             raise NaipError("The study area has no features to use.")
         sr = geoms[0].spatialReference
         if sr is None or getattr(sr, "name", "") in ("", "Unknown"):
-            raise NaipError("The study area has no coordinate system, so the tool cannot tell where it is.")
+            raise NaipError("The study area has no coordinate system, so the tool cannot tell where it is. Give "
+                            "the layer its coordinate system (the Define Projection tool) and run the tool again.")
         return geoms, all(g.type == "polygon" for g in geoms)
     if extent is not None:
         sr = getattr(extent, "spatialReference", None)
@@ -1647,7 +1662,9 @@ def lonlat_box(geoms, margin_m=0.0):
     west, south, east, north = box_of(_projected(geoms, 4269))
     if margin_m and margin_m > 0:
         dy = margin_m / 111320.0
-        dx = margin_m / (111320.0 * max(0.05, math.cos(math.radians((south + north) / 2.0))))
+        # at the edge nearest a pole, where a degree of longitude is shortest: at the middle latitude the
+        # margin fell short along that edge (tracker entry 86)
+        dx = margin_m / (111320.0 * max(0.05, math.cos(math.radians(max(abs(south), abs(north))))))
         west, south, east, north = west - dx, south - dy, east + dx, north + dy
     if not (-180 <= west <= 180 and -90 <= south <= 90 and -180 <= east <= 180 and -90 <= north <= 90):
         raise NaipError("The study area could not be placed on the Earth: check its coordinate system.")
@@ -2024,6 +2041,12 @@ def _run(out_raster, study_area_layer=None, extent=None, year=None, source=None,
     try:
         geoms, polygons = study_area(study_area_layer, extent)
         box = lonlat_box(geoms, margin)
+        if extent is not None and area_words == "a rectangle":
+            # the rectangle's numbers go into the metadata, which said "a rectangle" and no more (tracker
+            # entry 104). They are of the rectangle itself, before the margin, on NAD 83.
+            rw, rs, re_, rn = lonlat_box(geoms)
+            area_words = "a rectangle (within longitude {} to {}, latitude {} to {})".format(
+                G._num(rw), G._num(re_), G._num(rs), G._num(rn))
         # what the catalog is asked about: the whole of the raster's rectangle, where the raster is not cut to
         # polygons (cut to them, no cell outside ``box`` is written)
         whole_rectangle = not tiles and not (polygons and clip_to_polygons is not False)
@@ -2114,6 +2137,15 @@ def _run(out_raster, study_area_layer=None, extent=None, year=None, source=None,
                 got_days = sorted(im.day for im in images if im.day)
                 days = (got_days[0], got_days[-1]) if got_days else days
                 n_images = len(images)
+        lacking = sorted(getattr(service, "passed_over", None) or ())
+        if lacking:
+            warn("{} in the catalog's answer lacked what the tool needs to read {} (a coordinate system, a "
+                 "rectangle, a cell size, a year or the address of the file) and {} left out: {}{}. Cells that "
+                 "only {} would have covered are NoData.".format(
+                     "1 image" if len(lacking) == 1 else "{} images".format(n0(len(lacking))),
+                     "it" if len(lacking) == 1 else "them", "was" if len(lacking) == 1 else "were",
+                     "; ".join(lacking[:8]), " and {} more".format(n0(len(lacking) - 8)) if len(lacking) > 8 else "",
+                     "it" if len(lacking) == 1 else "they"))
         size = raw_bytes(plan.cells, "ndvi" in finals, "ndwi" in finals)
         say(size_sentence(plan, n_images, service, "ndvi" in finals, "ndwi" in finals, the_year, own_cell))
         if size > limit * 1024 ** 3:

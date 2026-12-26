@@ -162,6 +162,7 @@ class Session(object):
                         "password). Datasets published in the Movebank Data Repository need no sign-in.".format(
                             CREDENTIAL_TARGET))
         self.user = cred[0]
+        self._cred = (cred[0], cred[1])
         self._auth = "Basic " + base64.b64encode("{}:{}".format(cred[0], cred[1]).encode("utf-8")).decode("ascii")
         self._opener = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()), _OwnServerOnly)
@@ -191,7 +192,14 @@ class Session(object):
             raise Error("Movebank could not be reached ({}). Check the internet connection.".format(
                 getattr(e, "reason", e)))
         except (TimeoutError, socket.timeout, OSError) as e:
-            raise Error("Movebank did not answer in time ({}). Try again.".format(e))
+            raise Error(G.silence_words("Movebank", e))
+
+    def words(self, text):
+        """Movebank's own words, as they go into a message: ``text``, or a sentence in its place when the
+        words repeat the password or the header that carries the sign-in (gbif_occurrences.holds_sign_in)."""
+        if G.holds_sign_in(text, self._cred):
+            return "(its words are not shown here, because they repeat the sign-in)"
+        return text
 
     def get(self, query, timeout=300):
         """(headers with lower-case names, bytes)."""
@@ -212,7 +220,7 @@ class Session(object):
         _h, raw = self.get(query)
         text = raw.decode("utf-8", "replace")
         if text.lstrip()[:1] == "<":
-            raise Error("Movebank answered: {}".format(plain(raw)[:400]))
+            raise Error("Movebank answered: {}".format(self.words(plain(raw)[:400])))
         return list(csv.DictReader(io.StringIO(text)))
 
 
@@ -240,7 +248,7 @@ def license_terms(session, study_id):
         # "No data available." was shown as the study's terms to accept (independent review, 2026-12-25).
         # Every study seen answered its first data request with the mark and its terms.
         Error, _c = _errors()
-        words = plain(raw)[:400]
+        words = session.words(plain(raw)[:400])
         raise Error("Movebank answered: {}{}".format(
             words, " The account {} may see this study but not download it. Ask the study's owner for access "
                    "through the study's page: {}".format(session.user, STUDY_PAGE.format(study_id))
@@ -326,7 +334,7 @@ def fetch_study(session, rec, folder, date_from=None, date_to=None, step=None, c
         text = io.TextIOWrapper(io.BufferedReader(counted, 1 << 16), encoding="utf-8", errors="replace", newline="")
         first = text.read(1)
         if first == "<":
-            words = plain(first + text.read(20000))
+            words = session.words(plain(first + text.read(20000)))
             if "no data" in words.lower():
                 raise Error("Movebank says: {} The account {} may see this study but not download it. Ask the "
                             "study's owner for access through the study's page: {}".format(
@@ -414,7 +422,14 @@ def fetch_study(session, rec, folder, date_from=None, date_to=None, step=None, c
                             stage.get(a.get("local_identifier", ""), ""), a.get("nick_name", ""),
                             a.get("ring_id", ""), a.get("comments", "")])
     except Exception:                                            # noqa: BLE001
-        reference = None                                         # a courtesy: the fixes are what matter
+        # a courtesy: the fixes are what matter. A file that was half written is not left for a later run,
+        # which reads the files of the folder, to take as whole (tracker entry 117).
+        if reference is not None:
+            try:
+                os.remove(reference)
+            except OSError:
+                pass
+        reference = None
 
     readme = os.path.join(folder, "README_{}.txt".format(stem))
     with open(readme, "w", encoding="utf-8", newline="\r\n") as f:

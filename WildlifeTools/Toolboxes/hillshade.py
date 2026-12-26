@@ -269,7 +269,7 @@ def _open_source(in_raster, scratch, messages, check_size=True):
                "format directly; this can take a while for large rasters)...")
     _msg(messages, "Exporting the DEM to a scratch GeoTIFF for processing...")
     tif = arcpy.CreateUniqueName("hillshade_src.tif", scratch)
-    with _mh.neutral_grid_env():    # the copy must match the source grid
+    with _mh.raster_copy_env():     # the copy must match the source grid and cells
         arcpy.management.CopyRaster(path, tif)
     try:
         ds = gdal.Open(tif)
@@ -1281,7 +1281,10 @@ def run_blurred_hillshade(in_raster, out_raster, elev_units="Meters",
     prev_pyramid = arcpy.env.pyramid
     arcpy.env.pyramid = "NONE"
     try:
-        arcpy.management.CopyRaster(out_path, out_raster)
+        # The grid environments are honored through this copy on purpose
+        # (the help says so); a lossy Compression environment is not.
+        with _mh.lossless_compression():
+            arcpy.management.CopyRaster(out_path, out_raster)
     finally:
         arcpy.env.pyramid = prev_pyramid
     _mh.phase_advance("Setting raster statistics...")
@@ -1733,7 +1736,10 @@ def _run_hillshade(mode, in_raster, out_raster, elev_units, azimuth, altitude,
     prev_pyramid = arcpy.env.pyramid
     arcpy.env.pyramid = "NONE"
     try:
-        arcpy.management.CopyRaster(out_path, out_raster)
+        # The grid environments are honored through this copy on purpose
+        # (the help says so); a lossy Compression environment is not.
+        with _mh.lossless_compression():
+            arcpy.management.CopyRaster(out_path, out_raster)
     finally:
         arcpy.env.pyramid = prev_pyramid
     _mh.phase_advance("Setting raster statistics...")

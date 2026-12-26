@@ -76,6 +76,31 @@ namespace WildlifeTools.OnlineData.Movebank
 
         public void Dispose() => _http.Dispose();
 
+        /// <summary>The typed search text as the words to search for, and nothing else.
+        /// Text a user typed is only ever text (Jeff, 26 December 2026). The rule and its reasons are
+        /// written above search_words in movebank_tracks.py, which this repeats: the characters that
+        /// the repository's search reads as commands go as spaces, a word loses the + or - it starts
+        /// with, and AND, OR and NOT in capitals go in small letters.</summary>
+        internal static string SearchWords(string text)
+        {
+            const string signs = "\\!():^[]\"{}~*?|&/";
+            var plain = new char[(text ?? "").Length];
+            for (int i = 0; i < plain.Length; i++)
+            {
+                plain[i] = signs.IndexOf(text[i]) >= 0 ? ' ' : text[i];
+            }
+            var words = new List<string>();
+            foreach (string part in new string(plain).Split((char[])null, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string w = part.TrimStart('+', '-');
+                if (w.Length > 0)
+                {
+                    words.Add(w == "AND" || w == "OR" || w == "NOT" ? w.ToLowerInvariant() : w);
+                }
+            }
+            return string.Join(" ", words);
+        }
+
         /// <summary>Published datasets that match, newest first.
         /// <paramref name="text"/> searches titles, abstracts, species and
         /// keywords; <paramref name="sensor"/> is a sensor name as the
@@ -83,15 +108,16 @@ namespace WildlifeTools.OnlineData.Movebank
         internal async Task<(List<MovebankPackage> Packages, long Total)> SearchAsync(string text, string sensor,
             int page, int size, CancellationToken ct)
         {
+            string words = SearchWords(text);
             string url = Repo + "discover/search/objects?dsoType=ITEM&f.entityType=Datapackage,equals"
                 + "&size=" + size.ToString(CultureInfo.InvariantCulture)
                 + "&page=" + page.ToString(CultureInfo.InvariantCulture)
                 + "&sort=dc.date.accessioned,DESC"
-                + (string.IsNullOrWhiteSpace(text) ? "" : "&query=" + Uri.EscapeDataString(text.Trim()))
+                + (words.Length == 0 ? "" : "&query=" + Uri.EscapeDataString(words))
                 + (string.IsNullOrWhiteSpace(sensor) ? "" : "&f.sensorName=" + Uri.EscapeDataString(sensor.Trim()) + ",equals");
             var list = new List<MovebankPackage>();
             long total = 0;
-            using (JsonDocument doc = await GetAsync(url, ct, search: !string.IsNullOrWhiteSpace(text)).ConfigureAwait(false))
+            using (JsonDocument doc = await GetAsync(url, ct, search: words.Length > 0).ConfigureAwait(false))
             {
                 if (doc.RootElement.TryGetProperty("_embedded", out JsonElement e1)
                     && e1.TryGetProperty("searchResult", out JsonElement res))
@@ -137,18 +163,31 @@ namespace WildlifeTools.OnlineData.Movebank
                     {
                         continue;
                     }
-                    using (JsonDocument bits = await GetAsync(Str(bl, "href") + "?size=100", ct).ConfigureAwait(false))
+                    // The repository gives a long list in pages, and lists some files twice: both as the tool's
+                    // engine reads them (movebank_tracks.list_files). Until 2026-12-26 the window read the first
+                    // 100 files and no more, and showed a file listed twice as two.
+                    string page = Str(bl, "href") + "?size=100";
+                    var listed = new HashSet<string>(StringComparer.Ordinal);
+                    for (int pages = 0; page != null && pages < 50; pages++)
+                    using (JsonDocument bits = await GetAsync(page, ct).ConfigureAwait(false))
                     {
+                        page = bits.RootElement.TryGetProperty("_links", out JsonElement ls) && ls.TryGetProperty("next", out JsonElement nx)
+                            ? Str(nx, "href") : null;
                         if (bits.RootElement.TryGetProperty("_embedded", out JsonElement be) && be.TryGetProperty("bitstreams", out JsonElement arr))
                         {
                             foreach (JsonElement bs in arr.EnumerateArray())
                             {
                                 string name = Str(bs, "name") ?? "";
                                 string low = name.ToLowerInvariant();
+                                long size = bs.TryGetProperty("sizeBytes", out JsonElement sz) && sz.ValueKind == JsonValueKind.Number ? sz.GetInt64() : 0;
+                                if (!listed.Add(name + "\n" + size.ToString(CultureInfo.InvariantCulture)))
+                                {
+                                    continue;
+                                }
                                 files.Add(new MovebankFile
                                 {
                                     Name = name,
-                                    Size = bs.TryGetProperty("sizeBytes", out JsonElement sz) && sz.ValueKind == JsonValueKind.Number ? sz.GetInt64() : 0,
+                                    Size = size,
                                     // as the tool's engine sorts them (movebank_tracks.list_files)
                                     Kind = low.Contains("readme") && !low.EndsWith(".zip", StringComparison.Ordinal) ? "readme"
                                         : low.EndsWith(".csv", StringComparison.Ordinal) && low.Contains("reference-data") ? "reference"
@@ -179,10 +218,9 @@ namespace WildlifeTools.OnlineData.Movebank
                     }
                     if (status == 422 && search)
                     {
-                        // seen in the review's recorded searches: a bracket or a quotation mark without its partner
-                        throw new InvalidOperationException("The Movebank Data Repository could not read the search text (422). It reads "
-                            + "brackets and quotation marks as commands of its own, and one without its partner stops the search: "
-                            + "take them out of the text, or search for fewer words.");
+                        // before SearchWords, a bracket or a quotation mark without its partner did this
+                        throw new InvalidOperationException("The Movebank Data Repository could not read the search text (422). "
+                            + "Search for fewer or plainer words.");
                     }
                     throw new InvalidOperationException(resp.StatusCode == HttpStatusCode.ServiceUnavailable
                         ? "The Movebank Data Repository is busy or unavailable right now. Try again in a few minutes."

@@ -362,7 +362,7 @@ def _rasterize_source_mask(geoms, rast_sr, gdal, ogr, gt, proj, w, h, scratch):
             or (sample_sr.factoryCode == rast_sr.factoryCode
                 and sample_sr.name == rast_sr.name))
     if not same:
-        geoms = [_ct.project_geometry(g, rast_sr) for g in geoms]
+        geoms = [_ct.project_shape(g, rast_sr) for g in geoms]
 
     shp = arcpy.CreateUniqueName("lcc_src.shp", scratch)
     # The scratch features must stay in the RASTER's coordinate system --

@@ -679,6 +679,19 @@ def run_concave_hull(in_features, method, out_features,
         raise arcpy.ExecuteError(
             "The input contains no points (empty dataset, or an "
             "active selection selecting nothing).")
+    if case_field:
+        # the points with no group value are a group of their own, and the run now says so (the pass of
+        # 26 December 2026: tracker entry 26)
+        n_none = sum(len(v) for k, v in groups.items()
+                     if k is None or (isinstance(k, str) and not k.strip()))
+        if n_none:
+            _warn(messages,
+                  "{:,} point{} no value in the field {}. {} treated as a group of {} own: a hull is built "
+                  "around {}, and its {} value is empty. To leave {} out, select the points that have a "
+                  "value and run the tool again.".format(
+                      n_none, " has" if n_none == 1 else "s have", case_field,
+                      "It is" if n_none == 1 else "They are", "its" if n_none == 1 else "their",
+                      "it" if n_none == 1 else "them", case_field, "it" if n_none == 1 else "them"))
     _say(messages, "{:,} point{} in {:,} group{}; method: {}.".format(
         n_sel if has_sel else n_total,
         "" if (n_sel if has_sel else n_total) == 1 else "s",

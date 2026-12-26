@@ -449,7 +449,7 @@ path, fetched = M.download_file(files[0], dl, lambda p, t: None, lambda: False, 
 check("a file already there at its full size is not fetched again", fetched is False and len(web.asked("/content/")) == n_before)
 e = error_of(lambda: M.download_file(files[2], dl, lambda p, t: None, lambda: True, 0, 1))
 check("cancelled while a file is fetched: no part of it is left", isinstance(e, M.Cancelled) and os.listdir(dl) == [os.path.basename(path)], os.listdir(dl))
-for status, words in ((404, "The Movebank Data Repository has nothing at"), (403, "The file may be under embargo or restricted by its owner."),
+for status, words in ((404, "The Movebank Data Repository has nothing at"), (403, "What was asked for may be under embargo or restricted by its owner."),
                       (500, "The Movebank Data Repository returned an error (500).")):
     web.forget()
     web.answer("/content/", status=status, body="no")
@@ -1208,6 +1208,26 @@ got, e = tried(lambda: M.search("Pronghorn (Antilocapra"))
 check("a search text the repository cannot read (422): said in words that can be acted on, and not asked again",
       isinstance(e, M.MovebankError) and "could not read the search text" in str(e) and len(web.requests) == 1 and clock.slept == [],
       (repr(e), len(web.requests), clock.slept))
+# ---- text a user typed is only ever text (Jeff, 26 December 2026)
+typed = ('Data from: Study "Pronghorn [ID 12]" -migration +GPS AND (Antilocapra*) black-backed OR 10.5441/001\\x '
+         'NOT ~2 a&&b c||d ^3 {e} what?')
+check("search text: the search's own signs go as spaces, a word loses the + or - it starts with, AND OR NOT go in small letters",
+      M.search_words(typed) == "Data from Study Pronghorn ID 12 migration GPS and Antilocapra black-backed or 10.5441 001 x "
+                               "not 2 a b c d 3 e what", M.search_words(typed))
+check("search text: plain words go as typed, and text of signs alone is no text",
+      M.search_words("  Swainson's hawk, 2019  ") == "Swainson's hawk, 2019" and M.search_words('*** "" (-) +') == ""
+      and M.search_words(None) == "", (M.search_words("  Swainson's hawk, 2019  "), M.search_words('*** "" (-) +')))
+mb = fresh()
+M.search(text=typed)
+sent = web.asked(SEARCH)[0].one("query")
+check("search: the text that is sent holds none of the search's signs", sent == M.search_words(typed)
+      and not any(c in sent for c in '\\!():^[]"{}~*?|&/') and not any(w in sent.split() for w in ("AND", "OR", "NOT")), sent)
+mb = fresh()
+M.search(text='*** ""')
+check("search: text of signs alone sends no query at all", web.asked(SEARCH)[0].one("query") is None, web.asked(SEARCH)[0].query)
+check("a DOI is cut at a quotation mark or a backslash, so neither can end the quotation its lookup puts it between",
+      M._DOI.search('10.5441/001/1.ab\\"cd').group(0) == "10.5441/001/1.ab"
+      and M._DOI.search('10.5441/001/1.ab"cd').group(0) == "10.5441/001/1.ab")
 
 
 def pause_at_the_look():

@@ -266,6 +266,7 @@ def _polygons_from_labels(gdal, ogr, lab, gt, proj, rast_sr):
     band = None
     lds = None
 
+    import wildlife_geom as _wg
     geoms = {}
     for feat in vlyr:
         lbl = feat.GetField("LBL")
@@ -276,7 +277,7 @@ def _polygons_from_labels(gdal, ogr, lab, gt, proj, rast_sr):
         # later intersect against the block geometry needs.
         poly = arcpy.FromWKT(g.ExportToWkt(), rast_sr)
         prev = geoms.get(lbl)
-        geoms[lbl] = poly if prev is None else prev.union(poly)
+        geoms[lbl] = poly if prev is None else _wg.union(prev, poly)
     vds = None
     return geoms
 

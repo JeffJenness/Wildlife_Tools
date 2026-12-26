@@ -190,7 +190,7 @@ def _deliver_output(out_scratch, out_raster, out_stats, messages,
         # crop, or resample the finished raster while its stamped statistics
         # still describe the analysis grid (see mahalanobis.neutral_grid_env).
         try:
-            with _mh.neutral_grid_env():
+            with _mh.raster_copy_env():
                 arcpy.management.CopyRaster(out_scratch, out_raster)
         except Exception as e:
             ext = os.path.splitext(str(out_raster))[1]

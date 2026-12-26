@@ -404,13 +404,22 @@ web.fail("/v1/gone", "refuse")
 with pointed(I, PAUSE=0.0):
     e = error_of(lambda: I._json(web.url + "v1/gone"))
 check("a connection that is dropped: reported as a failure to reach iNaturalist or to get its answer, after three tries",
-      isinstance(e, I.INatError) and ("could not be reached" in str(e) or "did not answer in time" in str(e))
+      isinstance(e, I.INatError) and ("could not be reached" in str(e)
+                                      or "broke off the connection or its answer" in str(e))
+      and "did not answer in time" not in str(e)             # only a time-out is said so (tracker entry 53)
       and len(web.asked("/v1/gone")) == 3, repr(e))
 web.forget()
 web.fail("/v1/cut", "cut", body='{"results": [' + "1," * 3000 + "1]}")
 with pointed(I, PAUSE=0.0):
     e = error_of(lambda: I._json(web.url + "v1/cut"))
 check("an answer cut short: never taken as a whole answer", isinstance(e, I.INatError), repr(e))
+web.forget()
+# (the standing rule asks for both forms of a cut answer; this suite had the first alone: tracker entry 113)
+web.fail("/v1/cutstream", "cut stream", body='{"results": [' + "1," * 3000 + "1]}")
+with pointed(I, PAUSE=0.0):
+    e = error_of(lambda: I._json(web.url + "v1/cutstream"))
+check("an answer sent in pieces with no length promised, and cut short: never taken as a whole answer",
+      isinstance(e, I.INatError), repr(e))
 web.forget()
 web.fail("/v1/quiet", "silence", seconds=4.0)
 real_open = urllib.request.urlopen
@@ -440,7 +449,7 @@ check("species: a name is looked up among active taxa, 30 at most",
       and byname[0].one("per_page") == "30", [(b.one("q"), b.query) for b in byname])
 with pointed(I, PAUSE=0.0):
     refused("species: an id iNaturalist does not have", lambda: I.resolve_taxa("999999", said.append),
-            "999999 is not an iNaturalist taxon id.")
+            "iNaturalist answered that it has no taxon with the ID 999999. Check the number. If it is right, try again later.")
     refused("species: a name that fits several taxa is not guessed at; the candidates are listed",
             lambda: I.resolve_taxa("odocoileus", said.append), 'iNaturalist has no taxon named exactly "odocoileus". '
             "The closest are: Odocoileus hemionus (species, Mule Deer, id 5000)")
@@ -498,7 +507,7 @@ with pointed(I, PAUSE=0.0):
     check("places: the rough size is rounded to what it is worth",
           [I._rough_km(v_) for v_ in (553.4, 46.2, 9.84, 0.4)] == ["550", "46", "9.8", "less than 1"])
     refused("places: an id iNaturalist does not have", lambda: I.resolve_place("123456", said.append),
-            "123456 is not an iNaturalist place id.")
+            "iNaturalist answered that it has no place with the ID 123456. Check the number. If it is right, try again later.")
     check("places: none asked for", I.resolve_place("  ", said.append) == (None, None))
     labels_ = I.annotation_labels()
 check("annotations: the values' names are read from the service",

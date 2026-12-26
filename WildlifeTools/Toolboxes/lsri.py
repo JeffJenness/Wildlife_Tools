@@ -696,7 +696,13 @@ def _deliver_lsri(out_scratch, out_raster, out_stats, messages, summary, tags):
     prev_pyramid = arcpy.env.pyramid
     arcpy.env.pyramid = "NONE"
     try:
-        arcpy.management.CopyRaster(out_scratch, out_raster)
+        # The delivered raster is the grid the index was computed on (the
+        # DEM's, or the one built from the polylines and the Extent
+        # environment), and its statistics are already written: no
+        # environment may crop, resample or project the copy, or squeeze
+        # its values (see mahalanobis.raster_copy_env).
+        with _mh.raster_copy_env():
+            arcpy.management.CopyRaster(out_scratch, out_raster)
     finally:
         arcpy.env.pyramid = prev_pyramid
     _mh.phase_advance("Setting raster statistics...")

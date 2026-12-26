@@ -949,6 +949,17 @@ def count_steps(start, end, time_step):
     return (end.year - start.year) * 12 + end.month - start.month
 
 
+def steps_absent(rows, time_step):
+    """How many time steps between the first and the last row are not among the rows, for a table with a row
+    for each time step: 0 for a file as ERA5 Climate Data writes it. A file that other software has changed
+    can lack time steps in the middle; the longer periods say so (they lack time steps), and the table of
+    single time steps said nothing: the time step simply had no row (tracker entry 77)."""
+    starts = sorted(set(r.start for r in rows if getattr(r, "start", None) is not None))
+    if len(starts) < 2:
+        return 0
+    return max(0, count_steps(starts[0], step_end(starts[-1], time_step), time_step) - len(starts))
+
+
 def summary_allowed(summary, time_step):
     """None when ``summary`` can be made from time steps of this kind, else why not."""
     if summary not in SUMMARIES:
@@ -2141,7 +2152,10 @@ def write_table(result, features, out_table, layout=L_LONG, layer=None, id_field
     result["id_alias"] = (fields[1][2] or None) if idp else None
     result["id_renamed"] = (planned[1], fields[1][0]) if idp and planned[1] != fields[1][0] else None
     as_text = bool(idp) and idp[1] == "TEXT"
-    cut = int(idp[2]) if (as_text and dbf and idp[2]) else None
+    cut = None
+    if as_text and dbf and idp[2]:
+        # a dBASE column is sized for the BYTES of the values it copies (prism_summary.dbf_text_length)
+        cut = fields[1][3] = P.dbf_text_length(idp[2], [f.ident for f in features])
 
     def long_number(v):
         return isinstance(v, int) and not isinstance(v, bool) and abs(v) > 2147483647
@@ -2182,11 +2196,11 @@ def write_table(result, features, out_table, layout=L_LONG, layer=None, id_field
             for i, feat in enumerate(features):
                 if cancelled is not None and i % 200 == 0 and cancelled():
                     raise Cancelled()
-                ident = feat.ident
+                ident = P.id_value(feat.ident)
                 if as_text and ident is not None and not isinstance(ident, str):
                     ident = str(ident)
-                if cut and ident is not None and len(ident) > cut:
-                    ident = ident[:cut]
+                if cut and ident is not None:
+                    ident = P.dbf_text(ident, cut)
                 head = [feat.oid] + ([ident] if idp else [])
                 for body in make(i):
                     row = head + body
@@ -2569,6 +2583,11 @@ def _run(in_features, era5_data, out_table, id_field=None, variables=None, date_
             say("The days' clock: {}{}.".format(
                 clock_words(result["offset"]), ", the local standard time of the file's middle longitude"
                 if result["chosen_clock"] else ""))
+        if summary == S_EACH and not across_years:
+            absent = steps_absent(result["rows"], source.time_step)
+            if absent:
+                warn("The file lacks {} of the time steps between the first and the last one used. A time step "
+                     "that is not in the file has no row in the table.".format(n0(absent)))
         for code in result["codes"]:
             gone = result["left_out"].get(code) or []
             if gone:
@@ -2613,6 +2632,8 @@ def _run(in_features, era5_data, out_table, id_field=None, variables=None, date_
                                       ", ".join(str(i) for i in ids[:8]), " ..." if len(ids) > 8 else "",
                                       _no_value_hint(kind, point_method)))
         for line in gap_words(result):
+            warn(line)
+        for line in partly_empty_words(result, features):
             warn(line)
         if outside:
             ids = [features[i].oid for i in range(n_feat) if result["no_values"][i]]
@@ -2705,6 +2726,32 @@ def beyond_words(result, features):
             "them that the file covers: object ID(s) {}{}. Their values are not those of the whole features. Download "
             "a file that covers them to have those.".format(
                 n0(len(ids)), ", ".join(str(i) for i in ids[:8]), " ..." if len(ids) > 8 else ""))
+
+
+def partly_empty_words(result, features):
+    """The warnings for features that have a value in some periods and none in others, where the warning of
+    ``gap_words`` does not already tell of it: cells of the file that hold a value at some time steps only
+    (the sea's temperature beside sea ice, say). Only a feature with no value AT ALL was spoken of (tracker
+    entry 78; Summarize PRISM Data got the same warning on 25 December 2026). A period in which NO feature
+    has a value is not counted: the variable has no time step there, and other warnings tell of that."""
+    out = []
+    for code in result["codes"]:
+        if (result.get("gaps") or {}).get(code):
+            continue
+        ok = np.isfinite(np.asarray(result["values"][code]["mean"], dtype="float64"))
+        if ok.ndim != 2 or not ok.size:
+            continue
+        cols = ok.any(axis=0)
+        holes = (~ok[:, cols]).sum(axis=1)
+        partly = np.nonzero(ok.any(axis=1) & (holes > 0))[0]
+        if not len(partly):
+            continue
+        ids = [features[i].oid for i in partly]
+        out.append("{}: {} feature(s) have a value in some periods and none in others ({} empty value(s) in "
+                   "all): object ID(s) {}{}. In those periods the file holds no value at the feature's "
+                   "cells.".format(code, n0(len(ids)), n0(int(holes[partly].sum())),
+                                   ", ".join(str(i) for i in ids[:8]), " ..." if len(ids) > 8 else ""))
+    return out
 
 
 def gap_words(result):

@@ -616,9 +616,11 @@ def _clip_union(clip_features, local_sr):
     # raises a bare ValueError on geometries in a custom (unregistered)
     # projection such as the local AEQD, while difference() and
     # intersect() work there -- so union first, then project once
+    # (the clip layer's own coordinate system can be a home-made one too: wildlife_geom.union goes around it)
+    import wildlife_geom as _wg
     u = geoms[0]
     for g in geoms[1:]:
-        u = u.union(g)
+        u = _wg.union(u, g)
     return _ct.project_geometry(u, local_sr)
 
 

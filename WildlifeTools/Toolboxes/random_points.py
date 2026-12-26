@@ -228,13 +228,15 @@ def _warn(messages, text):
 # ---------------------------------------------------------------------------
 #  shared pieces
 # ---------------------------------------------------------------------------
-def _prep_rings(geom):
+def _prep_rings(geom, deviation=None):
     """(edges, bands, bbox) for a work-SR polygon, densifying true
-    curves first (standing rule -- JSON ring walks collapse curves)."""
+    curves first (standing rule -- JSON ring walks collapse curves).
+    ``deviation``: how far the straight pieces may lie from a curve
+    (see ``wildlife_geom.densify_curves``)."""
     if getattr(geom, "hasCurves", False):
         d = max(geom.length / 500.0, 1e-9)
         try:
-            geom = _wg.densify_curves(geom, d)
+            geom = _wg.densify_curves(geom, d, deviation)
         except Exception:                                        # noqa: BLE001
             pass
     rings = _pa.rings_of(geom)
@@ -1470,7 +1472,11 @@ def _run_polygons_core(boundary, extent, desc, work_sr, out_sr, strata,
             if small is None:
                 starved_any = True
                 continue
-            prep = _prep_rings(small)
+            # The inset polygon's corners are arcs of the gap's radius (arcpy's buffer makes true curves:
+            # measured 26 December 2026, exact to the tolerance). Straight pieces across such an arc lie
+            # nearer to the boundary's corner than the gap: by up to 0.38 percent of the gap with the usual
+            # step, which is 38 cm in 100 m. They now stay within 0.02 percent of it (tracker entry 119).
+            prep = _prep_rings(small, abs(gap_cs) * 2e-4 if gap_cs else None)
             if prep is None:
                 starved_any = True
                 continue

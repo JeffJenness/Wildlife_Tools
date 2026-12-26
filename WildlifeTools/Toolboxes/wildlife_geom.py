@@ -220,11 +220,44 @@ def geodesic_area(rings, eq_radius=EQUATORIAL_RADIUS, pol_radius=POLAR_RADIUS):
 CURVE_DEVIATION = 0.05
 
 
-def densify_curves(geom, step):
+def union(a, b):
+    """``a.union(b)`` that does not fail by where the two shapes came from.
+
+    arcpy's ``union`` raises ``ValueError: <geoprocessing describe geometry object ...>`` in two known
+    cases: shapes in a coordinate system with no authority code (a home-made projection; found in
+    voronoi_tools._g_union), and polygons that were densified and then projected (two buffer circles in
+    Web Mercator; found in gbif_occurrences._rebuilt, independent review of 25 December 2026). Tried in
+    turn: the shapes as they are; the same shapes made anew from their own vertices; the two merged with
+    no coordinate system and given it back. The error is raised only when all three fail. (Made anew, a
+    true curve is straight pieces: densify first where that matters.)
+
+    STANDING: a union of shapes that were projected, or that may be in a user's own coordinate system,
+    goes through this function (the pass of 26 December 2026 put the five unguarded ones through it)."""
+    import arcpy
+
+    try:
+        return a.union(b)
+    except ValueError:
+        pass
+    sr = a.spatialReference
+    try:
+        return arcpy.FromWKB(a.WKB, sr).union(arcpy.FromWKB(b.WKB, sr))
+    except ValueError:
+        pass
+    merged = arcpy.FromWKB(a.WKB).union(arcpy.FromWKB(b.WKB))
+    return arcpy.FromWKB(merged.WKB, sr)
+
+
+def densify_curves(geom, step, deviation=None):
     """``geom`` (an arcpy polygon or polyline) with its true curves -- arcs,
     circles, Bezier curves -- replaced by straight pieces that follow them.
     ``step`` is in the geometry's OWN units: about a raster cell for work
     against a raster, about 1/500 of the shape's length for vector work.
+    ``deviation``, in the same units, is how far the straight pieces may lie
+    from a curve. Left out, it is a twentieth of ``step``; a larger one is
+    never used. Give it where a DISTANCE must hold: the round corner of a
+    shape inset by a distance is an arc, and the straight pieces lie nearer
+    to the corner than the arc does (Random Points, tracker entry 119).
     This is the ONE place the toolbox densifies curves: call it, never
     ``geom.densify`` directly, and only when ``geom.hasCurves`` (it also
     cuts straight sides into pieces no longer than ``step``).
@@ -248,4 +281,7 @@ def densify_curves(geom, step):
     replace the curves with this function first, with ``step`` in degrees.
     """
     step = max(float(step), 1e-12)
-    return geom.densify("DISTANCE", step, step * CURVE_DEVIATION)
+    dev = step * CURVE_DEVIATION
+    if deviation is not None:
+        dev = max(min(float(deviation), dev), 1e-12)
+    return geom.densify("DISTANCE", step, dev)

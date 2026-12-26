@@ -904,7 +904,7 @@ def _union_all(geoms):
     while len(work) > 1:
         merged = []
         for i in range(0, len(work) - 1, 2):
-            merged.append(work[i].union(work[i + 1]))
+            merged.append(_wg.union(work[i], work[i + 1]))
         if len(work) % 2:
             merged.append(work[-1])
         work = merged

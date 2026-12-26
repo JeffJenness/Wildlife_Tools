@@ -208,6 +208,30 @@ DEFAULT_LABELS = [VARIABLES[0].label, VARIABLES[2].label]
 BY_LABEL = {v.label: v for v in VARIABLES}
 BY_CODE = {v.code: v for v in VARIABLES}
 
+# PRISM's terms were read on 19 November 2026. The sentence says when, because the terms can change and the
+# tool does not read them at a run (tracker entry 61). Summarize PRISM Data writes the same sentence.
+TERMS_WORDS = ("PRISM's terms of use, as read on 19 November 2026, say its data may be freely reproduced and "
+               "distributed, and ask that any description of their use state PRISM's name, its web address and "
+               "the date of access. ")
+
+
+def range_number(value):
+    """A number for the sentence on a variable's range: one decimal, as before, for 0 and for a number of 1 or
+    more; two digits that say something for a smaller one, so that a lowest vapor pressure deficit of 0.04 hPa
+    does not read "0.0" (tracker entry 64; era5_climate.range_number is the same idea)."""
+    x = float(value)
+    if x != x or x in (float("inf"), float("-inf")):
+        return str(x)
+    a = abs(x)
+    if a >= 1.0 or a == 0.0:
+        return "{:,.1f}".format(x)
+    digits = min(15, 1 - int(math.floor(math.log10(a))))
+    if abs(round(x, digits)) >= 1.0:                         # 0.999 is "1.0", as 1 itself is
+        return "{:,.1f}".format(x)
+    text = "{:.{}f}".format(x, digits).rstrip("0").rstrip(".")
+    return "0.0" if text in ("-0", "0", "") else text
+
+
 CAUTION = (
     "A caution about change over time. PRISM's terms of use say: \"It is not recommended that PRISM data be used "
     "to calculate very long-term trends.\" Each grid is made from the weather stations that reported at the "
@@ -646,6 +670,12 @@ class Service(object):
         self.pause = pause
         self._last = 0.0
         self._swept = set()                  # the folders whose abandoned downloads have been cleared
+        # What PRISM's server said when it refused (429, 503) or could not be reached: nothing more is asked
+        # by this object, which serves one run. Until 2026-12-26 a run that looks up the dates of kept grids
+        # asked one page for every variable and year, and went on asking them all after the first refusal
+        # (tracker entry 82; Jeff's rule of 25 December 2026: a tool does not go on asking a server that has
+        # said no).
+        self.down = None
 
     def _wait(self, cancelled=None):
         while True:
@@ -669,6 +699,9 @@ class Service(object):
                                         "/lt" if set_code == "lt" else "")
 
     def _open(self, url, cancelled=None, timeout=300):
+        if self.down:
+            raise PrismError("{} After that the tool asked PRISM nothing more in this run, so {} was not "
+                             "asked for.".format(self.down, url))
         self._wait(cancelled)
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         try:
@@ -679,13 +712,18 @@ class Service(object):
             except Exception:                                    # noqa: BLE001
                 detail = ""
             self._answered()
-            raise PrismError("PRISM's web service returned an error ({}) for {}.{}".format(
-                e.code, url, " It said: " + detail[:300] if detail else ""))
+            words = "PRISM's web service returned an error ({}) for {}.{}".format(
+                e.code, url, " It said: " + " ".join(detail.split())[:300] if detail else "")
+            if e.code in (429, 503):
+                self.down = words
+            raise PrismError(words)
         except (urllib.error.URLError, OSError) as e:
             self._answered()
-            raise PrismError("PRISM's web service at {} could not be reached ({}). Check the internet "
-                             "connection, or try again in a few minutes.".format(
-                                 urllib.parse.urlsplit(url).netloc, getattr(e, "reason", e)))
+            words = ("PRISM's web service at {} could not be reached ({}). Check the internet "
+                     "connection, or try again in a few minutes.".format(
+                         urllib.parse.urlsplit(url).netloc, getattr(e, "reason", e)))
+            self.down = words
+            raise PrismError(words)
 
     def fetch(self, set_code, resolution, code, token, dest, cancelled=None):
         """Downloads one grid's zip file to ``dest``; returns its size. NotIssued when PRISM has no grid for
@@ -913,11 +951,14 @@ def listing_dates(text):
 
 
 def _remove(path):
+    """Removes a file. True when it is not there afterwards (a file that another program holds open stays,
+    and until 2026-12-26 the run counted it among the files it had deleted). Never raises."""
     try:
         if os.path.exists(path):
             os.remove(path)
     except OSError:
         pass
+    return not os.path.exists(path)
 
 
 PART_AGE = 24 * 3600.0               # seconds after which an unfinished download is taken to be abandoned
@@ -1701,6 +1742,8 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
     _remove(tmp)
     ds = _create(tmp, window, wanted, time_step, dataset, chunks, attributes)
     fetched = refreshed = again = reused = arrived = deleted = 0
+    kept_old = []                # (grid, why): kept grids used because a newer copy could not be fetched
+    not_deleted = []                     # grids this run downloaded and could not delete again
     fetched_bytes = 0
     issued_count = [0] * V
     missing = []
@@ -1750,6 +1793,15 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
                         t0 = time.time()
                         try:
                             size = service.fetch(set_code, resolution, v.code, p.token, path, cancelled)
+                        except PrismError as e:
+                            # A kept grid that was to be fetched again (PRISM has reissued it, or may have)
+                            # is whole: a file takes its name only when it is complete, and a fetch that
+                            # fails leaves it as it was. The run uses it and says so. Until 2026-12-26 the
+                            # whole run failed (tracker entry 83, as in Weather Station Data).
+                            if isinstance(e, NotIssued) or not (have[i][k] and os.path.isfile(path)):
+                                raise
+                            kept_old.append(("{} of {}".format(v.code, p.words()), " ".join(str(e).split())))
+                            size = None
                         except NotIssued:
                             missing.append((v.code, p.words()))
                             later = T - k - 1
@@ -1761,15 +1813,18 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
                             stop = True
                             break
                         fetch_seconds += time.time() - t0
-                        fetched_bytes += size
-                        if (i, k) in once_more:
-                            again += 1
-                        elif stale[i][k]:
-                            refreshed += 1
+                        if size is None:
+                            reused += 1              # the kept grid, in place of the newer one
                         else:
-                            fetched += 1
-                        if not have[i][k]:
-                            made_here.add(path)      # a grid fetched afresh over a kept one is not: see below
+                            fetched_bytes += size
+                            if (i, k) in once_more:
+                                again += 1
+                            elif stale[i][k]:
+                                refreshed += 1
+                            else:
+                                fetched += 1
+                            if not have[i][k]:
+                                made_here.add(path)  # a grid fetched afresh over a kept one is not: see below
                     else:
                         reused += 1
                     info = read_info(path)
@@ -1791,8 +1846,10 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
                     # this run added to the folder is its own to delete. (A grid PRISM had reissued, fetched
                     # afresh over the kept one, stays: the kept file was there before.)
                     if not keep_downloads and path in made_here:
-                        _remove(path)
-                        deleted += 1
+                        if _remove(path):
+                            deleted += 1
+                        else:
+                            not_deleted.append(path)
                 if got:
                     nc_var[k0:k0 + got] = buf[:got]
                     made_var[k0:k0 + got] = made[:got]
@@ -1842,6 +1899,16 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
         say("{} arrived in the folder while this run was under way, fetched by another run that shares the "
             "folder, and {} not downloaded again.".format(
                 "One grid" if arrived == 1 else "{} grids".format(n0(arrived)), "was" if arrived == 1 else "were"))
+    if kept_old:
+        warn("{} in the folder {} to be fetched again, because PRISM has reissued {} or may have, and the new "
+             "{} could not be fetched. The run used the kept {}: {}{}. The reason given{}: {} Run the tool "
+             "again later to have the newer {}.".format(
+                 "1 grid" if len(kept_old) == 1 else "{} grids".format(n0(len(kept_old))),
+                 "was" if len(kept_old) == 1 else "were", "it" if len(kept_old) == 1 else "them",
+                 "copy" if len(kept_old) == 1 else "copies", "grid" if len(kept_old) == 1 else "grids",
+                 "; ".join(g for g, _w in kept_old[:6]), " ..." if len(kept_old) > 6 else "",
+                 "" if len(kept_old) == 1 else " for the first", kept_old[0][1],
+                 "grid" if len(kept_old) == 1 else "grids"))
     short = [wanted[i].code for i in range(V) if issued_count[i] < used]
     if short:
         warn("The file's last dates hold no values for {}, which PRISM had not issued: those cells are no-data "
@@ -1858,7 +1925,9 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
         "variables": [v.code for v in wanted], "periods": used, "rows": window.rows,
         "cols": window.cols, "bytes": os.path.getsize(written), "downloaded": fetched, "refreshed": refreshed,
         "once_more": again, "settled": len(settled), "unchecked": len(unchecked),
-        "reused": reused, "arrived": arrived, "deleted": deleted, "downloaded_bytes": fetched_bytes,
+        "reused": reused, "arrived": arrived, "deleted": deleted, "not_deleted": not_deleted,
+        "kept_old": [g for g, _w in kept_old],
+        "downloaded_bytes": fetched_bytes,
         "missing": missing,
         "provisional": n_prov,
         "provisional_fetched": ([min(young_days).isoformat(), max(young_days).isoformat()]
@@ -1950,6 +2019,14 @@ def not_kept_notes(out):
             "its" if n == 1 else "their")
     else:
         first = "This run deleted no files."
+    left = out.get("not_deleted") or []
+    if left:
+        first += " {} this run downloaded could not be deleted and {} still in the folder, most likely because " \
+                 "another program has {} open: {}{}.".format(
+                     "1 grid" if len(left) == 1 else "{} grids".format(n0(len(left))),
+                     "is" if len(left) == 1 else "are", "it" if len(left) == 1 else "them",
+                     "; ".join(os.path.basename(x) for x in left[:8]),
+                     " and {} more".format(n0(len(left) - 8)) if len(left) > 8 else "")
     if others <= 0:
         return [first]
     return [first + " The grids that were already in {} are still there: a run never deletes a file that was "
@@ -2231,8 +2308,9 @@ def viewing_notes(out):
         if out.get("ranges"):
             notes.append("The colors of each layer are stretched over the variable's values at all the time "
                          "steps, so that one date can be compared with another: " + "; ".join(
-                             "{} {:,.1f} to {:,.1f} {}".format(
-                                 code, r["min"], r["max"], BY_CODE[code].units if code in BY_CODE else "").strip()
+                             "{} {} to {} {}".format(
+                                 code, range_number(r["min"]), range_number(r["max"]),
+                                 BY_CODE[code].units if code in BY_CODE else "").strip()
                              for code, r in sorted(out["ranges"].items())) + ".")
     # The names are those of ArcGIS Pro 3.7.3 (Jeff's capture, 22 November 2026): the menu choice reads
     # "Multidimensional Data..." and the window "Add Multidimensional Data". LOOK AGAIN AFTER A PRO UPGRADE.
@@ -2289,8 +2367,8 @@ def metadata_parts(out):
         r = (out.get("ranges") or {}).get(code)
         items.append("<b>{}</b>, in {}. {}{}".format(
             G.html_text(v.label), G.html_text(v.units), G.html_text(variable_note(v, step, lead=False)),
-            "" if not r else G.html_text(" In this file its values run from {:,.1f} to {:,.1f}.".format(
-                r["min"], r["max"]))))
+            "" if not r else G.html_text(" In this file its values run from {} to {}.".format(
+                range_number(r["min"]), range_number(r["max"])))))
     n_prov = out.get("provisional") or 0
     if n_prov:
         # The day is the day the GRIDS were fetched, which the kept files carry. Until 2026-12-25 the day of
@@ -2343,10 +2421,7 @@ def metadata_parts(out):
         "summary": summary,
         "description": description,
         "credits": out["citation"],
-        "accessConstraints": "<p>" + G.html_text(
-            "PRISM's terms of use say its data may be freely reproduced and distributed, and ask that any "
-            "description of their use state PRISM's name, its web address and the date of access. ")
-        + G.html_link(TERMS) + "</p>",
+        "accessConstraints": "<p>" + G.html_text(TERMS_WORDS) + G.html_link(TERMS) + "</p>",
     }
 
 

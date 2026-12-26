@@ -166,6 +166,147 @@ class neutral_grid_env(object):
 
 
 # ---------------------------------------------------------------------------
+# The Compression environment: a tool's own raster is never written lossy
+# ---------------------------------------------------------------------------
+# Copy Raster (and Project Raster, and Polygon to Raster) obey the
+# Compression environment. Measured in Pro 3.8 on 26 December 2026: four
+# small rasters (8-bit classes, 16-bit, 32-bit classes, decimal) copied into
+# a file geodatabase and to GeoTIFF under each setting, and read back cell
+# by cell:
+#   LZ77, LZW, PackBits, RLE, NONE, LERC 0   every value kept, everywhere
+#   JPEG 75 and JPEG 100                     8-bit values changed in both
+#                                            formats and NoData cells moved;
+#                                            every other kind of cell FAILS
+#                                            ("JPEG compression only works
+#                                            with 8-bit data", ERROR 001523)
+#   JPEG2000 75                              8- and 16-bit values changed in
+#                                            a geodatabase (16-bit by up to
+#                                            378); 32-bit cells FAIL there
+#   JPEG2000 100                             exact for 8 and 16 bits in a
+#                                            geodatabase; 32-bit cells FAIL
+#   LERC with an error above 0               decimal values changed in TIFF
+#   JPEG_YCbCr, CCITT_1D                     copies to TIFF FAIL
+# So a project set up for imagery changes a tool's values, or stops the
+# tool with an error that says nothing of the environment.
+# Decision (Jeff, 26 December 2026): "I would prefer to not allow lossy
+# compressions within our raster-generating tools." The rule: a setting
+# KNOWN to keep every value is used as the user set it; any other setting
+# gives way to LZ77 for the tool's own copy and is put back afterwards, and
+# the run says so once. The list below is of what is known to be lossless,
+# so a setting this code has never met counts as lossy.
+_LOSSLESS_COMPRESSIONS = ("LZ77", "LZW", "PACKBITS", "RLE", "NONE")
+
+# What was replaced, for the suites: the settings, newest last.
+compression_notes = []
+
+# (setting, time) of the last time a run was told. The toolbox empties it at
+# the start of each run (_scripting_hint); the ten minutes are for a caller
+# that does not.
+_compression_told = None
+
+
+def compression_is_lossless(setting):
+    """True when a value of the Compression environment keeps every cell
+    value. ``setting`` is what arcpy.env.compression reads back: 'LZ77' and
+    'NONE' plain, the others as a quoted name and a number ("'JPEG' 75",
+    "'LERC' 0.000000"). Nothing set counts as lossless: the default is
+    LZ77."""
+    parts = str(setting or "").replace("'", " ").replace('"', " ").split()
+    if not parts:
+        return True
+    name = parts[0].upper()
+    if name in _LOSSLESS_COMPRESSIONS:
+        return True
+    if name == "LERC":
+        try:
+            return float(parts[1]) == 0.0
+        except (IndexError, ValueError):
+            return False
+    return False
+
+
+def _tell_compression(setting):
+    """Say, once in a run, that a Compression setting was not used."""
+    global _compression_told
+    text = str(setting)
+    compression_notes.append(text)
+    del compression_notes[:-50]
+    now = time.time()
+    told = _compression_told
+    if told is not None and told[0] == text and now - told[1] < 600.0:
+        return
+    _compression_told = (text, now)
+    parts = text.replace("'", " ").replace('"', " ").split()
+    if len(parts) == 2:
+        try:
+            parts[1] = "%g" % float(parts[1])          # "LERC 0.5", not "LERC 0.500000"
+        except ValueError:
+            pass
+    shown = " ".join(parts)
+    try:
+        arcpy.AddMessage(
+            "The Compression environment is {}, which does not keep every "
+            "cell value, so it was not used for the rasters this tool "
+            "writes: they are written with LZ77 compression, which keeps "
+            "every value. The environment itself is left as it was."
+            .format(shown))
+    except Exception:
+        pass
+
+
+class lossless_compression(object):
+    """Context manager: for the raster written inside it, a Compression
+    environment that is not known to keep every cell value gives way to
+    LZ77, and is put back afterwards. A lossless setting of the user's is
+    left alone. Use it alone where a tool honors the grid environments on
+    purpose; use raster_copy_env where it does not."""
+
+    def __enter__(self):
+        self._saved = None
+        self._changed = False
+        try:
+            current = arcpy.env.compression
+        except Exception:
+            return self
+        if compression_is_lossless(current):
+            return self
+        try:
+            arcpy.env.compression = "LZ77"
+        except Exception:
+            return self
+        self._saved, self._changed = current, True
+        _tell_compression(current)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._changed:
+            try:
+                arcpy.env.compression = self._saved
+            except Exception:
+                pass
+        return False
+
+
+class raster_copy_env(object):
+    """Context manager for the copy that delivers a finished raster (or
+    makes a scratch copy of an input one): neutral_grid_env and
+    lossless_compression together, so the copy has the cells and the grid
+    of its source whatever the project's environments are."""
+
+    def __enter__(self):
+        self._grid = neutral_grid_env()
+        self._grid.__enter__()
+        self._comp = lossless_compression()
+        self._comp.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._comp.__exit__(exc_type, exc, tb)
+        self._grid.__exit__(exc_type, exc, tb)
+        return False
+
+
+# ---------------------------------------------------------------------------
 # Per-pixel validity: GetNoDataValue() alone is NOT enough
 # ---------------------------------------------------------------------------
 # A raster -- notably a GRID inside a file geodatabase, opened via
@@ -500,17 +641,21 @@ def _grid_from_predictors(variables, sample_method, scratch, messages):
         if v["kind"] == "raster":
             rdesc = arcpy.Describe(v["path"])
             if _same_sr(rdesc.spatialReference, grid_sr) and snap is None:
-                arcpy.management.CopyRaster(v["path"], out_tif)
+                # (the grid environments are honored here on purpose; a lossy
+                # Compression environment is not: see lossless_compression)
+                with lossless_compression():
+                    arcpy.management.CopyRaster(v["path"], out_tif)
             else:
                 prev_snap = arcpy.env.snapRaster
                 if snap is not None:
                     arcpy.env.snapRaster = snap
                 try:
                     import clip_tools as _ct
-                    arcpy.management.ProjectRaster(
-                        v["path"], out_tif, grid_sr, _resamp_arcpy(sample_method), cell,
-                        geographic_transform=_ct.transformation_name(
-                            rdesc.spatialReference, grid_sr, rdesc.extent) or "")
+                    with lossless_compression():
+                        arcpy.management.ProjectRaster(
+                            v["path"], out_tif, grid_sr, _resamp_arcpy(sample_method), cell,
+                            geographic_transform=_ct.transformation_name(
+                                rdesc.spatialReference, grid_sr, rdesc.extent) or "")
                 finally:
                     arcpy.env.snapRaster = prev_snap
         else:
@@ -535,8 +680,9 @@ def _grid_from_predictors(variables, sample_method, scratch, messages):
                 arcpy.env.snapRaster = snap
             arcpy.env.cellSize = cell
             try:
-                arcpy.conversion.PolygonToRaster(
-                    v["path"], v["field"], out_tif, "CELL_CENTER", "NONE", cell)
+                with lossless_compression():
+                    arcpy.conversion.PolygonToRaster(
+                        v["path"], v["field"], out_tif, "CELL_CENTER", "NONE", cell)
             finally:
                 arcpy.env.snapRaster, arcpy.env.cellSize = prev_snap, prev_cell
         if snap is None:
@@ -809,7 +955,7 @@ def _gdal_source_path(raster, scratch):
             ds = None
             return sub, None
     tif = arcpy.CreateUniqueName("mahal_src.tif", scratch)
-    with neutral_grid_env():        # the copy must match the source grid
+    with raster_copy_env():         # the copy must match the source grid and cells
         arcpy.management.CopyRaster(raster, tif)
     return tif, tif
 
@@ -1327,6 +1473,39 @@ def same_dataset_words(a, what_a, b, what_b):
     return ("{0} and {1} would be the same files in that folder: a shapefile named {2} keeps its attributes in "
             "{2}.dbf, so the one written second would replace the other. Give them two different names.".format(
                 first, what_b, stem))
+
+
+def outputs_clash(a, what_a, kinds_a, b, what_b, kinds_b):
+    """A sentence when two OUTPUT parameters of one tool name the same dataset, so that the one written
+    second would replace the one written first, else None. ``what_a`` and ``what_b`` name the two in the
+    dialog's words, ``kinds_a`` and ``kinds_b`` are the parameters' datatypes (one name or several).
+
+    Asked of every pair of outputs of every tool by the toolbox (``_output_name_clashes``), in the dialog and
+    again at the start of the run: the pass of 26 December 2026 over the tools with two or more outputs.
+    Tables and feature classes are compared by ``same_dataset`` (in a folder NAME, NAME.shp and NAME.dbf are
+    one dataset); anything inside a geodatabase likewise (a geodatabase holds a name once, whatever it is);
+    rasters and files in a folder by their path, where NAME and NAME.tif are one raster."""
+    if not a or not b:
+        return None
+
+    def kinds(k):
+        return [str(x) for x in ([k] if isinstance(k, str) else (k or []))]
+
+    def tabular(k):
+        return any(x in TABLE_KINDS or x in FEATURE_KINDS for x in kinds(k))
+
+    if in_gdb_container(a) or (tabular(kinds_a) and tabular(kinds_b)):
+        return same_dataset_words(a, what_a, b, what_b)
+
+    def plain(p):
+        p = str(p).strip().strip("'\"").replace("/", "\\").rstrip("\\").lower()
+        return p[:-4] if p.endswith(".tif") else p
+
+    if plain(a) != plain(b):
+        return None
+    return ("{} and {} are the same dataset ({}): the one written second would replace the other. Give them "
+            "two different names.".format(what_a[:1].upper() + what_a[1:], what_b,
+                                          os.path.basename(str(a).strip().strip("'\"").rstrip("\\/"))))
 
 
 def shapefile_beside_table(table_path):
@@ -3884,7 +4063,16 @@ def run_mahalanobis_raster(var_rows, sample_method, stats_source, out_type,
     prev_pyramid = arcpy.env.pyramid
     arcpy.env.pyramid = "NONE"
     try:
-        arcpy.management.CopyRaster(scratch_tif, out_raster)
+        # Only the Compression environment is shielded here. The analysis
+        # grid of this tool comes from the Extent, Cell Size, Snap Raster and
+        # Output Coordinate System environments on purpose, and this copy
+        # applies them a second time. Measured on 26 December 2026: with
+        # Extent, Cell Size and Snap Raster set together, the second pass
+        # moves the grid by part of a cell (the values are kept), and with
+        # an Extent alone it can add a row. Jeff, that day: leave this tool
+        # as it is (tracker entry 1). Do not shield it.
+        with lossless_compression():
+            arcpy.management.CopyRaster(scratch_tif, out_raster)
     finally:
         arcpy.env.pyramid = prev_pyramid
     # Statistics + histogram (needed by the Percent Clip stretch) come from the values
@@ -4386,7 +4574,11 @@ def run_chi_square_transform(in_raster, df, out_raster, messages=None):
     prev_pyramid = arcpy.env.pyramid
     arcpy.env.pyramid = "NONE"
     try:
-        arcpy.management.CopyRaster(out_path, out_raster)
+        # The output is the input's grid, cell for cell, and its statistics
+        # are already written: no environment may crop, resample or project
+        # the copy, or squeeze its values (see raster_copy_env).
+        with raster_copy_env():
+            arcpy.management.CopyRaster(out_path, out_raster)
     finally:
         arcpy.env.pyramid = prev_pyramid
     # Statistics + histogram from the accumulated p-values. If the histogram was carried with

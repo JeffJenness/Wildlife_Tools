@@ -372,11 +372,15 @@ namespace WildlifeTools.OnlineData.INaturalist
             return (list, total);
         }
 
-        /// <summary>iNaturalist's places whose name starts with the text.</summary>
+        /// <summary>The most places one question about a name lists.</summary>
+        internal const int MostPlaces = 20;
+
+        /// <summary>iNaturalist's places whose name starts with the text, MostPlaces of them at most.</summary>
         internal async Task<List<INatPlace>> SearchPlacesAsync(string text, CancellationToken ct)
         {
             var list = new List<INatPlace>();
-            string url = Api + "places/autocomplete?per_page=20&q=" + Uri.EscapeDataString(text.Trim());
+            string url = Api + "places/autocomplete?per_page=" + MostPlaces.ToString(CultureInfo.InvariantCulture)
+                + "&q=" + Uri.EscapeDataString(text.Trim());
             using (JsonDocument doc = await GetAsync(url, ct).ConfigureAwait(false))
             {
                 if (doc.RootElement.TryGetProperty("results", out JsonElement res))

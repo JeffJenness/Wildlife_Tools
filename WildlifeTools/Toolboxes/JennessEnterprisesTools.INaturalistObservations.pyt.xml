@@ -51,7 +51,7 @@ arcpy.ImportToolbox(r"C:\path\to\JennessEnterprisesTools.pyt")  # your install p
 arcpy.jenness.INaturalistObservations(
     taxa="Antilocapra americana",
     place="Arizona, US",
-    out_features=r"D:\data\wildlife.gdb\Pronghorn_iNat")</code></scriptExample><scriptExample><title>Every mammal observation in a study area, whatever its grade</title><para>All quality grades in the polygons of a layer, for one year, without the obscured locations. Captive or cultivated organisms are left out too, as they are by default (exclude_captive=False brings them).</para><code>import arcpy
+    out_features=r"D:\data\wildlife.gdb\Pronghorn_iNat")</code></scriptExample><scriptExample><title>The mammal observations of one year in a study area, whatever their grade</title><para>All quality grades in the polygons of a layer, for one year, without the obscured locations. Captive or cultivated organisms are left out too, as they are by default (exclude_captive=False brings them).</para><code>import arcpy
 arcpy.ImportToolbox(r"C:\path\to\JennessEnterprisesTools.pyt")  # your install path
 arcpy.jenness.INaturalistObservations(
     taxa="Mammalia",

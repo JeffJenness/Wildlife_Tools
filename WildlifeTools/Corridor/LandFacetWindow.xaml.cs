@@ -1518,7 +1518,11 @@ namespace WildlifeTools.Corridor
         private static async Task<string> CopyIntoGeodatabase(string tempTif, string gdbTarget)
         {
             var args = ArcGIS.Desktop.Core.Geoprocessing.Geoprocessing.MakeValueArray(tempTif, gdbTarget);
-            var env = ArcGIS.Desktop.Core.Geoprocessing.Geoprocessing.MakeEnvironmentArray(overwriteoutput: true);
+            // The facets are class numbers: a lossy Compression environment (a project
+            // set up for imagery) would change them, so the copy is always LZ77
+            // (the same rule as the toolbox's mahalanobis.lossless_compression).
+            var env = ArcGIS.Desktop.Core.Geoprocessing.Geoprocessing.MakeEnvironmentArray(
+                overwriteoutput: true, compression: "LZ77");
             // The plain 3-arg overload is the one that works (passing an explicit flags
             // value makes the GP module's eval_modal throw). It adds the result layer to
             // the map itself, so the caller does NOT create a second layer.

@@ -316,7 +316,12 @@ def _json(url, tries=3):
             last = INatError("iNaturalist could not be reached ({}). Check the internet connection.".format(
                 getattr(e, "reason", e)))
         except (TimeoutError, OSError, http.client.HTTPException) as e:   # the last: an answer cut short
-            last = INatError("iNaturalist did not answer in time ({}). Try again.".format(e))
+            last = INatError(G.silence_words("iNaturalist", e))
+        finally:
+            # the pause runs from the END of an answer, also of one that failed. It ran from the moment the
+            # request was sent, so an answer that took a second or more was followed by the next request at
+            # once (tracker entry 54, 26 December 2026)
+            _last_request[0] = time.time()
         if attempt + 1 < tries:
             time.sleep(3 + 4 * attempt)
     raise last
@@ -345,6 +350,33 @@ def _name_and_id(entry):
     return entry, None
 
 
+def _taxon_in_use(t, say):
+    """The taxon to search for one given by its id. iNaturalist marks a taxon inactive when it has merged
+    it into another or replaced it, and files the observations under the other one, so a search for the
+    inactive id finds few or none (the fault GBIF's synonyms had; the pass of 26 December 2026). Where the
+    answer names ONE taxon that took its place, that one is searched and the run says so (Jeff's rule for
+    GBIF, 25 December 2026: a search for a species gets all of it, and the user is told). Otherwise the
+    taxon is searched as given, with a note. NOT SEEN LIVE: iNaturalist's answer for an inactive taxon was
+    not asked for; the two fields are read only where they are there."""
+    if t.get("is_active") is not False:
+        return t
+    now = [str(v) for v in (t.get("current_synonymous_taxon_ids") or []) if v is not None]
+    if len(now) == 1:
+        try:
+            got = _results(_json(API1 + "taxa/" + now[0]))
+        except INatError:
+            got = []
+        if got and got[0].get("is_active") is not False:
+            say("iNaturalist no longer uses the taxon {} (id {}): it is marked inactive, and its observations "
+                "are filed under {} (id {}). The tool searches for that one.".format(
+                    t.get("name") or "", t.get("id"), got[0].get("name") or "", got[0].get("id")))
+            return got[0]
+    say("NOTE: iNaturalist marks the taxon {} (id {}) inactive, so few or no observations may be filed under "
+        "it. Look the name up in the iNaturalist Observations window for the taxon iNaturalist uses "
+        "now.".format(t.get("name") or "", t.get("id")))
+    return t
+
+
 def resolve_taxa(text, say):
     """iNaturalist taxon ids for a list of names and ids.
 
@@ -367,8 +399,11 @@ def resolve_taxa(text, say):
                 else:
                     raise
             if not got:
-                raise INatError("{} is not an iNaturalist taxon id.".format(tid))
-            t = got[0]
+                # (what iNaturalist answered, not what the number "is": a service in trouble can answer
+                # "not found" for a taxon it has, as GBIF's did on 24 December 2026; tracker entry 97)
+                raise INatError("iNaturalist answered that it has no taxon with the ID {}. Check the number. If it "
+                                "is right, try again later.".format(tid))
+            t = _taxon_in_use(got[0], say)
         else:
             got = _results(_json(API1 + "taxa?" + urllib.parse.urlencode(
                 {"q": name, "is_active": "true", "per_page": 30})))
@@ -394,8 +429,12 @@ def resolve_taxa(text, say):
                         "Give the iNaturalist taxon id of the one you mean (the ids are in that list), alone or "
                         "in brackets after the name." if same else
                         "Give the scientific name, or the iNaturalist taxon id (the iNaturalist Observations "
-                        "window finds both)."))
+                        "window finds both).") + (
+                            " Separate several names with semicolons, not commas." if "," in name else ""))
             t = exact[0]
+            if low not in ((t.get("name") or "").lower(), (t.get("preferred_common_name") or "").lower()):
+                # found by another of the names iNaturalist keeps for the taxon (an older scientific name)
+                say("iNaturalist files \"{}\" under the taxon {}.".format(name, t.get("name")))
         tid = str(t.get("id"))
         say("Species or group: {}{} ({}; iNaturalist taxon id {}).".format(
             t.get("name"), " [{}]".format(t["preferred_common_name"]) if t.get("preferred_common_name") else "",
@@ -471,7 +510,8 @@ def resolve_place(text, say, warn=None):
             else:
                 raise
         if not got:
-            raise INatError("{} is not an iNaturalist place id.".format(pid))
+            raise INatError("iNaturalist answered that it has no place with the ID {}. Check the number. If it "
+                            "is right, try again later.".format(pid))
         p = got[0]
     else:
         got = _results(_json(API1 + "places/autocomplete?" + urllib.parse.urlencode(

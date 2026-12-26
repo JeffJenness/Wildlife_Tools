@@ -68,6 +68,7 @@ irrCAC).
 """
 import math
 import os
+import re
 
 import numpy as np
 
@@ -952,11 +953,20 @@ def _extract_from_polygons(points_xy, layer, class_field, radius_cs,
     return out
 
 
+_NUMBER_TEXT = re.compile(r"^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\s*$")
+
+
 def _is_number(v):
+    """Is ``v`` a number as a person writes one? Python's float() also takes "inf", "infinity", "nan" and
+    "1_000", in any case and with spaces around them. So a class whose label is the text INF stopped the tool
+    (int() of infinity raises OverflowError), and one labelled NaN was dropped with the empty values, with
+    nothing said (tracker entry 109). A text label is a number only when it is digits, with or without a
+    sign, a decimal point and an exponent; and no value that is not finite is a number."""
+    if isinstance(v, str) and not _NUMBER_TEXT.match(v):
+        return False
     try:
-        float(v)
-        return True
-    except (TypeError, ValueError):
+        return math.isfinite(float(v))
+    except (TypeError, ValueError, OverflowError):
         return False
 
 
@@ -968,8 +978,12 @@ def _canon_label(v):
     review).  NaN canonicalizes to None (dropped like None)."""
     if v is None:
         return None
-    if isinstance(v, float) and math.isnan(v):
-        return None
+    if not isinstance(v, str):
+        try:
+            if math.isnan(float(v)):         # also numpy's float32, which is not a Python float
+                return None
+        except (TypeError, ValueError, OverflowError):
+            pass
     if _is_number(v):
         f = float(v)
         if math.isnan(f):

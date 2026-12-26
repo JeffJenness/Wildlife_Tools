@@ -369,6 +369,12 @@ with pointed(B, PAUSE=0.0):
     check("an answer cut off part way is never taken as whole: it is asked for again, then reported as cut off",
           isinstance(e, B.FireError) and "stopped answering part way" in str(e) and len(web.asked("/geoserver/cut")) == 3, repr(e))
     web.forget()
+    # (the standing rule asks for both forms of a cut answer; this suite had the first alone: tracker entry 113)
+    web.fail("/geoserver/cutstream", "cut stream", body=b"x" * 5000)
+    e = error_of(lambda: B._read(web.url + "geoserver/cutstream"))
+    check("an answer sent in pieces with no length promised, and cut off: never taken as whole",
+          isinstance(e, B.FireError), repr(e))
+    web.forget()
     web.fail("/geoserver/gone", "refuse")
     e = error_of(lambda: B._read(web.url + "geoserver/gone"))
     check("a connection that is dropped: reported in words, not as a crash", isinstance(e, B.FireError)
@@ -393,6 +399,43 @@ check("searching: 1,200 fires come in three requests of 500, in order, none lost
 check("searching: longitude and latitude, oldest first, with the filter",
       reqs[0].one("srsName") == "EPSG:4326" and reqs[0].one("sortBy") == "ig_date,id" and reqs[0].one("outputFormat") == "application/json"
       and reqs[0].one("cql_filter") == "map_prog='MTBS' AND (incid_name ILIKE '%fire%') AND ig_date >= '2019-01-01'", reqs[0].query)
+# ---- text a user typed is only ever text (Jeff, 26 December 2026)
+check("a typed name: its quotation marks cannot end the quotation and add words to the filter",
+      B.catalog_filter("MTBS", name="x' OR '1'='1") == "map_prog='MTBS' AND (incid_name ILIKE '%x'' OR ''1''=''1%')",
+      B.catalog_filter("MTBS", name="x' OR '1'='1"))
+check("a typed name: %, _ and a backslash are never sent as typed (each goes as the tool's own \"any one character\")",
+      B.catalog_filter("MTBS", name="50% left; a\\b_c")
+      == "map_prog='MTBS' AND (incid_name ILIKE '%50_ left%' OR incid_name ILIKE '%a_b_c%')",
+      B.catalog_filter("MTBS", name="50% left; a\\b_c"))
+for bad_name in ("%", "_", "\\", "%a", "_ %"):
+    e = error_of(lambda: B.catalog_filter("MTBS", name=bad_name))
+    check("a typed name of such characters with fewer than two others (%r) is refused: it would ask for every fire" % bad_name,
+          isinstance(e, B.FireError) and "not wildcards" in str(e), repr(e))
+check("a typed name with two other characters beside such a character is taken",
+      "ILIKE '%ab_%'" in B.catalog_filter("MTBS", name="ab%"), B.catalog_filter("MTBS", name="ab%"))
+check("a fire's name against the typed text: as typed, capitals or not; any of several names; no name at all",
+      B.name_matches("MUSEUM", "museum") and not B.name_matches("MUSEUM", "M_SEUM") and B.name_matches("M_SEUM 2", "m_seum")
+      and B.name_matches("WOOD", "x_y; woo") and B.name_matches("ANY", None) and B.name_matches("ANY", " ; ")
+      and not B.name_matches("100 PERCENT", "100%") and B.name_matches("100% CONTAINED", "100%"))
+web.forget()
+portal = FakePortal(web)
+three = [fire(0, name="MUSEUM", event="AZ%017d" % 0), fire(1, name="M_SEUM", event="AZ%017d" % 1),
+         fire(2, name="MXSEUM", event="AZ%017d" % 2)]
+portal.fires = three
+found = B.search("MTBS", name="m_seum")
+check("searching with a _ in the name: of the fires the catalog sends, only the one that holds the typed text is kept",
+      [f["properties"]["incid_name"] for f in found] == ["M_SEUM"], [f["properties"]["incid_name"] for f in found])
+web.forget()
+portal = FakePortal(web)
+portal.fires = three
+check("counting with a _ in the name: the fires kept are counted, not the catalog's own number",
+      B.count("MTBS", name="m_seum") == 1 and all(r.one("resultType") != "hits" for r in web.asked("/geoserver/wfs")),
+      [r.one("resultType") for r in web.asked("/geoserver/wfs")])
+web.forget()
+portal = FakePortal(web)
+portal.fires = three
+check("searching with a plain name: the catalog's answer is taken whole, as before",
+      len(B.search("MTBS", name="museum")) == 3)
 web.forget()
 portal = FakePortal(web)
 portal.fires = [fire(i, name="FIRE %d" % i, event="AZ%017d" % i, year=2021 - (i % 3)) for i in range(250)]

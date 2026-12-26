@@ -1161,7 +1161,9 @@ def _arrays_in_polygons_core(boundary, extent, desc, work_sr, out_sr,
                 if inner is None:
                     starved_any = True
                     continue
-                prep_fit = _rp._prep_rings(inner)
+                # the round corners of the inset are followed closely, so that no array comes nearer to a
+                # corner of the boundary than the distance asked for (as Random Points: tracker entry 119)
+                prep_fit = _rp._prep_rings(inner, abs(gap_cs) * 2e-4 if gap_cs else None)
                 if prep_fit is None:
                     starved_any = True
                     continue

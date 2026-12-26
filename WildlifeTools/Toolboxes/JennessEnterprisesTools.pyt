@@ -175,6 +175,14 @@ def _scripting_hint(messages, tool_name):
     window. An add-in Python toolbox is not on arcpy's path automatically, and
     Pro's 'Copy Python Command' may reference the active project toolbox rather
     than this add-in -- so the user needs this .pyt's real path (below)."""
+    # A run begins here: a Compression environment that a tool did not use
+    # is said once in each run (mahalanobis._tell_compression).
+    try:
+        _m = sys.modules.get("mahalanobis")
+        if _m is not None:
+            _m._compression_told = None
+    except Exception:
+        pass
     if messages is None:
         return
     try:
@@ -1177,6 +1185,29 @@ def _output_name_clashes(parameters, running=False):
                 found.append((p, why))
         except Exception:
             continue
+    # Two outputs of one tool that are the same dataset: the one written second would replace the first,
+    # and the run would still say it wrote both (the pass of 26 December 2026; every tool, every pair).
+    outs = []
+    for p in parameters or []:
+        try:
+            if p.direction != "Output" or p.parameterType == "Derived" or not p.enabled:
+                continue
+            given = p.valueAsText
+            if not given or ";" in given or (not running and mahalanobis.has_model_variable(given)):
+                continue
+            outs.append((p, given))
+        except Exception:
+            continue
+    for i, (p, given) in enumerate(outs):
+        for q, other in outs[:i]:
+            try:
+                why = mahalanobis.outputs_clash(other, '"{}"'.format(q.displayName), q.datatype,
+                                                given, '"{}"'.format(p.displayName), p.datatype)
+            except Exception:
+                why = None
+            if why:
+                found.append((p, why))
+                break
     return found
 
 
@@ -15469,7 +15500,13 @@ class RandomSampleArrayGenerator(object):
                 must_fit=P["must_fit"].value,
                 min_spacing=P["min_spacing"].value,
                 spacing_type=P["spacing_type"].valueAsText,
-                boundary_gap=P["boundary_gap"].value,
+                # the box is hidden when arrays may reach beyond the area
+                # of interest, and keeps its number: the run disregards
+                # it there and says nothing (a hidden box is never spoken
+                # of: Jeff, 19 December 2026; tracker entry 79)
+                boundary_gap=(P["boundary_gap"].value
+                              if P["must_fit"].value in (None, True)
+                              else None),
                 linear_units=P["linear_units"].valueAsText or "Meters",
                 random_seed=P["random_seed"].value,
                 max_attempts=P["max_attempts"].value or 1000,

@@ -1473,6 +1473,7 @@ class Result(object):
         # set by write_table and the run
         self.column_names = {}
         self.id_column = self.id_alias = self.id_renamed = None
+        self.own_renamed = []                      # (name planned, name written) of the tool's own columns
         self.indexed = self.not_indexed = self.accuracy_indexed = None
         self.table = self.fields = self.accuracy_table = None
         self.written = 0
@@ -1610,6 +1611,15 @@ def summarize(raw, stations, points=None, elements=None, summary=S_MONTH, first_
     whole = plan_periods(series.dates, time_step, summary, first_month, last_month, date_from, date_to)
     plan = whole.only(lambda p: len(p.steps) > 0 and (keep or len(p.steps) >= p.expected))
     left_out = [p.label for p in whole.periods if p.steps and len(p.steps) < p.expected and not keep]
+    if not len(plan) and not whole.periods and series.dates and summary == S_OWN \
+            and month_number(first_month) and month_number(last_month):
+        # the true cause, of two (tracker entry 70: Summarize ERA5 Data and Summarize PRISM Data said "no time
+        # step in the span of dates" of a season whose months the data do not hold, and so did this tool)
+        raise StationSummaryError(
+            "The table of values holds {} in the dates asked for, but none of them lies in the months of the "
+            "season, {} to {}. Choose months that the table holds, or another way to summarize.".format(
+                "days" if time_step == DAILY else "months", P.MONTHS[month_number(first_month) - 1],
+                P.MONTHS[month_number(last_month) - 1]))
     if not len(plan):
         raise StationSummaryError(
             "No period of these dates has all its {}, so there is nothing to summarize. {}".format(
@@ -2546,6 +2556,9 @@ def units_words(col):
     return col.units or "no units"
 
 
+ACROSS_WORDS = ", averaged across the years"
+
+
 def column_alias(col, what=None):
     text = "{} ({})".format(col.label, _short_units(col.units)) if col.units else col.label
     return "{}: {}".format(text, what) if what else text
@@ -2606,7 +2619,9 @@ def long_columns(result, dbf=False):
                      "have it; the period is made of the months that could be estimated.")
         elif result.estimated:
             what += " Estimated from the stations near the point."
-        out.append([col.name, "DOUBLE", column_alias(col), "", what,
+        # (the alias says the second step too: "Highest temperature (deg C)" for the mean of the years'
+        # highest was the fault of Summarize ERA5 Data: tracker entry 69)
+        out.append([col.name, "DOUBLE", column_alias(col) + (ACROSS_WORDS if across else ""), "", what,
                     (lambda k, i, v=values, f=read: f(v[k, i]))])
         if across:
             for key in YEAR_KEYS:
@@ -2739,10 +2754,12 @@ def table_plan(result, layout=L_LONG, id_field=None, dbf=False):
                 for key in ("mean",) + (tuple(k_ for k_ in YEAR_KEYS if k_ in ex) if across else ()):
                     name = wide_field(col, r, key, dbf)
                     names.append(name)
-                    what = r.label if key == "mean" else "{}, {}".format(r.label, YEAR_WORDS[key])
+                    what = (r.label + (ACROSS_WORDS if across else "")) if key == "mean" \
+                        else "{}, {}".format(r.label, YEAR_WORDS[key])
                     fields.append([name, "DOUBLE", column_alias(col, what), "",
                                    "{}{}. Units: {}. Period: {}.".format(
-                                       col.label, "" if key == "mean" else ": the feature's {} among the years"
+                                       col.label, (": the mean across the years" if across else "")
+                                       if key == "mean" else ": the feature's {} among the years"
                                        .format(YEAR_WORDS[key]), units_words(col), r.label)])
                     v = result.values[col.name] if key == "mean" else ex[key]
                     cells.append((lambda i, v=v, k=k, f=(read if key == "mean" else _tidy): f(v[k, i])))
@@ -2850,11 +2867,17 @@ def write_table(result, heads, out_table, layout=L_LONG, layer=None, id_field=No
             f[0] = "{}_{}".format(base[:8] if dbf else base, k)
         taken.add(f[0].lower())
     result.column_names = {p: f[0] for j, (p, f) in enumerate(zip(planned, fields)) if j != mine}
+    # (a count of days that the user named as one of the tool's other columns, TMAX_N say, took the name or
+    # lost it by the order of the columns, and nothing said which: the run now says it)
+    result.own_renamed = [(p, f[0]) for j, (p, f) in enumerate(zip(planned, fields)) if j != mine and p != f[0]]
     result.id_column = fields[1][0] if idp else None
     result.id_alias = (fields[1][2] or None) if idp else None
     result.id_renamed = (planned[1], fields[1][0]) if idp and planned[1] != fields[1][0] else None
     as_text = bool(idp) and idp[1] == "TEXT"
-    cut = int(idp[2]) if (as_text and dbf and idp[2]) else None
+    cut = None
+    if as_text and dbf and idp[2]:
+        # a dBASE column is sized for the BYTES of the values it copies (prism_summary.dbf_text_length)
+        cut = fields[1][3] = P.dbf_text_length(idp[2], [h[1] for h in heads if len(h) > 1])
 
     def long_number(v):
         return isinstance(v, int) and not isinstance(v, bool) and abs(v) > 2147483647
@@ -2876,11 +2899,11 @@ def write_table(result, heads, out_table, layout=L_LONG, layer=None, id_field=No
                     tick(i, len(heads))
                 head = list(head[:lead])
                 if idp:
-                    ident = head[1]
+                    ident = P.id_value(head[1])
                     if as_text and ident is not None and not isinstance(ident, str):
                         ident = str(ident)
-                    if cut and ident is not None and len(ident) > cut:
-                        ident = ident[:cut]
+                    if cut and ident is not None:
+                        ident = P.dbf_text(ident, cut)
                     head[1] = ident
                 for body in make(i):
                     row = head + body
@@ -3486,7 +3509,7 @@ def _run(stations, values_table, out_table, in_points=None, id_field=None, eleme
         why = output_problem(out_accuracy)
         if why:
             raise StationSummaryError("The table of the accuracy test: " + why)
-        if _same_path(out_table, out_accuracy):
+        if _same_path(out_table, out_accuracy) or _mh.same_dataset(out_table, out_accuracy):
             raise StationSummaryError("The table of the accuracy test needs a name of its own: it is the same as "
                                       "the table of values to write.")
     estimating = bool(in_points)
@@ -3674,6 +3697,10 @@ def _after_table(result, table, written, dbf, fields, layout, estimating, points
     if getattr(result, "id_renamed", None):
         say("The field {} is named {} in the table, because the table has a column of its own named {}.".format(
             result.id_renamed[0], result.id_renamed[1], result.id_renamed[0]))
+    for planned_name, written_name in getattr(result, "own_renamed", None) or []:
+        warn("Two columns of the table were planned under the name {0}. One of them is named {1} in the table: "
+             "the fields' aliases and the table's metadata say what each holds. To keep them apart by name, "
+             "give the count of days another name.".format(planned_name, written_name))
     counted = [c for c in result.cols if c.count is not None]
     if dbf and layout == L_WIDE and counted:
         # the names the user gave are no columns of this table: say which column is which

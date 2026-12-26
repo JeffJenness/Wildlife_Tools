@@ -552,7 +552,11 @@ namespace WildlifeTools.OnlineData.INaturalist
                 _filling = false;
                 PlaceNote.Text = list.Count == 0
                     ? "iNaturalist has no place whose name starts like that."
-                    : list.Count.ToString(CultureInfo.CurrentCulture) + (list.Count == 1 ? " place matches." : " places match.")
+                    : (list.Count >= INatClient.MostPlaces
+                        // (a full list is not the whole list: "20 places match" was said of any number above 19)
+                        ? "The first " + list.Count.ToString(CultureInfo.CurrentCulture) + " places that match are listed, and "
+                          + "there may be more: type more of the name to shorten the list."
+                        : list.Count.ToString(CultureInfo.CurrentCulture) + (list.Count == 1 ? " place matches." : " places match."))
                       + " Choose one in the list above. No place is chosen yet.";
                 PlaceList.IsDropDownOpen = list.Count > 0;
                 Stale();
@@ -907,8 +911,15 @@ namespace WildlifeTools.OnlineData.INaturalist
         {
             SetStatus(null);
             INatQuery q = await BuildQueryAsync(false);
+            // "Show more" has raised the page number already (OnMoreSpecies). A request that is not made, or that
+            // fails, must put it back, or the next click skips a page (tracker entry 116).
+            bool more = _speciesPage > 1 && _species.Count > 0;
             if (q == null)
             {
+                if (more)
+                {
+                    _speciesPage--;
+                }
                 return;
             }
             _speciesCts?.Cancel();
@@ -947,6 +958,14 @@ namespace WildlifeTools.OnlineData.INaturalist
             catch (Exception ex)
             {
                 SpeciesNote.Text = Short(ex);
+                if (more)
+                {
+                    // The button was disabled for the request and enabled again only when it succeeded: after
+                    // a failure the rest of the list needed a new search (tracker entry 116, as the Movebank
+                    // window). The page is asked for again at the next click.
+                    _speciesPage--;
+                    SpeciesMoreButton.IsEnabled = true;
+                }
             }
             finally
             {
@@ -1318,6 +1337,9 @@ namespace WildlifeTools.OnlineData.INaturalist
             catch (Exception ex)
             {
                 PhotoNote.Text = Short(ex);
+                // the page number was not raised, so the button asks for the same page again (it stayed
+                // disabled after a failure: tracker entry 116)
+                MorePhotosButton.IsEnabled = true;
             }
         }
 

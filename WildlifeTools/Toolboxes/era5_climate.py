@@ -1818,7 +1818,13 @@ class Service(object):
 
     # -- the plain call -----------------------------------------------------------------------------------
     def _scrub(self, text):
-        return str(text).replace(self.key, "<key>") if self.key else str(text)
+        """``text`` with the key taken out, as it is and URL-encoded (a key may hold a character that an
+        address writes as a percent sign and two digits)."""
+        s = str(text)
+        if self.key:
+            for form in (self.key, urllib.parse.quote(self.key, safe=""), urllib.parse.quote_plus(self.key)):
+                s = s.replace(form, "<key>")
+        return s
 
     def _call(self, method, path, body=None, with_key=True, dataset_id=None, tries=3, timeout=None):
         if with_key and not self.key:
@@ -1882,7 +1888,7 @@ class Service(object):
                             getattr(e, "reason", e))), 0, True,
                         self._scrub("it could not be reached: {}".format(getattr(e, "reason", e))))
             except (TimeoutError, OSError, http.client.HTTPException) as e:
-                last = Era5Error(self._scrub("Copernicus did not answer in time ({}). Try again.".format(e)), 0, True,
+                last = Era5Error(self._scrub(G.silence_words("Copernicus", e)), 0, True,
                                  self._scrub("it did not answer: {}".format(e)))
             if attempt + 1 < n:
                 time.sleep(self.retry_pause * (1 + 1.5 * attempt))
@@ -3533,6 +3539,15 @@ def _degrees_box(extent, sr, notes):
     return (west, south, east, north)
 
 
+NO_CS_LAYER_NOT_DEGREES = (
+    "The study area layer has no coordinate system, and its coordinates are not degrees of longitude and "
+    "latitude. Give the layer its coordinate system (the Define Projection tool) and run the tool again.")
+NO_CS_LAYER_NOTE = (
+    "The study area layer has no coordinate system. Its coordinates were taken as degrees of longitude and "
+    "latitude on WGS 84. If they are not, give the layer its coordinate system (the Define Projection tool) "
+    "and run the tool again.")
+
+
 def study_area_box(layer=None, extent=None, notes=None):
     """The rectangle (west, south, east, north) on WGS 84 that holds a layer's features (points, polylines or
     polygons; its selection and definition query are honored) or an extent.
@@ -3556,6 +3571,18 @@ def study_area_box(layer=None, extent=None, notes=None):
                     geoms.append(g)
         if not geoms:
             raise Era5Error("The study area has no features to use.")
+        # A layer with no coordinate system is read as degrees, as a rectangle with none is, and the run says
+        # so. Numbers that cannot be degrees stop the run with the cure: they ended as "The study area's
+        # rectangle needs a west edge that is not greater than its east edge", which named no cause (tracker
+        # entry 72, 26 December 2026).
+        sr0 = geoms[0].spatialReference
+        if sr0 is None or getattr(sr0, "name", "") in ("", "Unknown"):
+            for g in geoms:
+                ge = g.extent
+                if not (-360 - 1e-6 <= ge.XMin and ge.XMax <= 360 + 1e-6
+                        and -90 - 1e-6 <= ge.YMin and ge.YMax <= 90 + 1e-6):
+                    raise Era5Error(NO_CS_LAYER_NOT_DEGREES)
+            notes.append(NO_CS_LAYER_NOTE)
     elif extent is not None:
         sr = getattr(extent, "spatialReference", None)
         known = sr is not None and getattr(sr, "name", "") not in ("", "Unknown")

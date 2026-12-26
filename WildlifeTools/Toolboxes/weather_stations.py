@@ -965,11 +965,26 @@ _OWN_PART = re.compile(r"^(ghcnd[-_].+|ghcnh-.+|GHCNh_.+)\.[0-9a-f]{8}\.part$")
 
 
 def _remove(path):
+    """Removes a file. True when it is not there afterwards. Never raises."""
     try:
         if os.path.exists(path):
             os.remove(path)
     except OSError:
         pass
+    return not os.path.exists(path)
+
+
+def not_written_words(folder, url, error):
+    """The error for a file that could not be written into the folder of downloaded files. What goes wrong on
+    THIS computer (a full drive, a folder that may not be written to) is told apart from what goes wrong on
+    the way from NOAA: until 2026-12-26 both were one error, the run said that NOAA's server had stopped
+    sending, and it asked NOAA for the file a second time (the fault PRISM Climate Data had: tracker entry
+    50)."""
+    return ("{} could not be written to ({}), so the file from {} is not there. That is a fault of the folder "
+            "or of its drive (a full drive, or no permission to write there) and not of NOAA, so the tool did "
+            "not ask NOAA for the file again. Free some space, or choose another folder for the downloaded "
+            "files, and run the tool again.".format(
+                folder or "The folder for the downloaded files", " ".join(str(error).split())[:300], url))
 
 
 def _sweep_parts(folder):
@@ -1012,6 +1027,13 @@ class Service(object):
             time.sleep(min(0.25, left))
         self._last = time.time()
 
+    def _answered(self):
+        """The pause between requests runs from the END of an answer, also of one that failed. It ran from
+        the moment a request was sent, so a file that took longer than the pause to come was followed by the
+        next request at once, and a request that had hung until its time-out was tried again at once (tracker
+        entry 54, 26 December 2026; PRISM Climate Data's Service._answered is the same)."""
+        self._last = time.time()
+
     def _open(self, url, method="GET", cancelled=None, timeout=None):
         if self.down is not None:
             raise ServerDown("{} After that the tool asked NOAA's server nothing more in this run, so {} was "
@@ -1027,6 +1049,7 @@ class Service(object):
             try:
                 return urllib.request.urlopen(req, timeout=TIMEOUT if timeout is None else timeout)
             except urllib.error.HTTPError as e:
+                self._answered()
                 if e.code == 404:
                     raise NotThere(url)
                 try:
@@ -1045,6 +1068,7 @@ class Service(object):
                     break
                 continue
             except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+                self._answered()
                 last = StationError("NOAA's server at {} could not be reached ({}). Check the internet "
                                     "connection, or try again in a few minutes.".format(
                                         urllib.parse.urlsplit(url).netloc, getattr(e, "reason", e)))
@@ -1062,6 +1086,7 @@ class Service(object):
             stamp = resp.headers.get("Last-Modified")
         finally:
             resp.close()
+            self._answered()
         modified = None
         if stamp:
             try:
@@ -1091,17 +1116,34 @@ class Service(object):
                 resp = self._open(url, "GET", cancelled)
                 promised = G.promised_length(resp)
                 try:
-                    with open(part, "wb") as f:
+                    try:
+                        f = open(part, "wb")
+                    except OSError as e:
+                        raise StationError(not_written_words(folder, url, e))
+                    try:
                         while True:
                             block = resp.read(1 << 20)
                             if not block:
                                 break
-                            f.write(block)
+                            try:
+                                f.write(block)
+                            except OSError as e:
+                                raise StationError(not_written_words(folder, url, e))
                             size += len(block)
                             if cancelled is not None and cancelled():
                                 raise Cancelled()
+                        try:
+                            f.flush()
+                        except OSError as e:
+                            raise StationError(not_written_words(folder, url, e))
+                    finally:
+                        try:
+                            f.close()
+                        except OSError:
+                            pass
                 finally:
                     resp.close()
+                    self._answered()
             except (http.client.HTTPException, OSError) as e:
                 last = StationError("NOAA's server stopped sending {} part way ({}). Try again in a few "
                                     "minutes.".format(url, e))
@@ -1148,6 +1190,7 @@ class Downloads(object):
         self.missing = 0
         self.made_here = []
         self.deleted = 0
+        self.not_deleted = []            # files this run downloaded and could not delete again
         self.unchecked = []              # (path, its time) of kept files NOAA could not be asked about
         self.unchecked_why = ""          # what the server said, the last time
         self.stale = []                  # (path, its time) of kept files NOAA has a newer copy of, which
@@ -1414,6 +1457,15 @@ def read_version(path):
     return m.group(1) if m else None
 
 
+# The SHORTEST degree of latitude, in kilometers: at the equator, a(1 - e2) x pi / 180 on WGS 84 = 110.574 km.
+# A margin in kilometers is turned into degrees of latitude with it, so that the rectangle is never short.
+# It was 111.32 (a degree of LONGITUDE at the equator), which is longer than a degree of latitude below 60
+# degrees: the first rectangle of a large distance ended up to 0.7 percent short to the north and south, less
+# its 0.01 degree to spare, and a station in that strip was left out before the true distance was measured
+# (about 0.6 km of strip for 300 km at 20 degrees of latitude; the pass of 26 December 2026, tracker entry 40).
+KM_PER_DEGREE_LAT = 110.57
+
+
 class Area(object):
     """A study area: a rectangle on WGS 84 (west, south, east, north; west > east crosses 180 degrees), and a
     finer test of a point when the area is a layer's features and a distance."""
@@ -1425,7 +1477,7 @@ class Area(object):
 
     def in_box(self, lat, lon, margin_km=0.0):
         w, s, e, n = self.box
-        dlat = margin_km / 111.32
+        dlat = margin_km / KM_PER_DEGREE_LAT
         if lat < s - dlat or lat > n + dlat:
             return False
         dlon = margin_km / max(1.0, 111.32 * math.cos(math.radians(min(89.0, abs(lat)))))
@@ -1619,6 +1671,22 @@ def download_words(s):
     if not s.new_files:
         return "To download: up to {}.".format(kept)
     return "To download: up to about {}. That is {}, and {}.".format(G.size_words(s.new_bytes + s.kept_bytes), new, kept)
+
+
+def check_dates(step, date_from, date_to):
+    """Stops a run whose dates cannot be used, with the words ``plan`` has for them. Asked at the very start
+    of a run, before a folder is chosen, remembered or made and before NOAA is asked for anything: until
+    2026-12-26 a run with its dates the wrong way round had by then remembered the folder it was given and
+    fetched NOAA's station lists into it (tracker entry 56)."""
+    d0, d1 = as_date(date_from), as_date(date_to)
+    if d0 is None or d1 is None:
+        raise StationError("Give the first and last dates.")
+    if d1 < d0:
+        raise StationError("The last date, {}, is before the first, {}.".format(d1, d0))
+    if step == STEP_MONTHLY:
+        d0 = d0.replace(day=1)
+    if d0 > datetime.date.today():
+        raise StationError("The first date, {}, is after today.".format(d0))
 
 
 def plan(cat, area, step, date_from, date_to, ids=None):
@@ -3914,7 +3982,7 @@ class LayerArea(Area):
         # in degrees THERE. Reckoned at the middle latitude, as it was to 2026-12-25, the rectangle of a tall
         # area ended short of stations that were within the distance of its poleward features.
         far = max(abs(box[1]), abs(box[3]))
-        dlat = km / 111.32 + 0.01
+        dlat = km / KM_PER_DEGREE_LAT + 0.01
         dlon = km / max(1.0, 111.32 * math.cos(math.radians(min(89.0, far + dlat)))) + 0.01
         Area.__init__(self, (box[0] - dlon, max(-90.0, box[1] - dlat), box[2] + dlon, min(90.0, box[3] + dlat)),
                       None, words)
@@ -4046,6 +4114,7 @@ def _run_phases(out_stations, out_table, layer, distance_m, extent, station_ids,
     if same:
         raise StationError(same)
     ids = parse_ids(station_ids)
+    check_dates(time_step, date_from, date_to)
     folder, how, lost = choose_folder(download_folder)
     why = check_folder(folder)
     if why:
@@ -4070,8 +4139,14 @@ def _run_phases(out_stations, out_table, layer, distance_m, extent, station_ids,
         words = area_words or "a layer's features"
     else:
         area = Area(study_area_box(None, extent), None, area_words or "")
-        words = area_words or "a rectangle"
         w, s, e, n = area.box
+        # the rectangle's numbers go into the metadata too: they were only in this message, and the metadata
+        # said "a rectangle" (tracker entry 104)
+        words = area_words or "a rectangle"
+        if words == "a rectangle":
+            words = "a rectangle (longitude {:.4f} to {:.4f}{}, latitude {:.4f} to {:.4f})".format(
+                w, e, ", across 180 degrees" if e < w else "", s, n)
+            area.words = words
         say("The rectangle runs from longitude {:.4f} to {:.4f}{} and from latitude {:.4f} to {:.4f}.".format(
             w, e, ", across 180 degrees," if e < w else "", s, n))
     cat = load_catalog(folder, area, ids=ids or None)
@@ -4160,8 +4235,10 @@ def _run_phases(out_stations, out_table, layer, distance_m, extent, station_ids,
             catalog = os.path.normcase(catalog_folder(folder)) + os.sep
             for path in downloads.made_here:
                 if not os.path.normcase(path).startswith(catalog):
-                    _remove(path)
-                    downloads.deleted += 1
+                    if _remove(path):
+                        downloads.deleted += 1
+                    else:
+                        downloads.not_deleted.append(path)
     say("Wrote {} station{} to {} and {} row{} to {}.".format(n0(n_st), "" if n_st == 1 else "s", fc, n0(n_rows),
                                                             "" if n_rows == 1 else "s", table))
     if index_words(getattr(result, "stations_indexed", None), getattr(result, "indexed", None)):
@@ -4175,6 +4252,14 @@ def _run_phases(out_stations, out_table, layer, distance_m, extent, station_ids,
         say("This run deleted the {} station file{} it downloaded and no other file. Files kept from earlier runs, "
             "and NOAA's station lists, stay in {}: to delete them, use Windows File Explorer.".format(
                 d.deleted, "" if d.deleted == 1 else "s", folder))
+        if d.not_deleted:
+            say("{} this run downloaded could not be deleted and {} still in that folder, most likely because "
+                "another program has {} open: {}{}.".format(
+                    "1 station file" if len(d.not_deleted) == 1 else "{} station files".format(
+                        n0(len(d.not_deleted))),
+                    "is" if len(d.not_deleted) == 1 else "are", "it" if len(d.not_deleted) == 1 else "them",
+                    "; ".join(os.path.basename(x) for x in d.not_deleted[:8]),
+                    " and {} more".format(n0(len(d.not_deleted) - 8)) if len(d.not_deleted) > 8 else ""), True)
     for text, warn in report_lines(result):
         say(text, warn)
     stamp_metadata(fc, result, "stations", st_fields, words, messages)

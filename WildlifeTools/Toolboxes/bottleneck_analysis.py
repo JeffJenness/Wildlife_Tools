@@ -476,8 +476,9 @@ def run_bottleneck(corridor, block_a, block_b,
                         "route the corridor offers, but check the "
                         "inputs.")
 
+    import wildlife_geom as _wg
     habitat = _ct.project_geometry(
-        cor_union.union(shell_a).union(shell_b), working_sr)
+        _wg.union(_wg.union(cor_union, shell_a), shell_b), working_sr)
     shell_a_w = _ct.project_geometry(shell_a, working_sr)
     shell_b_w = _ct.project_geometry(shell_b, working_sr)
     pinch = min(1.0, max(0.05, diag * 2e-5))

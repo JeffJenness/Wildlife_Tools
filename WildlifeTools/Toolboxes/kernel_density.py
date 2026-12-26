@@ -468,7 +468,11 @@ def run_proportion_surface(kd, out_raster, messages, value_kind=None):
     prev = arcpy.env.pyramid
     arcpy.env.pyramid = "NONE"
     try:
-        arcpy.management.CopyRaster(out_path, out_raster)
+        # The output is the input's grid, cell for cell, and its statistics
+        # are already written: no environment may crop, resample or project
+        # the copy, or squeeze its values (see mahalanobis.raster_copy_env).
+        with mh.raster_copy_env():
+            arcpy.management.CopyRaster(out_path, out_raster)
     finally:
         arcpy.env.pyramid = prev
     # GDAL's OpenFileGDB driver can return an EMPTY projection for
@@ -1083,7 +1087,15 @@ def _write_grid(out2d, xmin, ymax, csx, csy, sr, out_raster, messages):
     prev = arcpy.env.pyramid
     arcpy.env.pyramid = "NONE"
     try:
-        arcpy.management.CopyRaster(tif, out_raster)
+        # Only the Compression environment is shielded here. This tool
+        # builds its grid from the Extent, Cell Size, Snap Raster and Output
+        # Coordinate System environments itself, and this copy applies them
+        # a second time. Measured on 26 December 2026: with Extent, Cell
+        # Size and Snap Raster set together, the second pass moves the grid
+        # by part of a cell and resamples. Jeff, that day: leave this tool
+        # as it is (tracker entry 1). Do not shield it.
+        with mh.lossless_compression():
+            arcpy.management.CopyRaster(tif, out_raster)
     finally:
         arcpy.env.pyramid = prev
     try:
@@ -1309,7 +1321,7 @@ def _kd_mask(xmin, ymax, csx, csy, ncols, nrows, sr, messages):
                                 else max(g.length / 500.0, 1e-9))
                         g = wg.densify_curves(g, step)
                     if msr is not None and not _same_cs(msr, sr):
-                        g = _ct.project_geometry(g, sr)
+                        g = _ct.project_shape(g, sr)
                     geoms.append(g)
             if not geoms:
                 messages.addWarningMessage(

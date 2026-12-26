@@ -1101,7 +1101,15 @@ namespace WildlifeTools.OnlineData.Movebank
                         SearchNote.Text = "The study area could not be read from the map. Choose another, or Anywhere.";
                         return;
                     }
-                    areaWords = " with a main location in " + area.Label;
+                    // The test below is of the longitude-latitude rectangle around the study area: a layer's
+                    // polygons are not tested, and the extent of a projected map is not such a rectangle. The
+                    // words named the study area itself (tracker entry 103, as the iNaturalist window).
+                    string label = area.Label ?? "";
+                    if (label.StartsWith("The ", StringComparison.Ordinal))
+                    {
+                        label = "the " + label.Substring(4);        // "The current map extent", inside a sentence
+                    }
+                    areaWords = " with a main location in the longitude-latitude rectangle around " + label;
                 }
                 IEnumerable<MovebankStudy> hits = all;
                 if (words.Length > 0)

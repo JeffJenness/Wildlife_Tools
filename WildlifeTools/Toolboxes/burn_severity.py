@@ -335,14 +335,59 @@ def _quote(text):
     return str(text).replace("'", "''")
 
 
+# TEXT A USER TYPED IS ONLY EVER TEXT. Jeff, 26 December 2026: "I can see no circumstance where search text
+# from our tools should be used as commands." The catalog's filter is written in its server's own filter
+# language, and typed text is kept from being read as part of that language in two ways.
+# (1) It always stands between quotation marks with its own quotation marks doubled (_quote). That is the
+#     whole rule of the language for a text value ("To include a single quote in the string use two
+#     single-quotes", the ECQL reference of GeoServer, read that day), so the text cannot end its own
+#     quotation and add words to the filter.
+# (2) In the pattern of a name search the server reads % and _ as wildcards (seen in a reviewer's log:
+#     M_SEUM found MUSEUM), and its reference names no way to write either as itself. So neither is sent as
+#     typed, nor is a backslash, which many servers read as a sign of their own: each goes as "any one
+#     character", by the tool's choice, and the fires that come back are checked HERE against the typed
+#     text (name_matches). What is left are the fires whose name holds the text as it was typed.
+# Until that day the two wildcards were the user's to use, and the help said so.
+_PATTERN_SIGNS = "%_\\"
+
+
+def name_words(name):
+    """The names in a fire-name text: separated by semicolons."""
+    return [w for w in re.split(r"\s*;\s*", str(name or "").strip()) if w]
+
+
+def name_checked_here(name):
+    """True when a typed name holds a character that the catalog would read as a sign of its own."""
+    return any(c in w for w in name_words(name) for c in _PATTERN_SIGNS)
+
+
+def name_matches(fire_name, name):
+    """True when the fire's name holds one of the typed names as typed, capitals and small letters alike."""
+    words = name_words(name)
+    have = str(fire_name or "").casefold()
+    return not words or any(w.casefold() in have for w in words)
+
+
+def _pattern_text(word):
+    """A typed name as the text that goes between the tool's own two % signs in the catalog's pattern."""
+    if any(c in word for c in _PATTERN_SIGNS):
+        if sum(1 for c in word if c not in _PATTERN_SIGNS and not c.isspace()) < 2:
+            # "any one character" with nothing beside it would ask the catalog for every fire it has
+            raise FireError("The fire name \"{}\" cannot be searched for. In a fire name the characters %, _ and "
+                            "\\ are searched for as themselves and are not wildcards, and a name that holds "
+                            "one of them needs at least two other characters. Leave the fire name empty to "
+                            "list the fires of any name.".format(word))
+    return _quote("".join("_" if c in _PATTERN_SIGNS else c for c in word))
+
+
 def catalog_filter(program, name=None, year_from=None, year_to=None, box=None, fire_ids=None):
     """The CQL filter of a search of the catalog."""
     parts = ["map_prog='{}'".format(_quote(program))]
     if fire_ids:
         parts.append("event_id IN ({})".format(", ".join("'{}'".format(_quote(i)) for i in fire_ids)))
-    if name and str(name).strip():
-        words = [w for w in re.split(r"\s*;\s*", str(name).strip()) if w]
-        parts.append("(" + " OR ".join("incid_name ILIKE '%{}%'".format(_quote(w)) for w in words) + ")")
+    words = name_words(name)
+    if words:
+        parts.append("(" + " OR ".join("incid_name ILIKE '%{}%'".format(_pattern_text(w)) for w in words) + ")")
     if year_from:
         parts.append("ig_date >= '{:04d}-01-01'".format(int(year_from)))
     if year_to:
@@ -403,6 +448,9 @@ def _catalog_order(fire):
 
 def count(program, **criteria):
     """How many fires of the program match."""
+    if name_checked_here(criteria.get("name")):
+        # the catalog's own count would take in fires whose name only resembles the typed text
+        return len(search(program, with_geometry=False, **criteria))
     total = 0
     for batch in _id_batches(criteria):
         url = (GEOSERVER + "wfs?service=WFS&version=2.0.0&request=GetFeature&typeNames=" + CATALOG
@@ -431,8 +479,13 @@ def search(program, cancelled=None, with_geometry=True, limit=None, **criteria):
 
 def _search(program, cancelled=None, with_geometry=True, limit=None, **criteria):
     cql = catalog_filter(program, **criteria)
+    name = criteria.get("name")
+    checked = name_checked_here(name)             # the catalog read part of the name as "any one character"
     fires = []
     start = 0
+    seen = set()                 # the catalog's own id of each fire: one that comes again is not kept twice
+    counted = None               # how many fires the catalog says match, where its answer says so
+    again = False
     props = "" if with_geometry else "&propertyName=" + ",".join(
         f[4] for f in FIELDS if f[4]) + ",nonstandard"
     while True:
@@ -443,13 +496,47 @@ def _search(program, cancelled=None, with_geometry=True, limit=None, **criteria)
                    PAGE, start) + props + "&cql_filter=" + urllib.parse.quote(cql))
         body, _h = _read(url, timeout=300)
         try:
-            page = json.loads(body.decode("utf-8", "replace")).get("features") or []
-        except ValueError:
+            answer = json.loads(body.decode("utf-8", "replace"))
+            page = answer.get("features") or []
+        except (ValueError, AttributeError):
             raise FireError("The fire catalog did not answer as expected.")
+        for key in ("numberMatched", "totalFeatures"):
+            n = answer.get(key)
+            if isinstance(n, int) and not isinstance(n, bool) and n >= 0:
+                counted = n
+                break
+        got = len(page)
+        fresh = []
+        for f in page:
+            fid = f.get("id") if isinstance(f, dict) else None
+            if fid is not None:
+                if fid in seen:
+                    continue                                # the same fire on two pages
+                seen.add(fid)
+            fresh.append(f)
+        page = fresh
+        if checked:
+            page = [f for f in page if name_matches((f.get("properties") or {}).get("incid_name"), name)]
         fires.extend(page)
-        start += len(page)
-        if len(page) < PAGE or (limit and len(fires) >= limit):
+        start += got
+        if limit and len(fires) >= limit:
             break
+        if got >= PAGE:
+            again = False
+            continue
+        # A short answer is the last one, unless the catalog counted more fires than have come. Until
+        # 2026-12-26 it was always taken for the last, and the count was never looked at (the pass of the
+        # unchecked lines; entries 35 and 93 of the list of faults in other tools).
+        if counted is None or start >= counted:
+            break
+        if got:
+            again = False
+            continue
+        if again:
+            raise FireError("The fire catalog sent {} of the {} fires that match and then no more, so the list "
+                            "of fires is not whole. The tool stopped. Run it again in a few minutes.".format(
+                                n0(start), n0(counted)))
+        again = True                                        # an empty answer is asked for once more
     return fires[:limit] if limit else fires
 
 
@@ -534,6 +621,17 @@ def copy_raster_in(src, final, tries=3):
                     "earlier run, of the same name, was still in the map. Give the fire perimeters a new "
                     "name, or remove the earlier run's layers from the map, and run the tool again.".format(
                         os.path.basename(final), " ".join(str(last).split())[:300]))
+
+
+def held_open(path):
+    """True when Windows will not let the file ``path`` be replaced, which is what it answers while ArcGIS
+    Pro or another program holds the file open. (Renaming a file to its own name changes nothing and is
+    refused in that case.)"""
+    try:
+        os.rename(path, path)
+        return False
+    except OSError:
+        return True
 
 
 class _StillOpen(Exception):
@@ -1433,6 +1531,20 @@ def run(out_perimeters, **kwargs):
         return _run(out_perimeters, **kwargs)
     finally:
         _RUN.update(cancelled=None, warn=None, refused=None)
+        # A failure inside GDAL leaves the rasters it had open in the frames of the traceback, and Windows
+        # removes no file that is open: the working folder, which is named for this process, would stay in
+        # the scratch folder for good. The frames are emptied first (as naip_imagery does; tracker entry 101).
+        import gc
+        import sys
+        import traceback
+
+        failed = sys.exc_info()[1]
+        if failed is not None:
+            try:
+                traceback.clear_frames(failed.__traceback__)
+            except Exception:                                    # noqa: BLE001
+                pass
+            gc.collect()
         try:
             shutil.rmtree(_work_folder(arcpy), ignore_errors=True)   # also after a failed or cancelled run
         except Exception:                                        # noqa: BLE001
@@ -1539,6 +1651,8 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
 
         boxes = _inat.boxes_for(polygons)
         box = boxes[0]
+        if extent is not None and polygons and area_words == "a rectangle":
+            area_words = G.rectangle_words(polygons)     # with its numbers, for the messages and the metadata
         if extent is not None and G.wide_rectangle_words(extent):
             warn(G.wide_rectangle_words(extent))
         wgs = arcpy.SpatialReference(4326)

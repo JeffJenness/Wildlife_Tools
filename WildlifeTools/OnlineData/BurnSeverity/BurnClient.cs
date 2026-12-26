@@ -73,16 +73,53 @@ namespace WildlifeTools.OnlineData.BurnSeverity
 
         private static string Quote(string s) => (s ?? "").Replace("'", "''");
 
+        // Text a user typed is only ever text (Jeff, 26 December 2026). The rule and its reasons are
+        // written above catalog_filter in burn_severity.py, which builds the same filter: typed text
+        // always stands between quotation marks with its own doubled, and %, _ and \ in a fire name are
+        // never sent as typed (the catalog reads them as signs of its own). Each goes as "any one
+        // character" and the fires that come back are checked here against the typed text.
+        private const string PatternSigns = "%_\\";
+
+        internal static string[] NameWords(string name) =>
+            (name ?? "").Split(';').Select(w => w.Trim()).Where(w => w.Length > 0).ToArray();
+
+        /// <summary>True when a typed name holds a character the catalog would read as a sign of its own.</summary>
+        internal static bool NameCheckedHere(string name) =>
+            NameWords(name).Any(w => w.Any(c => PatternSigns.IndexOf(c) >= 0));
+
+        /// <summary>True when the fire's name holds one of the typed names as typed, capitals and small
+        /// letters alike.</summary>
+        internal static bool NameMatches(string fireName, string name)
+        {
+            string[] words = NameWords(name);
+            return words.Length == 0
+                || words.Any(w => (fireName ?? "").IndexOf(w, StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+
+        private static string PatternText(string word)
+        {
+            if (word.Any(c => PatternSigns.IndexOf(c) >= 0)
+                && word.Count(c => PatternSigns.IndexOf(c) < 0 && !char.IsWhiteSpace(c)) < 2)
+            {
+                // "any one character" with nothing beside it would ask the catalog for every fire it has
+                throw new InvalidOperationException("The fire name \"" + word + "\" cannot be searched for. In a fire name "
+                    + "the characters %, _ and \\ are searched for as themselves and are not wildcards, and a name that "
+                    + "holds one of them needs at least two other characters. Leave the fire name empty to list the "
+                    + "fires of any name.");
+            }
+            return Quote(new string(word.Select(c => PatternSigns.IndexOf(c) >= 0 ? '_' : c).ToArray()));
+        }
+
         /// <summary>The catalog's filter for a search (the same one the geoprocessing tool builds).</summary>
         internal static string Filter(string program, string name, int? yearFrom, int? yearTo,
             (double West, double South, double East, double North)? box)
         {
             CultureInfo inv = CultureInfo.InvariantCulture;
             var parts = new List<string> { "map_prog='" + Quote(program) + "'" };
-            string[] words = (name ?? "").Split(';').Select(w => w.Trim()).Where(w => w.Length > 0).ToArray();
+            string[] words = NameWords(name);
             if (words.Length > 0)
             {
-                parts.Add("(" + string.Join(" OR ", words.Select(w => "incid_name ILIKE '%" + Quote(w) + "%'")) + ")");
+                parts.Add("(" + string.Join(" OR ", words.Select(w => "incid_name ILIKE '%" + PatternText(w) + "%'")) + ")");
             }
             if (yearFrom.HasValue)
             {
@@ -109,6 +146,7 @@ namespace WildlifeTools.OnlineData.BurnSeverity
         {
             var fires = new List<BurnFire>();
             string cql = Uri.EscapeDataString(Filter(program, name, yearFrom, yearTo, box));
+            bool checkedHere = NameCheckedHere(name);    // the catalog read part of the name as "any one character"
             const int Page = 500;
             for (int start = 0; start < Most; start += Page)
             {
@@ -153,6 +191,10 @@ namespace WildlifeTools.OnlineData.BurnSeverity
                             Lat = Num(p, "burnbndlat", double.NaN),
                             Lon = Num(p, "burnbndlon", double.NaN),
                         };
+                        if (checkedHere && !NameMatches(fire.Name, name))
+                        {
+                            continue;
+                        }
                         double mapId = Num(p, "map_id", -1);
                         fire.MapId = mapId >= 0 && mapId < 1e15 ? (long)mapId : -1;
                         if (fire.IgnitionDate.Length >= 4 && int.TryParse(fire.IgnitionDate.Substring(0, 4), out int y))

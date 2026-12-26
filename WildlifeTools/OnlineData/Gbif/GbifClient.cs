@@ -708,6 +708,20 @@ namespace WildlifeTools.OnlineData.Gbif
             req.Headers.Authorization = new AuthenticationHeaderValue("Basic", token);
         }
 
+        /// <summary>True when a server's own words repeat the password (as typed or URL-encoded) or the
+        /// header that carries the sign-in.</summary>
+        private bool HoldsSignIn(string text)
+        {
+            if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(_password))
+            {
+                return false;
+            }
+            string token = Convert.ToBase64String(Encoding.UTF8.GetBytes(_user + ":" + _password));
+            return text.Contains(_password, StringComparison.Ordinal)
+                || text.Contains(Uri.EscapeDataString(_password), StringComparison.Ordinal)
+                || text.Contains(token, StringComparison.Ordinal);
+        }
+
         private async Task<JsonDocument> GetJsonAsync(string url, bool auth, CancellationToken ct)
         {
             using (var req = new HttpRequestMessage(HttpMethod.Get, url))
@@ -740,7 +754,9 @@ namespace WildlifeTools.OnlineData.Gbif
                 string text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 if (!resp.IsSuccessStatusCode)
                 {
-                    throw new GbifException(resp.StatusCode, Explain(resp.StatusCode, text));
+                    // GBIF's own words are not shown when they repeat the sign-in (the rule of the engine's
+                    // holds_sign_in): a message is kept by the window and can be copied from it
+                    throw new GbifException(resp.StatusCode, Explain(resp.StatusCode, HoldsSignIn(text) ? "" : text));
                 }
                 try
                 {

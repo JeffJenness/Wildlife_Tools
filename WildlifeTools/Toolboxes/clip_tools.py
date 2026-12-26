@@ -210,6 +210,51 @@ def project_geometry(geom, out_sr, extent=None):
     return geom.projectAs(out_sr, tfm) if tfm else geom.projectAs(out_sr)
 
 
+SIDE_M = 2000.0     # the longest piece of a straight side, in meters on the ground, of a shape about to be projected
+
+
+def with_side_vertices(geom):
+    """A polygon or polyline with vertices added along its long straight sides, for a shape that is about to
+    be projected and whose BOUNDARY then decides something (which cells a zone or a mask holds).
+
+    A side that is straight in one coordinate system is a curve in another, and its two ends alone put its
+    middle in the wrong place: the south side of a rectangle of one degree at 45 degrees north, projected to
+    UTM, lies 122 m off in the middle (measured in geometry_union_test.py, 26 December 2026). The five
+    online engines were given this on 25 December (tracker entry 27); the tools that lay zones and masks
+    over a raster had only the two ends. Pieces of SIDE_M or less keep a side within a meter up to 80
+    degrees of latitude.
+
+    Left as it is: a shape no wider than SIDE_M (no side can be longer, and the common case of many small
+    zones costs nothing), a shape with true curves (the caller's own step, a raster cell, is far finer than
+    this one, and wildlife_geom.densify_curves at this step would coarsen the curve), a point, an extent,
+    and a shape in a coordinate system that is neither geographic nor projected."""
+    try:
+        if getattr(geom, "type", "") not in ("polygon", "polyline") or getattr(geom, "hasCurves", False):
+            return geom
+        sr = geom.spatialReference
+        kind = getattr(sr, "type", "") if sr is not None else ""
+        if kind == "Geographic":
+            step = SIDE_M / 111320.0
+        elif kind == "Projected" and float(sr.metersPerUnit or 0) > 0:
+            step = SIDE_M / float(sr.metersPerUnit)
+        else:
+            return geom
+        ext = geom.extent
+        if max(ext.width, ext.height) <= step:
+            return geom
+        import wildlife_geom as _wg
+        return _wg.densify_curves(geom, step)
+    except Exception:                                            # noqa: BLE001
+        return geom
+
+
+def project_shape(geom, out_sr, extent=None):
+    """``project_geometry`` for a zone, a mask or a study area that is laid over a raster: vertices are added
+    along its long straight sides first (``with_side_vertices``). NOT for a shape that is written to an
+    output: there the added vertices would show."""
+    return project_geometry(with_side_vertices(geom), out_sr, extent)
+
+
 def _out_name(base, workspace, is_folder, raster, prefix="", suffix=""):
     """(target_path, safe_name) for one output, honoring the workspace
     kind (the standing folder-format rule: shapefiles and GeoTIFFs in a

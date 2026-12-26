@@ -2492,6 +2492,42 @@ def read_features(layer, id_field=None, lattice=None, cautions=None):
     return features, kind, words
 
 
+def dbf_text_length(length, values):
+    """The length for a text column of a dBASE table that copies ``values``: wide enough for the BYTES of the
+    longest of them, and 254 at most.
+
+    A dBASE table (and a shapefile) holds text as UTF-8 and counts a column's length in bytes. ArcGIS tests a
+    value by its characters, and then cuts it to the bytes without a word, also through the middle of a
+    character. MEASURED in ArcGIS Pro 3.7 on 26 December 2026: a column of length 10 refused eleven plain
+    letters ("Field length exceeded"), took six letters e-acute (12 bytes) and gave back five, and took five
+    emoji and gave back one and a broken half. A column as long as the user's field is in characters
+    therefore lost the end of an ID that holds accented letters, and nothing said so (tracker entry 92).
+    Summarize PRISM Data, Summarize ERA5 Data and Summarize Weather Station Data size the copy of the user's
+    field with this."""
+    need = max([len(str(v).encode("utf-8", "surrogatepass")) for v in values if v is not None] or [1])
+    return min(254, max(int(length or 1), need))
+
+
+def id_value(ident):
+    """A value of the features' naming field as it is copied into the table. A date-time loses any fraction of
+    a second: a date field rounds a fraction to the nearest second, so 23:59:59.6 was written as the next
+    day's 00:00:00 (tracker entry 110, as Movebank Animal Tracks). Anything else is returned as it is."""
+    if isinstance(ident, datetime.datetime) and ident.microsecond:
+        return ident.replace(microsecond=0)
+    return ident
+
+
+def dbf_text(text, length):
+    """``text`` made to fit a dBASE text column of ``length`` bytes, never cut through a character."""
+    if text is None:
+        return None
+    if text.isascii():
+        return text[:length]
+    if len(text.encode("utf-8", "surrogatepass")) <= length:
+        return text
+    return G.cut_utf8(text, length)
+
+
 def _id_plan(layer, id_field, out_table, dbf):
     """(name, type, length, alias) of the column that copies the user's field. The field may be given as
     the layer has it or, for a layer with a join, by its plain name (mahalanobis.field_of); the column takes
@@ -2653,7 +2689,10 @@ def write_table(result, features, out_table, layout=L_LONG, layer=None, id_field
     result["id_alias"] = (fields[1][2] or None) if idp else None
     result["id_renamed"] = (planned[1], fields[1][0]) if idp and planned[1] != fields[1][0] else None
     as_text = bool(idp) and idp[1] == "TEXT"
-    cut = int(idp[2]) if (as_text and dbf and idp[2]) else None
+    cut = None
+    if as_text and dbf and idp[2]:
+        # a dBASE column is sized for the BYTES of the values it copies (dbf_text_length)
+        cut = fields[1][3] = dbf_text_length(idp[2], [f.ident for f in features])
     def long_number(v):
         return isinstance(v, int) and not isinstance(v, bool) and abs(v) > 2147483647
 
@@ -2698,11 +2737,11 @@ def write_table(result, features, out_table, layout=L_LONG, layer=None, id_field
             for i, feat in enumerate(features):
                 if cancelled is not None and i % 200 == 0 and cancelled():
                     raise Cancelled()
-                ident = feat.ident
+                ident = id_value(feat.ident)
                 if as_text and ident is not None and not isinstance(ident, str):
                     ident = str(ident)
-                if cut and ident is not None and len(ident) > cut:
-                    ident = ident[:cut]
+                if cut and ident is not None:
+                    ident = dbf_text(ident, cut)
                 head = [feat.oid] + ([ident] if idp else [])
                 for body in make(i):
                     row = head + body
@@ -3012,10 +3051,7 @@ def stamp_metadata(table, result, source, kind, layer_words, settings, messages=
         md.summary = summary
         md.description = description
         md.credits = source.citation or "PRISM Group, Oregon State University, " + C.SITE
-        md.accessConstraints = "<p>" + G.html_text(
-            "PRISM's terms of use say its data may be freely reproduced and distributed, and ask that any "
-            "description of their use state PRISM's name, its web address and the date of access. ") \
-            + G.html_link(C.TERMS) + "</p>"
+        md.accessConstraints = "<p>" + G.html_text(C.TERMS_WORDS) + G.html_link(C.TERMS) + "</p>"
         md.save()
     except Exception as e:                                       # noqa: BLE001
         if messages is not None:
@@ -3120,9 +3156,12 @@ def _run(in_features, prism_data, out_table, id_field=None, variables=None, date
         if source.kind == "catalog":
             cat = source.catalog
             if cat.repeats:
+                # (the last sentence since 26 December 2026: two copies that are alike in those three ways,
+                # in two subfolders, were chosen between with nothing said of how; tracker entry 126)
                 say("{} grid(s) were found more than once. A file under PRISM's newer names was used before one "
                     "under the older names, a stable grid before a provisional one, and a loose file before "
-                    "one in a zip file.".format(n0(cat.repeats)))
+                    "one in a zip file. Of two copies alike in those ways, the one found first was used: the "
+                    "tool does not compare what they hold.".format(n0(cat.repeats)))
             if cat.strange:
                 say("{} raster(s), or file(s) whose names begin with prism, do not carry a name PRISM gives "
                     "the grids this tool reads, and were left alone.".format(n0(cat.strange)))

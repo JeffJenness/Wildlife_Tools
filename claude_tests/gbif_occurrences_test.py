@@ -483,7 +483,10 @@ web.forget()
 web.fail("/v1/gone", "refuse")
 e = error_of(lambda: G._json(web.url + "v1/gone"))
 check("a connection that is dropped: a failure to reach GBIF or to get its answer, not a crash",
-      isinstance(e, G.GbifError) and ("could not be reached" in str(e) or "did not answer in time" in str(e)), repr(e))
+      isinstance(e, G.GbifError) and ("could not be reached" in str(e)
+                                      or "broke off the connection or its answer" in str(e)), repr(e))
+check("a connection that is dropped is not said to be an answer that came too late (tracker entry 53)",
+      "did not answer in time" not in str(e), repr(e))
 web.forget()
 web.answer("/v1/post", status=503, body="busy")
 e = error_of(lambda: G._json(web.url + "v1/post", data=b"{}"))

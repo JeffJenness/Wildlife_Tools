@@ -184,7 +184,8 @@ FIELDS = [
      "StillImage when the record carries a photograph."),
     ("photoURL", "First photograph", "T", IMAGE_URL_LENGTH, "photoURL", None,
      "Web address of the record's first photograph (empty when the record has none, and for a download in "
-     "GBIF's Simple format, which does not carry it). The photograph has its own license and credit, shown on "
+     "GBIF's Simple format, which does not carry it; empty too in a download whose table of photographs is "
+     "larger than 200 MB, which the run then says). The photograph has its own license and credit, shown on "
      "the record's page on GBIF.org."),
     ("recordURL", "Record on GBIF.org", "T", 60, None, None,
      "Web address of the record's page on GBIF.org."),
@@ -215,6 +216,16 @@ class Cancelled(Exception):
 # than this, and asked nothing more in the run when it is longer (Jeff, 25 December 2026: a tool must not go
 # on asking a server that has said no).
 LONGEST_PAUSE = 300.0                 # seconds
+
+
+def silence_words(who, error):
+    """The message for a request that got no whole answer. Only a time-out is "did not answer in time"; a
+    connection that was reset, or an answer that broke off, is said as that. Until 2026-12-26 every such
+    failure opened with "did not answer in time", and the cause in brackets ("Connection reset by peer",
+    "IncompleteRead") contradicted it (tracker entry 53). Shared by GBIF, iNaturalist, Movebank and ERA5."""
+    timed = isinstance(error, TimeoutError) or "timed out" in str(error).lower()
+    return "{} {} ({}). Try again.".format(
+        who, "did not answer in time" if timed else "broke off the connection or its answer", error)
 
 
 def retry_after(headers, now=None):
@@ -387,6 +398,21 @@ class _OwnServerOnly(urllib.request.HTTPRedirectHandler):
 _SIGNED = urllib.request.build_opener(_OwnServerOnly)
 
 
+def holds_sign_in(text, account):
+    """True when ``text``, a server's own words, repeats the password of ``account`` (as typed or
+    URL-encoded) or the header that carries the sign-in. Such words are not shown: a message goes into the
+    geoprocessing history and into the error report that asks to be e-mailed. No answer of GBIF's or of
+    Movebank's was seen to do so (the pass of the unchecked lines, 26 December 2026)."""
+    if not text or not account:
+        return False
+    user, password = str(account[0]), str(account[1])
+    if not password:
+        return False
+    token = base64.b64encode("{}:{}".format(user, password).encode("utf-8")).decode("ascii")
+    forms = (password, urllib.parse.quote(password, safe=""), urllib.parse.quote_plus(password), token)
+    return any(f in text for f in forms)
+
+
 def _open(url, data=None, auth=None, accept="application/json", method=None, timeout=100):
     headers = {"User-Agent": USER_AGENT, "Accept": accept}
     if data is not None:
@@ -404,12 +430,14 @@ def _open(url, data=None, auth=None, accept="application/json", method=None, tim
             body = e.read().decode("utf-8", "replace")
         except Exception:                                        # noqa: BLE001
             body = ""
+        if holds_sign_in(body, auth):
+            body = ""                                            # GBIF's words are not shown when they repeat it
         raise GbifError(explain(e.code, body), e.code, retry_after(getattr(e, "headers", None)))
     except urllib.error.URLError as e:
         raise GbifError("GBIF could not be reached ({}). Check the internet connection.".format(
             getattr(e, "reason", e)))
     except (TimeoutError, OSError) as e:
-        raise GbifError("GBIF did not answer in time ({}). Try again.".format(e))
+        raise GbifError(silence_words("GBIF", e))
 
 
 def promised_length(resp):
@@ -465,7 +493,7 @@ def _text(url, data=None, auth=None, accept="application/json", method=None, tri
             if attempt + 1 < tries:
                 time.sleep(2 + 3 * attempt)
         except (TimeoutError, OSError, http.client.HTTPException) as e:   # the last: an answer cut short
-            last = GbifError("GBIF did not answer in time ({}). Try again.".format(e))
+            last = GbifError(silence_words("GBIF", e))
             if attempt + 1 < tries:
                 time.sleep(2 + 3 * attempt)
     raise last
@@ -506,6 +534,28 @@ def _num(v):
     """Six decimals of a degree (about 0.1 m), without trailing zeros."""
     s = "{:.6f}".format(round(float(v), 6)).rstrip("0").rstrip(".")
     return s if s not in ("", "-") else "0"
+
+
+def rectangle_words(polygons):
+    """The words for a rectangle given as the study area, with its numbers, made from the polygons that the
+    rectangle became (``study_area_polygons``): "a rectangle (longitude -112.5 to -111, latitude 34.5 to
+    35.5)". A rectangle given in a projected coordinate system has sides that lean, and is "inside" its
+    numbers; one that lies on both sides of 180 degrees gives the numbers of each part. The metadata said "a
+    rectangle" and nothing more, and the numbers were only in a message of the run (tracker entry 104, as
+    iNaturalist Observations). GBIF Species Occurrences and the burn severity tools use this."""
+    parts, tilted = [], False
+    for poly in polygons or []:
+        ring = poly[0]
+        xs, ys = [p[0] for p in ring], [p[1] for p in ring]
+        w, s, e, n = min(xs), min(ys), max(xs), max(ys)
+        around = (e - w) * (n - s)
+        if around > 0 and abs(signed_area(ring)) < around * (1.0 - 1e-6):
+            tilted = True
+        parts.append("longitude {} to {}, latitude {} to {}".format(_num(w), _num(e), _num(s), _num(n)))
+    if not parts:
+        return "a rectangle"
+    return "a rectangle{} ({}{})".format(" in a projected coordinate system" if tilted else "",
+                                         "inside " if tilted else "", "; and ".join(parts))
 
 
 def close_ring(ring):
@@ -789,6 +839,31 @@ class PolygonIndex(object):
 #  names
 # ---------------------------------------------------------------------------
 _KEY_TAIL = re.compile(r"[\(\[]\s*(\d+)\s*[\)\]]\s*$")
+
+
+_DATASET_KEY = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def source_keys(given):
+    """The GBIF dataset keys of the sources to leave out, as GBIF writes them (small letters). A key is
+    compared by GBIF letter for letter, so one typed in capitals, or a title given in place of a key, left
+    nothing out while the run said the source was left out (the pass of 26 December 2026). Text that is no
+    dataset key stops the tool."""
+    keys, bad = [], []
+    for s in given or []:
+        k = str(s).strip().strip("{}").lower()
+        if _DATASET_KEY.match(k):
+            if k not in keys:
+                keys.append(k)
+        else:
+            bad.append(str(s).strip())
+    if bad:
+        raise GbifError("A source to leave out is given by its GBIF dataset key, which looks like "
+                        "50c9509d-22c7-4a22-a47d-8c48425ef4a7 (the last part of the address of the source's "
+                        "page at GBIF.org). {} not such a key: {}. Separate several keys with "
+                        "semicolons.".format("This is" if len(bad) == 1 else "These are",
+                                             "; ".join(b[:60] for b in bad[:6])))
+    return keys
 
 
 def split_list(text):
@@ -1117,7 +1192,10 @@ def study_area_polygons(layer=None, extent=None):
             sr = g.spatialReference
             if sr is None or getattr(sr, "name", "") in ("", "Unknown"):
                 e = g.extent
-                if not (-180 <= e.XMin and e.XMax <= 180 and -90 <= e.YMin and e.YMax <= 90):
+                # (a millionth of a degree to spare: a layer that ends exactly at 180 or 90 is stored as
+                # 180.0000000000001, which is still degrees; tracker entry 59)
+                if not (-180 - 1e-6 <= e.XMin and e.XMax <= 180 + 1e-6
+                        and -90 - 1e-6 <= e.YMin and e.YMax <= 90 + 1e-6):
                     raise GbifError(
                         "The study area layer has no coordinate system, and its coordinates are not degrees "
                         "of longitude and latitude. Give the layer its coordinate system (the Define "
@@ -1528,6 +1606,19 @@ def cut_utf16(text, length):
             break
         out.append(ch)
         units += u
+    return "".join(out)
+
+
+def cut_utf8(text, length):
+    """``text`` cut to at most ``length`` BYTES of UTF-8, never through the middle of a character: what fits
+    a text column of a dBASE table or a shapefile (see prism_summary.dbf_text_length)."""
+    out, used = [], 0
+    for ch in text:
+        b = len(ch.encode("utf-8", "surrogatepass"))
+        if used + b > length:
+            break
+        out.append(ch)
+        used += b
     return "".join(out)
 
 
@@ -1972,9 +2063,14 @@ def fetch_download_file(d, zip_path, step, cancelled, say=None):
         finally:
             resp.close()
         if cut is None:
-            if os.path.exists(zip_path):
-                os.remove(zip_path)
-            os.replace(tmp, zip_path)
+            # one step: the kept file was removed first, and when a program had it open the run ended in
+            # the unexpected-error report with the new file still under its .part name (tracker entry 101)
+            try:
+                os.replace(tmp, zip_path)
+            except OSError as e:
+                drop()
+                raise GbifError("The download's file could not be put in place as {} ({}). Another program may "
+                                "have that file open: close it and run the tool again.".format(zip_path, e))
             return
         drop()
     raise GbifError(
@@ -2338,6 +2434,8 @@ def _run(out_fc, method=METHOD_FETCH, taxa=None, study_area=None, extent=None, c
     flt.include_no_coordinates = bool(include_no_coordinates)
     polygons = study_area_polygons(study_area, extent)
     flt.polygons = polygons
+    if extent is not None and polygons and area_words == "a rectangle":
+        area_words = rectangle_words(polygons)
     if extent is not None and wide_rectangle_words(extent):
         warn(wide_rectangle_words(extent))
     if polygons:
@@ -2374,8 +2472,8 @@ def _run(out_fc, method=METHOD_FETCH, taxa=None, study_area=None, extent=None, c
         if float(max_uncertainty_m) <= 0:
             raise GbifError("The coordinate uncertainty must be a number of meters greater than zero, or empty.")
         flt.max_uncertainty_m = float(max_uncertainty_m)
-    flt.excluded_dataset_keys = split_list(excluded_sources) if isinstance(excluded_sources, str) \
-        else [s for s in (excluded_sources or []) if s]
+    flt.excluded_dataset_keys = source_keys(split_list(excluded_sources) if isinstance(excluded_sources, str)
+                                            else [s for s in (excluded_sources or []) if s])
     if not flt.taxon_keys and not flt.polygons and not flt.country:
         raise GbifError("Choose at least one species or group, a study area, or a country. With none "
                         "of them, the request is every record GBIF holds.")
@@ -2402,6 +2500,16 @@ def _run(out_fc, method=METHOD_FETCH, taxa=None, study_area=None, extent=None, c
         report_written(out_fc, r, say)
         if older_words(r):
             warn(older_words(r))
+        # The names of the sources come from a second request for each source. One that failed left the
+        # datasetName field of that source's records empty, and the list below said "(name not given)", with
+        # no word of why (tracker entry 111).
+        nameless = [k for k in r.by_dataset if not r.dataset_names.get(k)]
+        if nameless:
+            warn("GBIF did not give the name of {} of the {} sources of these records when the tool asked for "
+                 "it, so the datasetName field is empty in {} of the records. The datasetKey field still "
+                 "identifies each source: its page is https://www.gbif.org/dataset/ followed by the key. Run "
+                 "the tool again later to have the names.".format(
+                     n0(len(nameless)), n0(len(r.by_dataset)), n0(sum(r.by_dataset[k] for k in nameless))))
         if flt.excluded_dataset_keys:
             say("Sources left out at your request (GBIF dataset keys): {}.".format(
                 "; ".join(flt.excluded_dataset_keys)))

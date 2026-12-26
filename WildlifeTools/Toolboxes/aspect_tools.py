@@ -1892,7 +1892,7 @@ def _finish_reclass(key, tmp, flat_nodata, out_path, in_raster, is_math, message
         # Grid-native delivery: no environment (Output Coordinate System,
         # Extent, Snap Raster, Cell Size, Mask) may re-project, crop or
         # resample the finished raster (same rule as the trig outputs).
-        with _mh.neutral_grid_env():
+        with _mh.raster_copy_env():
             arcpy.management.CopyRaster(tmp, out_path,
                                         pixel_type="32_BIT_SIGNED")
     except Exception as e:
@@ -2802,7 +2802,7 @@ class _ProjectingCursor(object):
                 if g is None or not hasattr(g, "spatialReference"):
                     continue
                 if not self._same:
-                    g = _ct.project_geometry(g, self._rsr)
+                    g = _ct.project_shape(g, self._rsr)          # (a zone's long sides: tracker entry 27)
                 if xy:
                     c = g.centroid if g.type != "point" else g.firstPoint
                     out[i] = (c.X, c.Y) if c is not None else None

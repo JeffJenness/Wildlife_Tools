@@ -49,6 +49,7 @@ import re
 import shutil
 import tarfile
 import zipfile
+import zlib
 
 import burn_severity as B
 import gbif_occurrences as G
@@ -132,6 +133,13 @@ SUMMARY_PLACE = ("Put the summary table in a file geodatabase, or give it a name
                  "(comma-separated text).")
 
 
+def _damaged_words(src, member, error):
+    return ("The zip file {} is damaged{} ({}). Nothing was loaded. Download the bundle again from the link in "
+            "the Burn Severity Portal's email, and run the tool on the new file.".format(
+                src, "" if not member else ": {} could not be unpacked from it".format(member),
+                " ".join(str(error).split())[:200]))
+
+
 def unpack(source, home):
     """The folder that holds a bundle's files: the folder itself, or a
     zip unpacked beside the output (never above it: entries with .. or a
@@ -145,7 +153,11 @@ def unpack(source, home):
         raise BundleError("{} is not a zip file. Give the zip file that the Burn Severity Portal's email "
                           "links to, or the folder it was unzipped into.".format(src))
     base = os.path.join(home, FOLDER, os.path.splitext(os.path.basename(src))[0])
-    with zipfile.ZipFile(src) as z:
+    try:
+        opened = zipfile.ZipFile(src)
+    except (zipfile.BadZipFile, EOFError) as e:
+        raise BundleError(_damaged_words(src, None, e))
+    with opened as z:
         # Two bundles saved under one file name must not share a folder: a folder that holds bundle files
         # this zip does not hold is another bundle's, and this one is unpacked beside it. (Before
         # 2026-12-25 the files of both were mixed, and a fire of the earlier bundle was loaded again.)
@@ -170,12 +182,22 @@ def unpack(source, home):
             if (os.path.isfile(target) and os.path.getsize(target) == info.file_size
                     and _crc_of(target) == info.CRC):
                 continue
-            with z.open(info) as srcf, open(target, "wb") as dst:
-                while True:
-                    chunk = srcf.read(1 << 20)
-                    if not chunk:
-                        break
-                    dst.write(chunk)
+            # Python tests each file against the zip's own checksum as it is read to its end. A zip that is
+            # damaged, or was cut short on its way from the portal, stopped the tool with a traceback and left
+            # half a file under the file's name (the pass of 26 December 2026: tracker entry 55).
+            try:
+                with z.open(info) as srcf, open(target, "wb") as dst:
+                    while True:
+                        chunk = srcf.read(1 << 20)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+            except (zipfile.BadZipFile, zlib.error, EOFError) as e:
+                try:
+                    os.remove(target)
+                except OSError:
+                    pass
+                raise BundleError(_damaged_words(src, info.filename, e))
     return folder, True
 
 
@@ -596,6 +618,35 @@ def find_unread(folder, fires):
     return sorted(out)
 
 
+def find_passed_over(folder, fires):
+    """The rasters and shapefiles in the folders this tool READS that it did not take: a file whose name is in
+    none of the bundle forms, or a second shapefile beside the perimeter. ``find_unread`` names only the
+    folders with nothing the tool reads, so such a file was left out without a word (the pass of 26 December
+    2026). A fire's second copy is not listed here: the run names it itself. Paths relative to the bundle."""
+    def norm(p):
+        return os.path.normcase(os.path.abspath(p))
+
+    taken, read, other_copy = set(), set(), set()
+    for d in fires.values():
+        for p in [d.get("perimeter")] + list(d["rasters"].values()):
+            if p:
+                taken.add(norm(p))
+                read.add(norm(os.path.dirname(p)))
+        for p in d.get("dirs") or ():
+            read.add(norm(p))
+        for p in (d.get("twice") or (None, ()))[1]:
+            other_copy.add(norm(p))
+    out = []
+    for base, _dirs, files in os.walk(folder):
+        if norm(base) not in read or norm(base) in other_copy:
+            continue
+        for f in files:
+            if (os.path.splitext(f)[1].lower() in (".tif", ".tiff", ".img", ".shp")
+                    and norm(os.path.join(base, f)) not in taken):
+                out.append(os.path.relpath(os.path.join(base, f), folder))
+    return sorted(out)
+
+
 def describe_raster(path):
     """(kind, classes or None, long name, cell area in square meters,
     values array, nodata) of a bundle raster."""
@@ -885,6 +936,17 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
                  key[0], key[1], " (map ID {})".format(key[2]) if key[2] else "",
                  "twice" if len(others) == 1 else "{} times".format(len(others) + 1),
                  os.path.relpath(kept, folder), "; ".join(os.path.relpath(o, folder) for o in others)))
+    passed = find_passed_over(folder, fires)
+    if passed:
+        # (two causes, and the warning names both: a file of BAER's older form that cannot be opened is passed
+        # over in find_older without a word of its own)
+        warn("{} beside the files that were read {} NOT LOADED: {}{}. A file is passed over when its name is in "
+             "none of the forms this tool knows, or when it cannot be opened. Add {} to a map yourself from "
+             "{}.".format(
+                 "1 raster or shapefile" if len(passed) == 1 else "{} rasters or shapefiles".format(n0(len(passed))),
+                 "was" if len(passed) == 1 else "were",
+                 "; ".join(passed[:12]), " and {} more".format(n0(len(passed) - 12)) if len(passed) > 12 else "",
+                 "it" if len(passed) == 1 else "them", folder))
     if dated:
         # (Jeff's run of 26 December 2026: a RAVG bundle of this kind was taken for BAER's older form)
         say("{} came with files named in an earlier way, by the fire's ID and the dates of its two satellite "
@@ -955,6 +1017,7 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
     def facts_of(key):
         """(attributes, shape, name, year) of one fire of the bundle."""
         program, event, _map_id = key
+        import wildlife_geom as _wg
         d = fires[key]
         attrs = {}
         shape = None
@@ -963,7 +1026,7 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
             with arcpy.da.SearchCursor(d["perimeter"], ["SHAPE@"] + [n for n in names if n.upper() not in ("FID", "SHAPE")]) as cur:
                 for row in cur:
                     part = row[0]
-                    shape = part if shape is None else shape.union(part)
+                    shape = part if shape is None else _wg.union(shape, part)
                     attrs = dict(zip([n.upper() for n in names if n.upper() not in ("FID", "SHAPE")], row[1:]))
             for n in empty_numbers(d["perimeter"]):
                 if n in attrs:
@@ -988,6 +1051,7 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
             (key[0], str(key[1]).upper()))
     shared = set(k for ks in by_name.values() if len(ks) > 1 for k in ks)
     named_with_id = []
+    still_open = []              # rasters of an earlier run, in a folder, that a program holds open
     had = set()                       # (program, fire ID, product) already written in this run
     for key in sorted(fires):
         program, event, map_id = key
@@ -1016,6 +1080,11 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
             final = os.path.join(ws, name if in_gdb else name + ".tif")
             if why:
                 named_with_id.append((os.path.basename(final), why))
+            if not in_gdb and os.path.isfile(final) and B.held_open(final):
+                # The earlier run's raster stays exactly as it was, and the run goes on with the others,
+                # as the fire tools do. Until 2026-12-26 the run stopped here, after three tries.
+                still_open.append(os.path.basename(final))
+                continue
             # (a raster of that name from an earlier run OF THE SAME FIRE is replaced by copy_raster_in, once the
             # scratch copy is whole, and not before: a bundle file that cannot be read then leaves the earlier
             # one alone. A raster of that name that is another fire's is never replaced: see above.)
@@ -1110,6 +1179,19 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
     id_words = B.named_with_id_words(named_with_id, programs[0] if len(programs) == 1 else "program")
     if id_words:
         say(id_words)
+    if still_open:
+        warn("{} of an earlier run could not be replaced, most likely because {} open in ArcGIS Pro or in "
+             "another program: {}{}. {} left exactly as {}, and {} not in this run's summary. To replace {}, "
+             "remove {} from the map (or close the other program) and run the tool again.".format(
+                 "1 raster" if len(still_open) == 1 else "{} rasters".format(n0(len(still_open))),
+                 "it is" if len(still_open) == 1 else "they are",
+                 "; ".join(still_open[:12]),
+                 " and {} more".format(n0(len(still_open) - 12)) if len(still_open) > 12 else "",
+                 "It was" if len(still_open) == 1 else "They were",
+                 "it was" if len(still_open) == 1 else "they were",
+                 "is" if len(still_open) == 1 else "are",
+                 "it" if len(still_open) == 1 else "them",
+                 "it" if len(still_open) == 1 else "them"))
     if unnamed:
         warn("{} classified {} of a kind this tool does not know, so {} attribute table has values without "
              "names: {}.".format(n0(len(unnamed)), "raster is" if len(unnamed) == 1 else "rasters are",
@@ -1188,10 +1270,12 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
         try:
             arcpy.management.AddFields(build, [[nm, kind, alias, length if kind == "TEXT" else None]
                                                for nm, alias, kind, length, _d in SUMMARY_FIELDS])
+            cut_paths = 0
             with arcpy.da.InsertCursor(build, [f[0] for f in SUMMARY_FIELDS]) as cur:
                 for row in rows:
                     row = list(row)
-                    row[-1] = G.fit_text(str(row[-1]), 255)[0]
+                    row[-1], was_cut = G.fit_text(str(row[-1]), 255)
+                    cut_paths += 1 if was_cut else 0
                     cur.insertRow(row)
         except Exception:
             target.discard()
@@ -1207,6 +1291,12 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
                                               out_summary))
         if _mh.index_sentence(indexed):
             say(_mh.index_sentence(indexed))
+        if cut_paths:
+            # (cut without a word until 2026-12-26)
+            warn("{} of the summary {} a raster path longer than the 255 characters its \"raster\" column holds, "
+                 "and the path was cut there. The rasters themselves are whole.".format(
+                     "1 row" if cut_paths == 1 else "{} rows".format(n0(cut_paths)),
+                     "has" if cut_paths == 1 else "have"))
         try:
             md = arcpy.metadata.Metadata(out_summary)
             md.title = t_name
