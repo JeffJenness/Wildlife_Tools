@@ -1330,27 +1330,52 @@ class FakeMap:
     file itself is read by ArcGIS (arcpy.mp.LayerFile), so the file this tool writes is one ArcGIS takes.
     (The engine was also run against ArcGIS itself, on maps made for it in a copy of a project, on
     27 December 2026.)"""
-    def __init__(self, layers, refuse_insert=False):
+    def __init__(self, layers, refuse_insert=False, takes="all", late=0, refuse_remove=False):
+        # takes: "all"; "nothing" (the layer file is taken without an error and nothing is put in); or the
+        # name of a group whose rasters are not put in. late: the layers are there only at that listing
+        # after the file was taken.
         self.layers, self.calls, self.refuse_insert = list(layers), [], refuse_insert
+        self.takes, self.late, self.pending, self.refuse_remove, self.name = takes, late, [], refuse_remove, "stand-in"
 
     def listLayers(self):
+        if self.pending:
+            self.late -= 1
+            if self.late <= 0:
+                for reference, new in self.pending:
+                    at = self.layers.index(reference) if reference in self.layers else 0
+                    self.layers[at:at] = new
+                self.pending = []
         return list(self.layers)
 
-    def _put(self, at, layer_file, how):
-        new = [FakeLayer(x.longName.split("\\")[-1], group=x.isGroupLayer,
-                         parent="\\".join(x.longName.split("\\")[:-1])) for x in layer_file.listLayers()]
-        self.layers[at:at] = new
+    def _put(self, reference, layer_file, how):
+        sources = dict((x.name, x._source) for x in self.layers if x._source and "\\" not in x.longName)
+        new = []
+        for x in layer_file.listLayers():
+            name = x.longName.split("\\")[-1]
+            new.append(FakeLayer(name, None if x.isGroupLayer else sources.get(name), group=x.isGroupLayer,
+                                 parent="\\".join(x.longName.split("\\")[:-1])))
+        if self.takes == "nothing":
+            new = []
+        elif self.takes != "all":
+            new = [x for x in new if ("\\" + self.takes + "\\") not in ("\\" + x.longName)]
         self.calls.append((how, [x.longName for x in new]))
+        if self.late > 0:
+            self.pending.append((reference, new))
+        else:
+            at = self.layers.index(reference) if reference is not None else 0
+            self.layers[at:at] = new
 
     def insertLayer(self, reference, layer_file, position="BEFORE"):
         if self.refuse_insert:
             raise RuntimeError("insertLayer refused")
-        self._put(self.layers.index(reference), layer_file, "insert " + position)
+        self._put(reference, layer_file, "insert " + position)
 
     def addLayer(self, layer_file, position="AUTO_ARRANGE"):
-        self._put(0, layer_file, "add " + position)
+        self._put(None, layer_file, "add " + position)
 
     def removeLayer(self, lyr):
+        if self.refuse_remove:
+            raise RuntimeError("removeLayer refused")
         self.layers.remove(lyr)
         self.calls.append(("remove", lyr.name))
 
@@ -1467,6 +1492,16 @@ check("the layer file: with no raster of the plan in the map there is no documen
 # the map: show_plan against a stand-in map; the layer file is read by ArcGIS itself
 REAL_DEFINITION, REAL_HEAD = B._definition_of, B._document_head
 B._definition_of, B._document_head = fake_definition, (lambda: {"version": "3.8.0", "build": 4371})
+NOTES = os.path.join(work, "layer notes")
+os.makedirs(NOTES)
+REAL_WAIT, B.NOTE_FOLDER, B.WAIT_FOR_LAYERS = B.WAIT_FOR_LAYERS, NOTES, 0.0
+
+
+def notes():
+    """(the note of the last run, the names of the notes of runs that went wrong)"""
+    last = os.path.join(NOTES, B.NOTE_NAME + "last.txt")
+    return ((open(last, encoding="utf-8").read() if os.path.exists(last) else ""),
+            sorted(n for n in os.listdir(NOTES) if n != B.NOTE_NAME + "last.txt"))
 
 
 def single_layers(paths, other_slashes=False):
@@ -1521,7 +1556,52 @@ fm5 = FakeMap(single_layers(BOLT + SPR + VOL))
 B.keep_plan(ONES[:2], GROUP)
 check("in the map: a run whose rasters need no group (2 fires of one raster each) changes nothing, and a run that "
       "kept no plan changes nothing", B.PLAN is None and B.show_plan(the_map=fm5) is None and fm5.calls == [], fm5.calls)
+check("in the map: a run that went as planned writes the note of the last run only, and it says what was seen",
+      notes()[1] == [] and "rasters seen inside the groups: 6 of 6, after 0.0 s" in notes()[0]
+      and "single layers removed: 6" in notes()[0] and "thread: " in notes()[0] and "layers now: " in notes()[0],
+      (notes()[1], notes()[0][-700:]))
+# What Jeff saw in ArcGIS Pro on 27 December 2026: after the first of two runs the rasters were not in the map
+# at all, neither as single layers nor in a group. The cause is not known; a run must not lose a layer by it.
+fm6 = FakeMap([PERIM] + single_layers(BOLT + SPR + VOL), takes="nothing")
+B.keep_plan(G3, GROUP)
+got = B.show_plan(the_map=fm6)
+check("in the map: a layer file that the map takes without an error and without putting anything in costs NO layer: "
+      "every single layer stays where ArcGIS put it, none is removed, and the tool writes down what it saw in a "
+      "note of that run's own",
+      got is None and top_names(fm6) == ["RAVG_fires"] + [os.path.basename(p) for p in BOLT + SPR + VOL]
+      and [c[0] for c in fm6.calls] == ["insert BEFORE"] and len(notes()[1]) == 1
+      and "rasters seen inside the groups: 0 of 6" in notes()[0] and "single layers removed: 0" in notes()[0],
+      (got, top_names(fm6), fm6.calls, notes()[1], notes()[0][-500:]))
+fm7 = FakeMap([PERIM] + single_layers(BOLT + SPR + VOL), takes="SPRINGS 2015")
+B.keep_plan(G3, GROUP)
+got = B.show_plan(the_map=fm7)
+check("in the map: where only part of the layer file arrives (one fire's rasters do not), the single layers of the "
+      "rasters that are seen in their groups are removed and the others stay",
+      got == [GROUP] and top_names(fm7) == ["RAVG_fires", GROUP] + [os.path.basename(p) for p in SPR]
+      and [c for c in fm7.calls if c[0] == "remove"] == [("remove", os.path.basename(p)) for p in BOLT + VOL[::-1]]
+      and "rasters seen inside the groups: 4 of 6" in notes()[0],
+      (got, top_names(fm7), fm7.calls[1:], notes()[0][-400:]))
+fm8 = FakeMap([PERIM] + single_layers(BOLT + SPR + VOL), late=2)
+B.keep_plan(G3, GROUP)
+B.WAIT_FOR_LAYERS = 1.0
+before = len(notes()[1])
+got = B.show_plan(the_map=fm8)
+B.WAIT_FOR_LAYERS = 0.0
+check("in the map: layers that arrive a moment after the file was taken are waited for, and then the single layers "
+      "are removed as planned", got == [GROUP] and top_names(fm8) == ["RAVG_fires", GROUP]
+      and len(notes()[1]) == before and "rasters seen inside the groups: 6 of 6, after 0.25 s" in notes()[0],
+      (got, top_names(fm8), notes()[0][-400:]))
+fm9 = FakeMap([PERIM] + single_layers(BOLT + SPR + VOL), refuse_remove=True)
+B.keep_plan(G3, GROUP)
+try:
+    got = B.show_plan(the_map=fm9)
+except RuntimeError as e:
+    got = e
+check("in the map: an error on the way is handed on (the tool swallows it) and is in the note of that run",
+      isinstance(got, RuntimeError) and len(notes()[1]) == before + 1 and "removeLayer refused" in notes()[0]
+      and "Traceback" in notes()[0], (got, notes()[1], notes()[0][-300:]))
 B._definition_of, B._document_head = REAL_DEFINITION, REAL_HEAD
+B.NOTE_FOLDER, B.WAIT_FOR_LAYERS = None, REAL_WAIT
 check("the version of a layer file is that of this ArcGIS Pro, with a 0 for its third number, and its build is a number",
       re.match(r"^\d+\.\d+\.0$", B._document_head().get("version", "")) is not None
       and isinstance(B._document_head().get("build"), int), B._document_head())

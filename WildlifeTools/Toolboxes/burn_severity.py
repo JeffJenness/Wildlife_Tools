@@ -2370,6 +2370,9 @@ DOWNLOAD = "Download"
 EXTRACTION = "Bundle Extraction"
 NO_PROGRAM = "Burn Severity"
 PLAN = None                   # what the last run wants in the map, from keep_plan until show_plan has used it
+WAIT_FOR_LAYERS = 2.0         # seconds show_plan waits to see the rasters in their groups before it gives up
+NOTE_FOLDER = None            # where show_plan writes what it saw; None is the temporary folder
+NOTE_NAME = "JennessTools_burn_layers_"
 
 
 def group_name(program, what, day=None):
@@ -2542,6 +2545,55 @@ def _document_head():
     return head
 
 
+def _copies_in(the_map, labels, want):
+    """The rasters of ``want`` (as _same_path gives them) that stand in the map INSIDE a group whose topmost
+    group is named in ``labels``."""
+    found = set()
+    for lyr in the_map.listLayers():
+        try:
+            if lyr.isGroupLayer or lyr.longName == lyr.name or not lyr.supports("DATASOURCE"):
+                continue
+            if lyr.longName.split("\\")[0] in labels:
+                key = _same_path(lyr.dataSource)
+                if key in want:
+                    found.add(key)
+        except Exception:                                        # noqa: BLE001
+            continue
+    return found
+
+
+def _note(seen, the_map, trouble):
+    """Writes what show_plan saw to a text file in the temporary folder: always the file of the last run
+    (one file, written over each time), and, for a run whose rasters did not all reach their groups, a file
+    of its own as well. TEMPORARY, while the groups are tried in ArcGIS Pro (27 December 2026): the file of
+    the last run is to go before a release. Never fails; the path written last, or None."""
+    try:
+        import tempfile
+        import threading
+        lines = ["Jenness Enterprises Tools, burn severity layers in the map, "
+                 + datetime.datetime.now().isoformat(" ", "seconds"),
+                 "thread: {} (main thread: {})".format(threading.current_thread().name,
+                                                      threading.current_thread() is threading.main_thread())]
+        lines += [str(s) for s in seen]
+        try:
+            lines.append("map: {}".format(the_map.name))
+            lines.append("layers now: " + " | ".join(x.longName for x in the_map.listLayers())[:8000])
+        except Exception as e:                                   # noqa: BLE001
+            lines.append("the map could not be listed: {!r}".format(e))
+        folder = NOTE_FOLDER or tempfile.gettempdir()
+        names = [NOTE_NAME + "last.txt"]
+        if trouble:
+            names.append(NOTE_NAME + datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".txt")
+        path = None
+        for name in names:
+            path = os.path.join(folder, name)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+        return path
+    except Exception:                                            # noqa: BLE001
+        return None
+
+
 def show_plan(the_map=None):
     """For ``postExecute``, which ArcGIS calls once ``execute`` is complete and the outputs are in the
     Contents pane of the active map (Esri's help, "Postprocessing validation in a Python toolbox"): puts the
@@ -2551,9 +2603,12 @@ def show_plan(the_map=None):
     Only layers at the top of the map are taken: that is where ArcGIS puts a tool's outputs, and a layer the
     user keeps in a group of their own stays there. Where ArcGIS has added none of the run's rasters (the
     option that adds a tool's outputs to the map is off), the tool adds none either. The layer file goes in
-    at the place of the topmost single layer, so the groups stand where ArcGIS had put the rasters. The
-    single layers are removed only after the file is in. Outside ArcGIS Pro there is no map: the caller
-    swallows the error."""
+    at the place of the topmost single layer, so the groups stand where ArcGIS had put the rasters. A
+    single layer is removed only when its raster is SEEN in a group of this run: in ArcGIS Pro, on
+    27 December 2026, the first of two runs lost its rasters from the map (the single layers were gone and
+    no group was there; the second run was right, and the cause is not known). A run that cannot see them
+    leaves the rasters as ArcGIS added them and writes down what it saw (_note). Outside ArcGIS Pro there
+    is no map: the caller swallows the error."""
     global PLAN
     plan, PLAN = PLAN, None
     if not plan:
@@ -2592,6 +2647,12 @@ def show_plan(the_map=None):
     if not documents:
         return None
     folder = tempfile.mkdtemp(prefix="burn_layers_")
+    labels = [label for label, _doc in documents]
+    keys = [_same_path(p) for p in used]
+    seen = ["rasters of the run: {}; single layers found at the top of the map: {}; definitions read: {}; "
+            "rasters in the layer file: {}; groups for the top of the map: {}".format(
+                len(want), len(single), len(definitions), len(keys), labels)]
+    inside, trouble = set(), True
     try:
         first = single[order[0]]
         for n, (label, doc) in enumerate(documents):
@@ -2600,11 +2661,31 @@ def show_plan(the_map=None):
                 json.dump(doc, fh)
             layer_file = arcpy.mp.LayerFile(path)
             try:
-                the_map.insertLayer(first, layer_file, "BEFORE")
-            except Exception:                                    # noqa: BLE001
-                the_map.addLayer(layer_file, "TOP")
-        for p in used:
-            the_map.removeLayer(single[_same_path(p)])
+                back = the_map.insertLayer(first, layer_file, "BEFORE")
+                seen.append("insertLayer of '{}' handed back {!r}".format(label, getattr(back, "longName", back)))
+            except Exception as e:                               # noqa: BLE001
+                seen.append("insertLayer of '{}' failed: {!r}".format(label, e))
+                back = the_map.addLayer(layer_file, "TOP")
+                seen.append("addLayer of '{}' handed back {!r}".format(label, getattr(back, "longName", back)))
+        inside = _copies_in(the_map, labels, set(keys))
+        waited = 0.0
+        while len(inside) < len(keys) and waited < WAIT_FOR_LAYERS:
+            time.sleep(0.25)
+            waited += 0.25
+            inside = _copies_in(the_map, labels, set(keys))
+        seen.append("rasters seen inside the groups: {} of {}, after {} s".format(len(inside), len(keys), waited))
+        removed = 0
+        for key in keys:
+            if key in inside:
+                the_map.removeLayer(single[key])
+                removed += 1
+        seen.append("single layers removed: {}".format(removed))
+        trouble = len(inside) < len(keys)
+    except Exception:
+        import traceback
+        seen.append(traceback.format_exc())
+        raise
     finally:
+        _note(seen, the_map, trouble)
         shutil.rmtree(folder, ignore_errors=True)
-    return [label for label, _doc in documents]
+    return labels if inside else None
