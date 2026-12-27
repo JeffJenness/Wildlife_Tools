@@ -1521,8 +1521,21 @@ namespace WildlifeTools.Corridor
             // The facets are class numbers: a lossy Compression environment (a project
             // set up for imagery) would change them, so the copy is always LZ77
             // (the same rule as the toolbox's mahalanobis.lossless_compression).
+            // The facets' grid is the one the window computed on. Copy Raster obeys the
+            // Extent, Cell Size, Snap Raster and Output Coordinate System environments
+            // (measured with arcpy on 26 December 2026: a raster of 200 by 150 cells of
+            // 30 m came out as 75 by 66 cells of 45 m in another coordinate system), so
+            // a project that sets one of them would clip, resample or reproject the
+            // facets on their way into the geodatabase. The four are therefore named
+            // here from the temporary GeoTIFF itself, which gives back its own grid
+            // (measured the same day, also for cells that are not square). It is the
+            // toolbox's rule (mahalanobis.raster_copy_env), written for a copy that the
+            // add-in's C# starts.
+            string ownCs = await OwnCoordinateSystemAsync(tempTif);
             var env = ArcGIS.Desktop.Core.Geoprocessing.Geoprocessing.MakeEnvironmentArray(
-                overwriteoutput: true, compression: "LZ77");
+                overwriteoutput: true, compression: "LZ77",
+                extent: tempTif, snapRaster: tempTif, cellSize: tempTif,
+                outputCoordinateSystem: ownCs);
             // The plain 3-arg overload is the one that works (passing an explicit flags
             // value makes the GP module's eval_modal throw). It adds the result layer to
             // the map itself, so the caller does NOT create a second layer.
@@ -1533,6 +1546,34 @@ namespace WildlifeTools.Corridor
                     "Copying the raster into the geodatabase failed: "
                     + string.Join("; ", res.ErrorMessages.Select(m => m.Text)));
             return gdbTarget;
+        }
+
+        /// <summary>The coordinate system of a raster file as ArcGIS reads it, as
+        /// text, or null when the file gives none or cannot be opened (the Output
+        /// Coordinate System environment is then not named for the copy).</summary>
+        private static Task<string> OwnCoordinateSystemAsync(string rasterFile)
+        {
+            return QueuedTask.Run(() =>
+            {
+                try
+                {
+                    var conn = new FileSystemConnectionPath(
+                        new Uri(System.IO.Path.GetDirectoryName(rasterFile)),
+                        FileSystemDatastoreType.Raster);
+                    using (var store = new FileSystemDatastore(conn))
+                    using (var ds = store.OpenDataset<ArcGIS.Core.Data.Raster.RasterDataset>(
+                               System.IO.Path.GetFileName(rasterFile)))
+                    using (var raster = ds.CreateFullRaster())
+                    {
+                        var sr = raster.GetSpatialReference();
+                        return sr == null || sr.IsUnknown ? null : sr.Wkt;
+                    }
+                }
+                catch
+                {
+                    return (string)null;
+                }
+            });
         }
 
         // Distinct base hues (degrees) for successive categories.
