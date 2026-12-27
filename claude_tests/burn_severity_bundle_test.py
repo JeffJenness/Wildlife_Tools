@@ -1292,6 +1292,87 @@ finally:
 check("older form, a fire the catalog lists once: no such warning", not m.warned("The fire catalog lists"),
       m.warnings)
 
+# ---------------------------------------------------------------------------------------------------------
+#  a dNBR of 0 that is a measurement (Jeff, 27 December 2026)
+# ---------------------------------------------------------------------------------------------------------
+# MTBS's dNBR files mostly declare 0 as "no data", and 0 is the fill around the image; but a dNBR of exactly 0
+# is also a measurement (no change). Where the class raster of the same fire, on the same cells, holds a class
+# that is not its mask, the cell of 0 is a value; everywhere else it is without data, as the file declares.
+zero_src = os.path.join(work, "zero_src")
+ZF, NC = "AZ3500011100020200601", "AZ3600011200020200701"
+ZD = (RAMP + 1).astype(np.int16)                # no cell of 0 of its own
+ZD[0, :] = ZD[:, 0] = 0                         # the fill around the image
+ZD[4, 5] = ZD[6, 7] = 0                         # no change, where the class raster says Unburned to Low (class 1)
+ZD[12, 10] = 0                                  # in the class raster's mask class (6)
+ZD[1, 10] = 0                                   # outside the fire, where the class raster holds nothing
+ZD[5, 9] = -32768                               # another fill value, at a cell the class raster gives class 1
+for fire_, name_, with_classes in ((ZF, "NOCHANGE", True), (NC, "NOCLASSES", False)):
+    d_ = os.path.join(zero_src, "mtbs", fire_.lower())
+    os.makedirs(d_)
+    stem_ = os.path.join(d_, "mtbs_%s_7001_20200501_20210601_" % fire_.lower())
+    write_raster(stem_ + "dnbr.tif", ZD, 26912, nodata=0)
+    if with_classes:
+        write_raster(stem_ + "dnbr6.tif", classes_inside(DNBR6_COUNTS, 0), 26912, colors=True)
+    write_perimeter(stem_ + "burn_bndy.shp", 26912, {
+        "Event_ID": fire_, "Incid_Name": name_, "Incid_Type": "Wildfire", "Map_ID": 7001, "Map_Prog": "MTBS",
+        "Asmnt_Type": "Extended", "BurnBndAc": 26.7, "Ig_Date": datetime.datetime(2020, 6, 1)})
+gdbz = arcpy.management.CreateFileGDB(work, "zeros.gdb")[0]
+sumz = os.path.join(gdbz, "summary_z")
+mz = Msgs()
+BB.run(zero_src, gdbz, out_summary=sumz, messages=mz)
+
+
+def _empty_z(name):
+    p_ = os.path.join(gdbz, name)
+    return arcpy.RasterToNumPyArray(p_, nodata_to_value=77) != arcpy.RasterToNumPyArray(p_, nodata_to_value=78)
+
+
+def _row_z(fire_name):
+    flds = [f[0] for f in BB.SUMMARY_FIELDS]
+    got = [dict(zip(flds, row)) for row in arcpy.da.SearchCursor(sumz, flds)
+           if row[flds.index("product")] == "dnbr" and row[flds.index("fire_name")] == fire_name]
+    return got[0] if len(got) == 1 else {}
+
+
+kept_z = np.zeros(ZD.shape, bool)
+kept_z[4, 5] = kept_z[6, 7] = True
+want_empty = ((ZD == 0) & ~kept_z) | (ZD == -32768)
+got_z = arcpy.RasterToNumPyArray(os.path.join(gdbz, "MTBS_NOCHANGE_2020_dnbr"), nodata_to_value=-32768)
+check("a dNBR of 0: where the class raster of the same fire holds a class that is not its mask, the cell of 0 is "
+      "a value in the copy; the fill around the image, a 0 in the mask class, a 0 where the class raster holds "
+      "nothing and a cell of another fill value are without data",
+      np.array_equal(_empty_z("MTBS_NOCHANGE_2020_dnbr"), want_empty) and got_z[4, 5] == 0 and got_z[6, 7] == 0
+      and np.array_equal(got_z[~want_empty], ZD[~want_empty]), int(_empty_z("MTBS_NOCHANGE_2020_dnbr").sum()))
+in_z = ZD[INSIDE & ~want_empty].astype(float)
+rz = _row_z("NOCHANGE")
+check("a dNBR of 0: the summary counts those cells (118 of the 120 cells of the burned area, two of them 0)",
+      rz.get("cells") == 118 == in_z.size and rz.get("minimum") == 0.0 and close(rz.get("mean"), in_z.mean())
+      and close(rz.get("std_dev"), in_z.std()), rz)
+check("a dNBR of 0: the run says how many cells, in which raster, and why",
+      mz.has("In 1 dNBR raster (MTBS_NOCHANGE_2020_dnbr), 2 cells of 0 are kept as values.")
+      and mz.has("the class raster of the same fire holds a severity class")
+      and mz.has("The copy declares -32768 as its \"no data\" value in place of 0"), mz.lines)
+no_z = ZD[INSIDE & (ZD != 0) & (ZD != -32768)].astype(float)
+rn = _row_z("NOCLASSES")
+check("a dNBR of 0 in a fire with no class raster: every cell of 0 is without data, as the file declares, and "
+      "nothing is said of that raster",
+      np.array_equal(_empty_z("MTBS_NOCLASSES_2020_dnbr"), (ZD == 0) | (ZD == -32768))
+      and rn.get("cells") == 116 == no_z.size and close(rn.get("mean"), no_z.mean())
+      and not mz.has("MTBS_NOCLASSES_2020_dnbr), "), (rn, mz.lines))
+check("a dNBR of 0: the words for one cell and for several rasters; no words when none was kept",
+      BB.zeros_kept_words([]) is None
+      and BB.zeros_kept_words([("a", 1)]).startswith("In 1 dNBR raster (a), 1 cell of 0 is kept as a value.")
+      and "at that cell" in BB.zeros_kept_words([("a", 1)])
+      and BB.zeros_kept_words([("a", 3), ("b", 4)]).startswith("In 2 dNBR rasters (a; b), 7 cells of 0 are kept as "
+                                                              "values.")
+      and "The copies declare -32768 as their" in BB.zeros_kept_words([("a", 3), ("b", 4)]),
+      BB.zeros_kept_words([("a", 1)]))
+other_grid = np.zeros((ROWS, COLS), np.int16)
+check("a dNBR of 0: it cannot be told for a product with no class raster beside it",
+      BB.measured_zeros({"rdnbr": "x.tif"}, "rdnbr", "x.tif", other_grid, np) is None
+      and BB.measured_zeros({"dnbr": "x.tif"}, "dnbr", "x.tif", other_grid, np) is None
+      and BB.measured_zeros({"dnbr": "x.tif", "dnbr6": "no_such_file.tif"}, "dnbr", "x.tif", other_grid, np) is None)
+
 print("\n%d passed, %d failed%s" % (passed, failed, " (and %d known faults not yet fixed)" % known if known else ""))
 B.search = REAL_SEARCH
 arcpy.management.ClearWorkspaceCache()

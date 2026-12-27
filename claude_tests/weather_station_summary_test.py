@@ -294,6 +294,55 @@ ml = X.months_of_days(X.raw_from_rows(X.DAILY, ["Q"], loud_rows))
 check("months: a day built from hours with wind and no gust is not missing a gust; a GHCN-Daily day is",
       mq.values["WSFG"][0, 0] == 9.0 and mq.values["WSFG_Mis"][0, 0] == 0 and "WSFG" not in ml.values
       and ml.values["WSFG_Mis"][0, 0] == 15, (list(mq.values), list(ml.values)))
+# a day whose 24-hour precipitation total lies mostly in the day before: the first day built from hourly reports
+# after a daily record (tracker entry 52, 27 December 2026: Weather Station Data's own months left it out, this
+# tool's months of the same table of days counted it)
+def _seam_rows(with_how=True):
+    out_ = []
+    for d in range(1, 31):
+        how_ = ("24-hour total, 19 h also in the day before" if d == 10 else
+                "24-hour total, 12 h also in the day before" if d == 20 else "24 hourly totals" if d > 10 else "")
+        row_ = ("Q", D(2020, 6, d), {"PRCP": 2.0, "TMAX": 20.0}, d >= 10)
+        out_.append(row_ + (how_,) if with_how else row_)
+    return out_
+rs_ = X.raw_from_rows(X.DAILY, ["Q"], _seam_rows())
+rp_ = X.raw_from_rows(X.DAILY, ["Q"], _seam_rows(False))
+ms_, mp_ = X.months_of_days(rs_), X.months_of_days(rp_)
+check("seam: the words of Prcp_How are read as the rule was made: more than 12 shared hours, and only those",
+      W.seam_left_out("24-hour total, 19 h also in the day before") and W.seam_left_out("x, 13 h also in the day before")
+      and not W.seam_left_out("24-hour total, 12 h also in the day before") and not W.seam_left_out("24 hourly totals")
+      and not W.seam_left_out("5 hourly totals after the daily record") and not W.seam_left_out(None)
+      and not W.seam_left_out(""))
+check("seam: a day whose 24-hour total has 19 hours in the day before is left out of the month's total, as in "
+      "Weather Station Data's own months; one of exactly 12 hours is counted; the day is not a day missing",
+      rs_.prcp_skip is not None and int(rs_.prcp_skip.sum()) == 1 and bool(rs_.prcp_skip[9, 0])
+      and abs(ms_.values["PRCP"][0, 0] - 58.0) < 1e-9 and ms_.values["PRCP_Mis"][0, 0] == 0
+      and abs(ms_.values["TMAX"][0, 0] - 20.0) < 1e-9,
+      (None if rs_.prcp_skip is None else int(rs_.prcp_skip.sum()), ms_.values["PRCP"][0, 0]))
+check("seam: ... and a table of days without the Prcp_How column is summed as it stands",
+      rp_.prcp_skip is None and abs(mp_.values["PRCP"][0, 0] - 60.0) < 1e-9, mp_.values["PRCP"][0, 0])
+_dc = X.parse_day_counts([["PRCP", "at or above", 1, "Wet"]], {"PRCP", "TMAX"})[0]
+_dc.prepare(rs_, ms_.dates)
+_dp = X.parse_day_counts([["PRCP", "at or above", 1, "Wet"]], {"PRCP", "TMAX"})[0]
+_dp.prepare(rp_, mp_.dates)
+check("seam: a count of days with precipitation does not count that day either (29 of 30; 30 without the column)",
+      _dc.counts()[0, 0] == 29.0 and _dp.counts()[0, 0] == 30.0 and rs_.values["PRCP"][9, 0] == 2.0,
+      (_dc.counts()[0, 0], _dp.counts()[0, 0]))
+_w = X.seam_words(rs_)
+check("seam: the run's words name the days, the stations and the rule; none for a table without such a day",
+      _w is not None and _w.startswith("1 day at 1 station holds a 24-hour precipitation total of which more than "
+                                       "12 hours are also in the day before")
+      and "Its precipitation is left out of the totals and of the counts of days" in _w
+      and X.seam_words(rp_) is None and X.seam_words(RAW) is None, _w)
+_st1 = X.Stations(["Q"], np.array([-111.6]), np.array([35.2]))
+_said = []
+_res = X.summarize(rs_, _st1, summary=X.S_MONTH, say=_said.append)
+_said_each = []
+_res_each = X.summarize(rs_, _st1, summary=X.S_EACH, say=_said_each.append)
+check("seam: a run that makes months says it once; a run of each day keeps the table's own values and says nothing",
+      len([t_ for t_ in _said if "24-hour precipitation total" in t_]) == 1
+      and not [t_ for t_ in _said_each if "24-hour precipitation total" in t_],
+      ([t_[:60] for t_ in _said], [t_[:60] for t_ in _said_each]))
 
 # ===========================================================================================================
 #  4. periods of the months
@@ -1338,6 +1387,30 @@ check("... and the failed values that were there are left out, the others kept",
       and ("DAPR" not in RAW_QC.values or not np.isfinite(RAW_QC.values["DAPR"][:6, _j]).any())
       and [None if v != v else float(v) for v in RAW_QC.values["MDPR"][:6, _j]] == [None, None, None, 5.0, None, None],
       (RAW_QC.values["TMAX"][:6, _j], sorted(RAW_QC.values), RAW_QC.values["MDPR"][:6, _j]))
+# the Prcp_How column of a table of days is read, in a geodatabase and in a dBASE table (tracker entry 52)
+for _kind in ("gdb", "dbf"):
+    _path = (arcpy.management.CreateTable(gdb, "days_seam") if _kind == "gdb" else
+             arcpy.management.CreateTable(work, "days_seam.dbf")).getOutput(0)
+    arcpy.management.AddFields(_path, [["Station_ID", "TEXT", "", 20], ["Day", "DATE"], ["Source", "TEXT", "", 60],
+                                       ["Prcp_How", "TEXT", "", 60], ["PRCP", "DOUBLE"]])
+    with arcpy.da.InsertCursor(_path, ["Station_ID", "Day", "Source", "Prcp_How", "PRCP"]) as _c:
+        _d = datetime.datetime(2025, 6, 1)
+        for _i in range(30):
+            _c.insertRow([SIDS[0], _d + datetime.timedelta(_i), "GHCN-Daily" if _i < 14 else W.SOURCE_HOURS,
+                          "24-hour total, 17 h also in the day before" if _i == 14 else
+                          ("24 hourly totals" if _i > 14 else (None if _kind == "gdb" else "")), 1.5])
+    _raw = X.read_table(_path, ST)
+    _mon = X.months_of_days(_raw)
+    _j0 = SIDS.index(SIDS[0])
+    check("seam: read from a table (%s): the one such day is found and the month's total is without it" % _kind,
+          _raw.prcp_skip is not None and int(_raw.prcp_skip.sum()) == 1 and bool(_raw.prcp_skip[14, _j0])
+          and abs(_mon.values["PRCP"][0, _j0] - 43.5) < 1e-9,
+          (None if _raw.prcp_skip is None else int(_raw.prcp_skip.sum()), _mon.values["PRCP"][0, _j0]))
+_slow = X._columns_slow(arcpy, _path, ["Station_ID", "Day", "Source", "Prcp_How", "PRCP"], X.DAILY,
+                        {s: j for j, s in enumerate(SIDS)}, 2)
+check("seam: ... and the reading a row at a time gives the same column of words",
+      sum(1 for s_ in _slow[2]["Prcp_How"] if W.seam_left_out(s_)) == 1 and len(_slow[3]) == 1
+      and abs(float(np.nansum(_slow[3][0])) - 45.0) < 1e-9, (list(_slow[2]), len(_slow[3])))
 RAW_DBF = X.read_table(T_DBF, ST)
 check("table of days read from a dBASE table, where no value is -999", same_raw(RAW_DBF, RAW)
       and np.array_equal(RAW_DBF.built, RAW.built), (sorted(RAW_DBF.values), sorted(RAW.values)))

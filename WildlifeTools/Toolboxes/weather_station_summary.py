@@ -234,6 +234,8 @@ class Raw(object):
         self.dates = list(dates)
         self.values = values
         self.built = built
+        self.prcp_skip = None        # of days: True where the day's precipitation is left out of a total (its
+        #                              24-hour total lies mostly in the day before: weather_stations.seam_precip)
         self.rows = 0                # rows of the table that were used
         self.other = 0               # rows of stations that are not among the station points
         self.outside = 0             # rows outside the dates asked for
@@ -271,11 +273,11 @@ def _key_date(step, key):
 MOST_YEARS = 400                     # a table said to span more is taken to hold a date that is not one
 
 
-def raw_from_keys(step, sids, station, keys, columns, built=None, date_from=None, date_to=None):
+def raw_from_keys(step, sids, station, keys, columns, built=None, date_from=None, date_to=None, skipped=None):
     """A Raw from columns of a table: ``station`` the number of each row's station among ``sids`` (-1 for a
     station that is not one of them), ``keys`` its time step (_key), ``columns`` {column: an array of the
-    rows' values, NaN where there is none}, ``built`` True where a day was built from hourly reports. -999
-    is no value. Rows of other stations and of other dates are counted and left out; of two rows of the same
+    rows' values, NaN where there is none}, ``built`` True where a day was built from hourly reports,
+    ``skipped`` True where a day's precipitation is left out of a total (Raw.prcp_skip). -999 is no value. Rows of other stations and of other dates are counted and left out; of two rows of the same
     station and time step the later one counts. Of a table of months, every month that the dates asked for
     touch is used."""
     d0, d1 = as_day(date_from), as_day(date_to)
@@ -314,29 +316,40 @@ def raw_from_keys(step, sids, station, keys, columns, built=None, date_from=None
         a = np.full((steps, count), np.nan)
         a[t[ok] - lo, j[ok]] = v[ok]
         arrays[code] = a
-    built_at = None
+    built_at = skip_at = None
     if step == DAILY:
         built_at = np.zeros((steps, count), bool)
         if built is not None:
             b = np.asarray(built, bool)[use]
             built_at[t[b] - lo, j[b]] = True
+        if skipped is not None:
+            k = np.asarray(skipped, bool)[use]
+            if k.any():
+                skip_at = np.zeros((steps, count), bool)
+                skip_at[t[k] - lo, j[k]] = True
+                prcp = arrays.get("PRCP")
+                skip_at &= np.isfinite(prcp) if prcp is not None else False
+                if not skip_at.any():
+                    skip_at = None
     raw = Raw(step, sids, dates, arrays, built_at)
+    raw.prcp_skip = skip_at
     raw.rows, raw.other, raw.outside = int(use.sum()), int((~mine).sum()), int((mine & ~inside).sum())
     return raw
 
 
 def raw_from_rows(step, sids, rows, date_from=None, date_to=None):
-    """A Raw from rows of (station ID, day, {column: value}, built from hours). ``day`` is the day of a
-    daily row and any day of the month of a monthly row. See raw_from_keys."""
+    """A Raw from rows of (station ID, day, {column: value}, built from hours[, the row's Prcp_How]). ``day``
+    is the day of a daily row and any day of the month of a monthly row. See raw_from_keys."""
     col_of = {s: j for j, s in enumerate(sids)}
-    station, keys, built, kept = [], [], [], []
-    for sid, day, values, was_built in rows:
+    station, keys, built, kept, skipped = [], [], [], [], []
+    for sid, day, values, was_built, *more in rows:
         day = as_day(day)
         if day is None:
             continue
         station.append(col_of.get(sid, -1))
         keys.append(_key(step, day))
         built.append(bool(was_built))
+        skipped.append(W.seam_left_out(more[0]) if more else False)
         kept.append(values)
     columns = collections.OrderedDict()
     for i, values in enumerate(kept):
@@ -348,7 +361,22 @@ def raw_from_rows(step, sids, rows, date_from=None, date_to=None):
             if c is None:
                 c = columns[code] = np.full(len(kept), np.nan)
             c[i] = v
-    return raw_from_keys(step, sids, station, keys, columns, built, date_from, date_to)
+    return raw_from_keys(step, sids, station, keys, columns, built, date_from, date_to, skipped)
+
+
+def seam_words(raw):
+    """What a run says of the days whose precipitation it leaves out of the totals (Raw.prcp_skip), or None."""
+    skip = getattr(raw, "prcp_skip", None)
+    if skip is None or not skip.any():
+        return None
+    n, m = int(skip.sum()), int(skip.any(axis=0).sum())
+    return ("{} at {} hold{} a 24-hour precipitation total of which more than {} hours are also in the day "
+            "before: the first day built from hourly reports after the station's daily record ends (the "
+            "Prcp_How column of the table of values says how many hours). {} precipitation is left out of the "
+            "totals and of the counts of days here, as it is in the months of the Weather Station Data tool: "
+            "the day before holds most of that rain.".format(
+                "1 day" if n == 1 else "{:,} days".format(n), "1 station" if m == 1 else "{:,} stations".format(m),
+                "s" if n == 1 else "", W.SEAM_MOST_SHARED, "Its" if n == 1 else "Their"))
 
 
 def months_of_days(raw, cancelled=None, tick=None):
@@ -399,6 +427,10 @@ def months_of_days(raw, cancelled=None, tick=None):
             # read from the row: built from hours, a mean wind speed, no gust)
             if raw.built is not None and raw.built[t, j] and "AWND" in r.values and "WSFG" not in r.values:
                 r.quiet.add("WSFG")
+            # the first day built from hourly reports after a daily record, whose 24-hour total lies mostly in
+            # the day before: left out of the month's total, as in a monthly run of Weather Station Data
+            if raw.prcp_skip is not None and raw.prcp_skip[t, j]:
+                r.month_skip = True
             rows[r.day] = r
         for i in sorted(set(month_of_day[seen].tolist())):
             m = W.month_from_days(sid, rows, months[i].year, months[i].month, have)
@@ -624,6 +656,11 @@ class DayCount(object):
         S = len(raw_days.sids)
         if days is None:
             days = np.full((len(raw_days.dates), S), np.nan)
+        skip = getattr(raw_days, "prcp_skip", None)
+        if self.element == "PRCP" and skip is not None:
+            # as in the month's total (months_of_days): a day whose 24-hour total lies mostly in the day before
+            # is a day with a value, and that value is 0, so a day of rain is not counted under two days
+            days = np.where(skip & np.isfinite(days), 0.0, days)
         self.days = days
         # as the months' days missing: none for a station that never records the element, nor for a month in
         # which the station has no row at all
@@ -1589,6 +1626,9 @@ def summarize(raw, stations, points=None, elements=None, summary=S_MONTH, first_
         step(2, "Making months of the days")
         series = months_of_days(raw, cancelled,
                                 lambda j, n: step(2 + 28.0 * j / max(n, 1), "Making months of the days"))
+        words = seam_words(raw)
+        if words:
+            say(words)
     else:
         series = raw
     time_step = DAILY if each_day else MONTHLY
@@ -2370,6 +2410,9 @@ def read_points(layer, id_field=None, elev_source=None, elev_field=None, elev_ra
     return pts, {"elevation": how, "no_shape": no_shape, "joined": joined}
 
 
+_DAY_TEXT = ("source", "qc_flags", "prcp_how")       # the text columns of a table of days that are read
+
+
 def read_table(table, stations, date_from=None, date_to=None, cancelled=None):
     """The Raw of a table of values that the Weather Station Data tool writes (of days or of months), for the
     stations given: the rows that the table shows (a selection and a definition query are honored). A value
@@ -2402,7 +2445,7 @@ def read_table(table, stations, date_from=None, date_to=None, cancelled=None):
         raise StationSummaryError("The table of values has no column of an element of the Weather Station Data "
                                   "tool.")
     keys = [by["station_id"].name] + ([by["day"].name] if step == DAILY else [by["year"].name, by["month"].name])
-    more = [by[n].name for n in (("source", "qc_flags") if step == DAILY else ()) if n in by]
+    more = [by[n].name for n in (_DAY_TEXT if step == DAILY else ()) if n in by]
     names = keys + more + [n for n, _c in wanted]
     col_of = {s: j for j, s in enumerate(stations.sids)}
     try:
@@ -2434,7 +2477,10 @@ def read_table(table, stations, date_from=None, date_to=None, cancelled=None):
                         if abs(col[i] + 999.0) > 1e-9:
                             failed += 1
                         col[i] = np.nan
-    raw = raw_from_keys(step, stations.sids, station, tkeys, columns, built, date_from, date_to)
+    skipped = None
+    if step == DAILY and "prcp_how" in by:
+        skipped = np.array([W.seam_left_out(s) for s in text[by["prcp_how"].name]], bool)
+    raw = raw_from_keys(step, stations.sids, station, tkeys, columns, built, date_from, date_to, skipped)
     raw.unknown, raw.failed = unknown, failed
     return raw
 
@@ -2478,7 +2524,7 @@ def _columns_fast(arcpy, table, by, names, step, col_of):
     text, values = {}, []
     for n in names[n_keys:]:
         col = arr[n]
-        if n.lower() in ("source", "qc_flags"):
+        if n.lower() in _DAY_TEXT:
             text[n] = col
         elif col.dtype.kind in "fiu":
             values.append(col.astype(float))
@@ -2495,7 +2541,7 @@ def _columns_fast(arcpy, table, by, names, step, col_of):
 def _columns_slow(arcpy, table, names, step, col_of, n_keys, cancelled=None):
     """The same, a row at a time: for a table that cannot be read in one piece."""
     station, tkeys = [], []
-    n_text = sum(1 for n in names[n_keys:] if n.lower() in ("source", "qc_flags"))
+    n_text = sum(1 for n in names[n_keys:] if n.lower() in _DAY_TEXT)
     text_names = names[n_keys:n_keys + n_text]
     text = {n: [] for n in text_names}
     values = [[] for _ in names[n_keys + n_text:]]

@@ -215,6 +215,30 @@ TERMS_WORDS = ("PRISM's terms of use, as read on 19 November 2026, say its data 
                "the date of access. ")
 
 
+def access_words(days, today):
+    """The date of access for PRISM's citation: the day on which the grids of a file were fetched, or the first
+    and the last of those days ("3 Dec 2026 to 27 Dec 2026"). A kept grid's day is the date of its file in the
+    folder, which is the day it was downloaded. Until 27 December 2026 the citation gave the day of the run,
+    also for grids that were fetched weeks before."""
+    days = sorted(set(d for d in days if d is not None)) or [today]
+
+    def words(d):
+        return "{} {}".format(d.day, d.strftime("%b %Y"))
+    return words(days[0]) if days[0] == days[-1] else "{} to {}".format(words(days[0]), words(days[-1]))
+
+
+def citation_words(days, today):
+    return "PRISM Group, Oregon State University, {}, accessed {}.".format(SITE, access_words(days, today))
+
+
+def access_note(citation):
+    """A sentence for a citation that gives a span of days, "" for one day."""
+    if " to " not in str(citation).split("accessed")[-1]:
+        return ""
+    return (" The grids of this file were downloaded on more than one day, some of them by earlier runs, so the "
+            "date of access is given as the first and the last of those days.")
+
+
 def range_number(value):
     """A number for the sentence on a variable's range: one decimal, as before, for 0 and for a number of 1 or
     more; two digits that say something for a smaller one, so that a lowest vapor pressure deficit of 0.04 hPa
@@ -1714,8 +1738,7 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
     # ---- the file -------------------------------------------------------------------------------------
     chunks = chunk_shape(T, window.rows, window.cols)
     block = chunks[0]
-    cite = "PRISM Group, Oregon State University, {}, accessed {}.".format(
-        SITE, "{} {}".format(today.day, today.strftime("%b %Y")))
+    cite = citation_words([], today)             # written again at the end, from the days the grids were fetched
     attributes = {
         "Conventions": "CF-1.8",
         "title": "PRISM climate data: {} grids at {}, {}".format(time_step.lower(), resolution, dataset),
@@ -1750,6 +1773,7 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
     made_here = set()
     provisional = np.zeros(T, dtype="int8")
     young_days = []              # the days on which the grids less than six months old were fetched
+    fetched_days = []            # the day on which each grid used was fetched (the kept file's own date)
     # each variable's values over ALL its time steps, for the file (actual_range) and for the stretch of the
     # layers: ArcGIS Pro takes a netCDF layer's stretch from the first time step alone
     seen = [{"min": float("inf"), "max": float("-inf"), "sum": 0.0, "sum2": 0.0, "n": 0} for _ in range(V)]
@@ -1789,6 +1813,7 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
                         # The grid was in the folder when this run was planned and is gone now: someone has
                         # deleted it, or a run that does not keep its downloads has. It is fetched.
                         fetch_it = True
+                    fetched_now = False
                     if fetch_it:
                         t0 = time.time()
                         try:
@@ -1816,6 +1841,7 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
                         if size is None:
                             reused += 1              # the kept grid, in place of the newer one
                         else:
+                            fetched_now = True
                             fetched_bytes += size
                             if (i, k) in once_more:
                                 again += 1
@@ -1836,6 +1862,7 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
                     buf[k - k0] = read_window(path, window)
                     made[k - k0] = created_day(info)
                     when = datetime.date.fromtimestamp(os.path.getmtime(path))
+                    fetched_days.append(today if fetched_now else when)     # this run's own day, or the kept file's
                     if when < p.end + datetime.timedelta(days=183) and (i, k) not in settled:
                         provisional[k] = 1
                         young_days.append(when)
@@ -1878,6 +1905,10 @@ def build(out_nc, box, variables=None, time_step=STEP_MONTHLY, year_from=None, y
                 ranges[v.code] = r
                 ds.variables[v.code].actual_range = np.array([r["min"], r["max"]], dtype="float32")
         ds.setncattr("time_coverage_end", (periods[used - 1].end - datetime.timedelta(days=1)).isoformat())
+        # the date of access is the day each grid was fetched, which for a grid kept from an earlier run is not
+        # the day of this run (tracker entry 85; Jeff, 27 December 2026: the span of days)
+        cite = citation_words(fetched_days, today)
+        ds.setncattr("citation", cite)
         ds.close()
         ds = None
         written, removed_layers = put_in_place(tmp, out_nc, release)
@@ -2272,7 +2303,7 @@ def _run(out_nc, study_area=None, extent=None, messages=None, area_words=None, m
     for line in viewing_notes(out):
         say(line)
     say("When the data are used, PRISM asks that they be cited with its name, its web address and the date of "
-        "access: " + out["citation"])
+        "access: " + out["citation"] + access_note(out["citation"]))
     say(CAUTION)
     stamp_metadata(out, messages)
     return out
@@ -2407,7 +2438,7 @@ def metadata_parts(out):
                "as ppt_prism_created) holds the day PRISM made the grid of each time step.")
         + "<p>" + G.html_text(CAUTION) + "</p>"
         + para("How to cite.", "PRISM asks that any description of the use of its data state its name, its web "
-               "address and the date of access: " + out["citation"])
+               "address and the date of access: " + out["citation"] + access_note(out["citation"]))
         + para("Where else these notes are.", "They are inside the netCDF file too, where any program that reads "
                "netCDF finds them. In ArcGIS Pro, the properties of a layer of the file show the note of its "
                "variable and of its dates: on the Source tab, under Multidimensional Info.")

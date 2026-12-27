@@ -673,12 +673,34 @@ try:
     ended = "no error"
 except RuntimeError as e_:
     ended = str(e_)
+
+
+def _ends_by_removing(f, depth=0):
+    """True when ``f`` is the execute that _folder_tables gives a tool, or wraps it. Since 26 December 2026 the
+    toolbox wraps every tool's execute once more, for the check of its output names (_guard_output_names), so
+    the one of _folder_tables is no longer the outermost: this check looked at the outermost only and failed
+    for every tool, though nothing in what the tools do had changed (found 27 December 2026)."""
+    if getattr(f, "__qualname__", "").startswith("_folder_tables."):
+        return True
+    if depth > 4:
+        return False
+    for cell in getattr(f, "__closure__", None) or ():
+        try:
+            inner = cell.cell_contents
+        except ValueError:
+            continue
+        if callable(inner) and _ends_by_removing(inner, depth + 1):
+            return True
+    return False
+
+
 check("a tool that writes a table and fails between making it and writing it leaves nothing in the memory "
       "workspace: the run of each of the eleven tools ends, however it ends, by removing what was not written",
       FailsMidway.there and "between making" in ended and not arcpy.Exists(FailsMidway.built) and in_memory() == []
-      and all(getattr(pyt, n_).execute.__qualname__.startswith("_folder_tables.") for n_ in TOOLS),
+      and all(_ends_by_removing(getattr(pyt, n_).execute) for n_ in TOOLS)
+      and not _ends_by_removing(lambda *a: None),
       (FailsMidway.there, ended, in_memory(),
-       [n_ for n_ in TOOLS if not getattr(pyt, n_).execute.__qualname__.startswith("_folder_tables.")]))
+       [n_ for n_ in TOOLS if not _ends_by_removing(getattr(pyt, n_).execute)]))
 
 # The three Mahalanobis tools know their own suggestion again by its WHOLE path. They knew it by its name alone,
 # without folder or ending: a user who typed .csv in place of .dbf, or moved the table to another folder or

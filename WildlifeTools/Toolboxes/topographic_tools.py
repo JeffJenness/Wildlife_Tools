@@ -2975,6 +2975,7 @@ def _slope_zonal_points(in_zone, zone_field, band, gt, W, H, nodata, rsr,
     if n_null:
         _warn(messages, "{:,} point(s) have a NULL zone value and were "
                         "skipped.".format(n_null))
+    _at2._points_outside(in_zone, zone_field, keys_, xs, ys, gt, W, H, messages)
     if not keys_:
         _warn(messages, "No usable zone points were found.")
         return

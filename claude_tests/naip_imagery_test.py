@@ -1113,8 +1113,8 @@ with StandIn() as web:
               q.query)
         check("... its answer: newest first, each with its day, its cell size in meters and its bands when the catalog "
               "gives them; a row with no year left out",
-              rows == [(2023, "2023-07-23", 0.3, "KS", 4), (2023, "", 0.3048, "KS", None),
-                       (2021, "2021-06-11", 0.6, "KS", None)], rows)
+              rows == [(2023, "2023-07-23", 0.3, "KS", 4, "m_2"), (2023, "", 0.3048, "KS", None, "m_3"),
+                       (2021, "2021-06-11", 0.6, "KS", None, "m_1")], rows)
         check("... and it is asked for the newest first (it answers with 50 rows at most) and for the band counts",
               q.one("orderByFields") == "Year DESC" and "band_count" in q.one("outFields"), q.query)
         web.forget()
@@ -1703,6 +1703,44 @@ raises("the tile source whose newest year has three bands: an error, since there
                      service=Tiles([A, B], rows=[(2024, "2024-05-01", 0.3, "KS", 3), (2023, "2023-07-20", 1.0, "KS", 4)])),
        "has 3 bands")
 check("... and nothing was written", not os.path.exists(os.path.join(folder, "tiles3.tif")))
+# imagery that is not NAIP by its names (27 December 2026: The National Map's catalog holds four-band imagery of
+# Alaska of 2020 named Alaska_state_20Q3_..., with no cell size; one request, at Jeff's word)
+check("a NAIP image's name begins with m; an empty name tells nothing; another name is not a NAIP image's",
+      N.naip_name("m_3511101_ne_12_060_20210619") and N.naip_name("M_3511101_ne_12_060_20210619") and N.naip_name("")
+      and N.naip_name(None) and not N.naip_name("Alaska_state_20Q3_022002001221") and not N.naip_name("ortho_1"))
+_ak = [(2020, "", None, "AK", 4, "Alaska_state_20Q3_02200200122%d" % i_) for i_ in range(5)]
+_w = N.not_naip_words(_ak, 2020, "USGS The National Map")
+check("the words for a year whose images are all of another kind: the names, what the raster is, and that the "
+      "catalog gives no cell size", _w is not None
+      and _w.startswith("The imagery of 2020 that USGS The National Map holds on the study area is not NAIP imagery, "
+                        "by the names of its images (Alaska_state_20Q3_022002001220; Alaska_state_20Q3_022002001221; "
+                        "Alaska_state_20Q3_022002001222 and 2 more).")
+      and "the raster is written, and it is not NAIP imagery." in _w
+      and "gives no cell size for the imagery of 2020 here, so the tool asks for cells of 0.6 m" in _w, _w)
+_mixed = [(2023, "2023-07-20", 1.0, "KS", 4, "m_1"), (2023, "2023-07-01", 1.0, "KS", 4, "city_ortho_7"),
+          (2021, "2021-06-15", 2.0, "KS", 4, "old_ortho")]
+_w = N.not_naip_words(_mixed, 2023, "USGS The National Map")
+check("... for a year with one such image among NAIP images: that image only, no word on the cell size, and "
+      "nothing of another year's images", _w is not None
+      and _w.startswith("1 of the 2 images of 2023 that USGS The National Map holds on the study area is not NAIP "
+                        "imagery, by its name (city_ortho_7).")
+      and "it is not NAIP imagery where that image lies." in _w and "cell size" not in _w and "old_ortho" not in _w, _w)
+check("... none for NAIP images, for rows that carry no name (an older stand-in), or for another year",
+      N.not_naip_words([(2023, "2023-07-20", 1.0, "KS", 4, "m_1"), (2023, "", 1.0, "KS", 4, "")], 2023, "x") is None
+      and N.not_naip_words([(2023, "2023-07-20", 1.0, "KS", 4)], 2023, "x") is None
+      and N.not_naip_words(_mixed, 2022, "x") is None)
+msgs = Msgs()
+got = N.run(os.path.join(folder, "tiles_other.tif"), study_area_layer=tri_fc, messages=msgs,
+            service=Tiles([A, B], rows=[(2023, "", None, "KS", 4, "Other_state_23Q3_1"),
+                                        (2023, "", None, "KS", 4, "Other_state_23Q3_2")]))
+check("a run on such imagery writes the raster and warns that it is not NAIP imagery, with the cell size it asked for",
+      os.path.exists(os.path.join(folder, "tiles_other.tif")) and got["year"] == 2023 and got["cell"] == 0.6
+      and "is not NAIP imagery, by the names of its images (Other_state_23Q3_1; Other_state_23Q3_2)" in msgs.all("warning")
+      and "asks for cells of 0.6 m" in msgs.all("warning"), (got.get("cell"), msgs.all("warning")[:400]))
+msgs = Msgs()
+N.run(os.path.join(folder, "tiles_named.tif"), study_area_layer=tri_fc, messages=msgs,
+      service=Tiles([A, B], rows=[(2023, "2023-07-20", 1.0, "KS", 4, "m_1"), (2023, "2023-07-01", 1.0, "KS", 4, "m_2")]))
+check("... and a run on NAIP images says no such thing", "not NAIP imagery" not in msgs.all(), msgs.all("warning")[:300])
 raises("the tile source with no imagery there: an error", N.NaipError,
        lambda: N.run(os.path.join(folder, "tiles0.tif"), study_area_layer=tri_fc, service=Tiles([A, B], rows=[])),
        "no NAIP imagery")

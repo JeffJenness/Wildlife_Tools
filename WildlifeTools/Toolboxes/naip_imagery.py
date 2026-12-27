@@ -106,6 +106,7 @@ PC_SITE = "https://planetarycomputer.microsoft.com/dataset/naip"
 PC_TERMS = "https://planetarycomputer.microsoft.com/terms"
 NAIP_SITE = "https://naip-usdaonline.hub.arcgis.com/"
 USGS = "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPPlus/ImageServer"
+USGS_CELL_UNKNOWN = 0.6              # the cell size asked for where that service's catalog gives none (meters)
 USGS_SITE = USGS                        # the service's own page: it says what the service holds (www.usgs.gov refuses scripts)
 
 SOURCE_PC = "Microsoft Planetary Computer (a choice of years)"
@@ -480,7 +481,7 @@ class NationalMap(object):
 
     def newest(self, box, cancelled=None, timeout=None):
         """What the service's catalog says of the imagery on ``box`` (degrees): a list of
-        (year, day, cell size in meters, state, bands), newest first. Empty when it has none there.
+        (year, day, cell size in meters, state, bands, name), newest first. Empty when it has none there.
         The catalog answers with 50 rows at most, so it is asked for the newest first."""
         q = {"f": "json", "geometry": "{},{},{},{}".format(*box), "geometryType": "esriGeometryEnvelope",
              "inSR": 4269, "spatialRel": "esriSpatialRelIntersects", "returnGeometry": "false",
@@ -534,7 +535,7 @@ class NationalMap(object):
                 bands = int(a.get("band_count"))
             except (TypeError, ValueError):
                 bands = None
-            rows.append((year, day, cell, str(a.get("State") or ""), bands))
+            rows.append((year, day, cell, str(a.get("State") or ""), bands, str(a.get("Name") or "").strip()))
         rows.sort(key=lambda r: (r[0], r[1], r[2] or 0.0, r[3]), reverse=True)
         return rows
 
@@ -803,6 +804,46 @@ def own_cells_only(words="USGS The National Map"):
     imagery and no mean; the mean needs the imagery's own cells, and the other source gives those."""
     return ("{} is read on the imagery's own cells only. Leave the cell size empty, or choose the other "
             "source, where a larger cell is the mean of the imagery's own cells that it covers.".format(words))
+
+
+def naip_name(name):
+    """False when an image's name in The National Map's catalog is not a NAIP image's. NAIP's images are named
+    m_<quadrangle>_<quarter>_<zone>_<cell size>_<date>. The service's own description says that it holds other
+    high resolution imagery as well, and on 27 December 2026 its catalog, asked for the rows of four bands
+    whose names do not begin with m, answered with imagery of Alaska of 2020 named Alaska_state_20Q3_...,
+    with no cell size (50 rows, and more than it sent). The rows of four bands of 2021 and later all had names
+    that begin with m. An empty name tells nothing, and passes."""
+    name = str(name or "").strip()
+    return (not name) or name[:1].lower() == "m"
+
+
+def not_naip_words(rows, year, words):
+    """The warning for imagery of ``year`` that is not NAIP by its names (rows of NationalMap.newest), or
+    None. It also says so when the catalog gives no cell size for the year's imagery."""
+    mine = [r for r in rows if r[0] == year]
+    other = [r[5] for r in mine if len(r) > 5 and not naip_name(r[5])]
+    if not other:
+        return None
+    names = sorted(set(other))
+    listed = "; ".join(names[:3]) + (" and {} more".format(n0(len(names) - 3)) if len(names) > 3 else "")
+    if len(other) == len(mine):
+        out = ("The imagery of {} that {} holds on the study area is not NAIP imagery, by the name{} of its "
+               "image{} ({}).".format(year, words, "" if len(mine) == 1 else "s", "" if len(mine) == 1 else "s",
+                                      listed))
+        where = "it is not NAIP imagery"
+    else:
+        out = ("{} of the {} images of {} that {} holds on the study area {} not NAIP imagery, by {} "
+               "({}).".format(n0(len(other)), n0(len(mine)), year, words, "is" if len(other) == 1 else "are",
+                              "its name" if len(other) == 1 else "their names", listed))
+        where = "it is not NAIP imagery where {}".format("that image lies" if len(other) == 1 else
+                                                         "those images lie")
+    out += (" That service holds other imagery as well as NAIP, and this tool reads what the service holds for "
+            "the place: the raster is written, and {}.".format(where))
+    if not [r for r in mine if r[2]]:
+        out += (" The catalog gives no cell size for the imagery of {} here, so the tool asks for cells of "
+                "{:g} m: they may be finer than the imagery's own, and then hold no more detail than it "
+                "has.".format(year, USGS_CELL_UNKNOWN))
+    return out
 
 
 def size_sentence(plan, n_images, service, ndvi=False, ndwi=False, year=None, own=None):
@@ -2078,7 +2119,10 @@ def _run(out_raster, study_area_layer=None, extent=None, year=None, source=None,
                 keep(the_year)                               # that year alone: no other year shows under it
             got_days = sorted(r[1] for r in rows if r[0] == the_year and r[1])
             days = (got_days[0], got_days[-1]) if got_days else ("", "")
-            own_cell = min([r[2] for r in rows if r[0] == the_year and r[2]] or [0.6])
+            own_cell = min([r[2] for r in rows if r[0] == the_year and r[2]] or [USGS_CELL_UNKNOWN])
+            other = not_naip_words(rows, the_year, service.words)
+            if other:
+                warn(other)
             epsg = utm_epsg((box[0] + box[2]) / 2.0)
             snap = None
             n_images = len([r for r in rows if r[0] == the_year])

@@ -2342,6 +2342,8 @@ def daily_day_end(day, offset, obs=None):
     return day_ordinal(day) * 24 - offset + hours
 
 
+SEAM_MOST_SHARED = 12                # a 24-hour total with more hours than these in the day before is left out of
+#                                      a month's total (Jeff, 25 December 2026: "count it at exactly 12 hours")
 SEAM_HOURS = "hours"                 # the first built day's precipitation: the hours after NOAA's last day ended
 SEAM_TOTAL = "total"                 # ... or its 24-hour total, part of which NOAA's last day also holds
 
@@ -2372,10 +2374,23 @@ def seam_precip(store, row, end, daily_end):
         return SEAM_HOURS, len(hours), shared, True
     if "PRCP" not in row.values:
         return None                      # no 24-hour total either: a built day without precipitation, as any
-    counted = shared <= 12
+    counted = shared <= SEAM_MOST_SHARED
     row.prcp_how = "{}, {} h also in the day before".format(row.prcp_how or "24-hour total", shared)
     row.month_skip = not counted
     return SEAM_TOTAL, 24 - shared, shared, counted
+
+
+_SEAM_SHARED = re.compile(r"(\d+) h also in the day before")
+
+
+def seam_left_out(prcp_how):
+    """True when a daily row's Prcp_How says that more than half of the day's 24 hours are also in the day
+    before (the words seam_precip writes): its precipitation is left out of a month's total. The Summarize
+    Weather Station Data tool reads the table of days and makes its own months, so it reads the rule from the
+    row (tracker entry 52: until 27 December 2026 it counted such a day, and its months then differed from this
+    tool's own)."""
+    m = _SEAM_SHARED.search(str(prcp_how or ""))
+    return bool(m) and int(m.group(1)) > SEAM_MOST_SHARED
 
 
 def _vector_mean(pairs):

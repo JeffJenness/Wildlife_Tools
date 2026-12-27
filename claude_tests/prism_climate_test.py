@@ -607,6 +607,20 @@ check("reissued: PRISM is asked once for the grids in doubt", svc6.asked_release
 check("reissued: only the reissued grid is fetched again",
       svc6.fetched == [("an", P.RES_4KM, "ppt", "202608")] and r6["refreshed"] == 1 and r6["reused"] == 1, svc6.fetched)
 check("reissued: said", any("PRISM has reissued it since" in s for s in log6.said), log6.said)
+# the date of access in the citation (tracker entry 85, 27 December 2026: it gave the day of the run, also for a
+# grid that an earlier run had fetched)
+_ds = netCDF4.Dataset(r6["path"])
+_cite_in_file = _ds.citation
+_ds.close()
+check("citation: the date of access is the span of days on which the file's grids were fetched: the kept grid's "
+      "own day and the day of this run, in the result and in the file",
+      r6["citation"] == "PRISM Group, Oregon State University, " + P.SITE + ", accessed 1 Oct 2026 to 21 Nov 2026."
+      and _cite_in_file == r6["citation"], (r6["citation"], _cite_in_file))
+check("citation: one day when every grid was fetched on it; the day of the run when there is no grid's day",
+      P.access_words([datetime.date(2026, 10, 1)] * 3, TODAY) == "1 Oct 2026" and P.access_words([], TODAY) == "21 Nov 2026"
+      and P.access_words([datetime.date(2026, 11, 21), datetime.date(2025, 12, 30), datetime.date(2026, 1, 2)], TODAY)
+      == "30 Dec 2025 to 21 Nov 2026" and P.access_note(P.citation_words([], TODAY)) == ""
+      and "first and the last of those days" in P.access_note(r6["citation"]))
 
 # ---- the limit on a download ---------------------------------------------------------------------------------
 svc7 = FakeService()
@@ -1183,8 +1197,15 @@ check("run in Pro: written from the kept files", os.path.isfile(out11) and r11["
 check("run in Pro: the folder it was given is remembered, and it says so",
       P.same_folder(P.remembered_folder(), os.path.join(work, "run1", "PRISM_downloads")) and r11["remembered"]
       and any("in this project or any other: the tool remembers the folder" in s for s in m.lines), m.lines)
-check("run in Pro: says how to cite and how to see the file",
-      any("accessed 21 Nov 2026" in s for s in m.lines) and any("choose Multidimensional Data. " in s for s in m.lines)
+# (the grids are kept files that this suite's earlier runs fetched, so their day of access is the day the suite
+#  runs, not the clock the run is given: tracker entry 85)
+_kept_days = [datetime.date.fromtimestamp(os.path.getmtime(P.kept_path(os.path.join(work, "run1", "PRISM_downloads"),
+                                                                        "an", P.RES_4KM, "ppt", tok_)))
+              for tok_ in ("201901", "201906", "201907")]
+check("run in Pro: says how to cite, with the day the kept grids were fetched, and how to see the file",
+      any("accessed " + P.access_words(_kept_days, TODAY) + "." in s for s in m.lines)
+      and not any("accessed 21 Nov 2026" in s for s in m.lines)
+      and any("choose Multidimensional Data. " in s for s in m.lines)
       and any("very long-term trends" in s for s in m.lines), m.lines)
 check("run in Pro: metadata written without complaint", not any("metadata" in s for s in m.warnings), m.warnings)
 

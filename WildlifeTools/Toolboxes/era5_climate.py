@@ -1539,37 +1539,41 @@ def window_for_box(dataset, box, margin=1, per=None):
     j1 = int(math.ceil(north * per + 0.5 - tiny)) - 1 + margin
     own_east = k1 - margin                                   # the east-most column that holds a part of the box
     within = west >= -180.0 and east <= 180.0
-    if within:
-        k0, k1 = max(k0, -180 * per), min(k1, 180 * per - 1)    # a rectangle that ends at the meridian stops there
+    # The cells centered ON the meridian hold the last half cell before it (179.875 to 180 for cells of a
+    # quarter degree) and are the west-most column of the grid, at 180 W. A rectangle that reaches into that
+    # half cell from the west has a strip that only those cells hold, so its cells run on past the meridian
+    # to take them in, with the added cells beyond them (``reach``): the same form as a rectangle given with
+    # an east edge past 180. Until 2026-12-25 such a rectangle stopped at the meridian without a word
+    # (independent review); from then until 2026-12-27 the run warned and named a rectangle to type. Copernicus
+    # was seen to take the form for ERA5 (25 December 2026) and for ERA5-Land (27 December 2026).
+    reach = within and own_east >= 180 * per
+    if within and not reach:
+        k0, k1 = max(k0, -180 * per), min(k1, 180 * per - 1)    # a rectangle that ends before that half cell
     elif k1 - k0 + 1 >= 360 * per:
         k0, k1 = -180 * per, 180 * per - 1                   # the whole circle: every cell once, from 180 W
+        reach = False                                        # (the cells on the meridian are its first column)
     j0, j1 = max(j0, -90 * per), min(j1, 90 * per)
     if k1 < k0:
         k1 = k0
     if j1 < j0:
         j1 = j0
     window = Window(dataset, k0, j1, k1 - k0 + 1, j1 - j0 + 1, per)
-    # The cells centered ON the meridian hold the last half cell before it (179.875 to 180 for cells of a
-    # quarter degree) and are the west-most column of the grid, at 180 W. A rectangle that reaches into that
-    # half cell from the west therefore has a strip that no cell of its window holds: ``cut_east`` is where the
-    # window's cells end, and the run says so (``meridian_cut_words``). Until 2026-12-25 it did not (independent
-    # review).
-    window.cut_east = (180 * per - 0.5) / per if (within and own_east > k1) else None
+    window.took_meridian = (180 * per - 0.5) / per if reach else None    # where the last half cell begins
     return window
 
 
-def meridian_cut_words(window, box, what="cells"):
-    """The warning for a study area that reaches into the last half cell before the 180th meridian from the
-    west, or None: the cells that hold that strip are centered on the meridian and are not in the file."""
-    edge = getattr(window, "cut_east", None)
+def meridian_taken_words(window, box, what="cells"):
+    """What a run says of a study area that reaches into the last half cell before the 180th meridian from
+    the west, or None: the cells that hold that strip are centered on the meridian, and the file takes them
+    in by running on past 180."""
+    edge = getattr(window, "took_meridian", None)
     if edge is None:
         return None
-    west, east = float(box[0]), float(box[2])
+    last = window.lon_centers()[-1]
     return ("The study area reaches to {} degrees east, into the last half cell before the 180th meridian. The "
-            "{} that hold the strip from {} to 180 degrees are centered on the meridian itself; the file stops "
-            "at the meridian and does not hold them. To have them, give a rectangle as the study area with an "
-            "east edge past 180 (west {}, east {}, say): the longitudes of the file then run on past 180.".format(
-                _num(east), what, _num(edge), _num(west), _num(180.0 + 2.0 * window.cell)))
+            "{} that hold the strip from {} to 180 degrees are centered on the meridian itself, so the file "
+            "takes them in: its longitudes run on past 180, to {}, as those of Copernicus's own files "
+            "do.".format(_num(float(box[2])), what, _num(edge), _lon_words(last)))
 
 
 def _zone_term(lat_degrees):
@@ -3153,9 +3157,9 @@ def build(out_nc, box, dataset=SET_ERA5, time_step=STEP_DAILY, elements=None, da
                  wait_words(expected), "the one request" if len(asks) == 1 else "the {} requests".format(n0(len(asks))),
                  "" if plan_only else "; the run can be cancelled at any time, and nothing is then written"))
     for p in pieces:
-        cut = meridian_cut_words(p.window, box, "cells" if p.grid == GRID_MAIN else "cells of the ocean waves")
-        if cut:
-            warn(cut)
+        took = meridian_taken_words(p.window, box, "cells" if p.grid == GRID_MAIN else "cells of the ocean waves")
+        if took:
+            say(took)
     if time_step == STEP_DAILY:
         say("The days run from midnight to midnight of the clock {}.".format(offset_words(offset)))
     elif time_step == STEP_MONTHLY:

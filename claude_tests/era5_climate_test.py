@@ -136,7 +136,12 @@ check("180 degrees: a band given from below -180 to east of Greenwich (-200 to 1
       and (w.lon_centers()[0], w.lon_centers()[-1]) == (-200.0, 100.0) and w.cols == 1201 and crosses(w)
       and (w.area()[1], w.area()[3]) == (160.0, 100.0), str(w and (w.lon_centers()[0], w.lon_centers()[-1], w.area())))
 w = cells_of((170.0, 0.0, 180.0, 5.0))
-check("180 degrees: a rectangle that ends AT the meridian stops there, as before",
+check("180 degrees: a rectangle that ends AT the meridian holds the last half cell before it, so its cells run on "
+      "to take in the cells centered on the meridian and the cell added beyond (27 December 2026)",
+      w.lon_centers()[-1] == 180.25 and crosses(w) and w.area()[1] == 169.75 and w.area()[3] == -179.75,
+      (w.lon_centers()[-3:], w.area()))
+w = cells_of((170.0, 0.0, 179.8, 5.0))
+check("180 degrees: ... and one that ends before that half cell stops at the meridian, as before",
       w.lon_centers()[-1] == 179.75 and not crosses(w) and w.area()[1] == 169.75)
 for bad in ((10.0, 0.0, 5.0, 1.0), (-200.0, 0.0, 170.0, 1.0), (-400.0, 0.0, -390.0, 1.0), (0.0, 5.0, 10.0, 1.0),
             (0.0, 0.0, 10.0, 91.0)):
@@ -2181,33 +2186,60 @@ check("a coordinate a hair past 180 or 90 is the edge itself; one that is farthe
       and snap_(-180.0, 180.0) == -180.0, snap_(180.0000000000001, 180.0))
 
 # -- the column of cells centered on the meridian
+# (27 December 2026: the tool takes those cells by itself. Until then it stopped at the meridian and named a
+# rectangle to type.)
+took_ = lambda w__: getattr(w__, "took_meridian", "none")
 w_ = E.window_for_box(E.SET_ERA5, (179.95, -17.0, 179.95, -17.0))
-check("180 degrees: a point at 179.95 E: the window stops at the meridian, and knows that the point's own cell is "
-      "not in it", w_.lon_centers() == [179.75] and getattr(w_, "cut_east", None) == 179.875, (w_.lon_centers(), getattr(w_, "cut_east", "none")))
+check("180 degrees: a point at 179.95 E: the window runs on past the meridian to take in the point's own cell, "
+      "which is centered on it, and the cell added beyond", w_.lon_centers() == [179.75, 180.0, 180.25]
+      and took_(w_) == 179.875 and w_.area()[1] == 179.75 and w_.area()[3] == -179.75,
+      (w_.lon_centers(), took_(w_), w_.area()))
 w_ = E.window_for_box(E.SET_LAND, (179.2, -18.0, 179.96, -16.0))
-check("180 degrees: ... for ERA5-Land's cells the last half cell begins at 179.95",
-      abs((getattr(w_, "cut_east", None) or 0) - 179.95) < 1e-9 and abs(w_.lon_centers()[-1] - 179.9) < 1e-9, getattr(w_, "cut_east", "none"))
-check("180 degrees: a rectangle whose own cells are all there is not cut (only its added cell is), and neither is "
-      "one west of the meridian, one across it, or one far from it",
-      all(getattr(E.window_for_box(E.SET_ERA5, b_), "cut_east", "none") is None for b_ in (
-          (179.2, -18.0, 179.8, -16.0), (-179.95, -17.0, -179.95, -17.0), (179.0, -18.0, 181.0, -17.0), BOX)),
-      [getattr(E.window_for_box(E.SET_ERA5, b_), "cut_east", "none") for b_ in (
+check("180 degrees: ... for ERA5-Land's cells the last half cell begins at 179.95, and the rectangle asked for is "
+      "of the form Copernicus took on 27 December 2026 (west 179.x, east -179.9)",
+      abs((took_(w_) if took_(w_) != "none" else 0) - 179.95) < 1e-9 and abs(w_.lon_centers()[-1] - 180.1) < 1e-9
+      and abs(w_.area()[1] - 179.1) < 1e-9 and abs(w_.area()[3] + 179.9) < 1e-9, (took_(w_), w_.lon_centers()[-3:], w_.area()))
+w_ = E.window_for_box(E.SET_ERA5, (178.0, -18.0, 180.0, -16.0))
+check("180 degrees: a rectangle that ends at exactly 180 holds the half cell too, and takes the cells in",
+      took_(w_) == 179.875 and w_.lon_centers()[-2:] == [180.0, 180.25], (took_(w_), w_.lon_centers()[-3:]))
+check("180 degrees: a rectangle that ends before the last half cell stops at the meridian as before (only its "
+      "added cell is lost), and neither one west of the meridian, one across it, nor one far from it is touched",
+      all(took_(E.window_for_box(E.SET_ERA5, b_)) is None for b_ in (
+          (179.2, -18.0, 179.8, -16.0), (-179.95, -17.0, -179.95, -17.0), (179.0, -18.0, 181.0, -17.0), BOX))
+      and E.window_for_box(E.SET_ERA5, (179.2, -18.0, 179.8, -16.0)).lon_centers()[-1] == 179.75
+      and E.window_for_box(E.SET_ERA5, (179.2, -18.0, 179.875, -16.0)).lon_centers()[-1] == 179.75,
+      [took_(E.window_for_box(E.SET_ERA5, b_)) for b_ in (
           (179.2, -18.0, 179.8, -16.0), (-179.95, -17.0, -179.95, -17.0), (179.0, -18.0, 181.0, -17.0), BOX)])
+w_ = E.window_for_box(E.SET_ERA5, (-180.0, -18.0, 180.0, -16.0))
+w2_ = E.window_for_box(E.SET_ERA5, (-179.5, -18.0, 179.95, -16.0))
+check("180 degrees: a band round the whole globe holds every column once, the cells on the meridian among them, "
+      "and is not said to run on past 180", w_.cols == 1440 and w2_.cols == 1440 and took_(w_) is None
+      and took_(w2_) is None and w_.lon_centers()[0] == -180.0 and w_.lon_centers()[-1] == 179.75,
+      (w_.cols, w2_.cols, took_(w_), took_(w2_)))
+w_ = E.window_for_box(E.SET_ERA5, (-179.0, -18.0, 179.95, -16.0))
+check("180 degrees: a band that is nearly the whole globe and reaches the last half cell holds no column twice",
+      w_.cols == 1439 and len(set(int(round(c_ * 4)) % 1440 for c_ in w_.lon_centers())) == 1439
+      and took_(w_) == 179.875, (w_.cols, took_(w_)))
 del warned[:]
+del said[:]
 near_ = (179.2, -18.0, 179.95, -16.0)
 out_, err_ = tried(lambda: E.build(os.path.join(work, "near180.nc"), near_, E.SET_ERA5, E.STEP_DAILY, "t2m",
                                    "2025-01-10", "2025-01-10", day_offset=0, service=Fake(), **kw))
-cut_ = [w for w in warned if "last half cell before the 180th meridian" in w]
-check("180 degrees: a run on a study area that reaches into the last half cell says which strip the file does not "
-      "hold, and how to get it", err_ is None and len(cut_) == 1
-      and "reaches to 179.95 degrees east" in cut_[0] and "from 179.875 to 180 degrees" in cut_[0]
-      and "west 179.2, east 180.5" in cut_[0], (repr(err_), warned))
+took_said_ = [w for w in said if "last half cell before the 180th meridian" in w]
+check("180 degrees: a run on a study area that reaches into the last half cell takes the cells on the meridian in "
+      "and says so, in a message and not a warning", err_ is None and len(took_said_) == 1
+      and "reaches to 179.95 degrees east" in took_said_[0] and "from 179.875 to 180 degrees" in took_said_[0]
+      and "run on past 180, to 180.25 (179.75 W)" in took_said_[0]
+      and not [w for w in warned if "last half cell" in w]
+      and out_ is not None and out_["window"].lon_centers()[-2:] == [180.0, 180.25],
+      (repr(err_), took_said_, [w for w in warned if "half cell" in w]))
 del warned[:]
+del said[:]
 out_, err_ = tried(lambda: E.build(os.path.join(work, "past180.nc"), (179.2, -18.0, 180.5, -16.0), E.SET_ERA5,
                                    E.STEP_DAILY, "t2m", "2025-01-10", "2025-01-10", day_offset=0, service=Fake(), **kw))
-check("180 degrees: ... and the rectangle that message offers holds the strip, with no such message",
+check("180 degrees: ... and a rectangle given with an east edge past 180 holds the strip, with no such message",
       err_ is None and out_ is not None and 180.0 in out_["window"].lon_centers()
-      and not [w for w in warned if "last half cell" in w], (repr(err_), warned))
+      and not [w for w in warned + said if "last half cell" in w], (repr(err_), warned))
 
 # -- variables that come with different hours
 first_ = day0("2025-03-01")

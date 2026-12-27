@@ -2607,6 +2607,12 @@ def _run_zonal_raster(in_zone, band, gt, W, H, nodata, rsr, acc, zone_order,
                 feed(key, arr[sel & afinite])
             done += 1
             _mh.phase_step(done, nblocks)
+        try:
+            words = outside_words(_zone_raster_outside(zband, zW, zH, zgt, znodata, gt, W, H), "cells")
+            if words:
+                _warn(messages, words)
+        except Exception:
+            pass
     finally:
         zsrc = None
         if zcopy:
@@ -2647,6 +2653,7 @@ def _run_zonal_points(in_zone, zone_field, band, gt, W, H, nodata, rsr,
     if n_null:
         _warn(messages, "{:,} point(s) have a NULL zone value and were "
                         "skipped.".format(n_null))
+    _points_outside(in_zone, zone_field, keys_, xs, ys, gt, W, H, messages)
     n_pts = len(keys_)
     if n_pts == 0:
         _warn(messages, "No usable zone points were found.")
@@ -2745,6 +2752,153 @@ def _raster_extent_polygon(gt, W, H, rsr):
         arcpy.Point(x1, y0), arcpy.Point(x0, y0)]), rsr)
 
 
+# ---------------------------------------------------------------------------
+#  zones that lie partly beyond the raster (tracker entry 15; Jeff, 27 December 2026: "add a warning, with an
+#  area percentage saying how much of each zone was out of the raster extent"). Until then a zone that reached
+#  beyond the raster was summarized from the part on it and nothing was said. Shared by Aspect Zonal Statistics
+#  and Slope Zonal Statistics.
+# ---------------------------------------------------------------------------
+OUTSIDE_FLOOR = 0.05                 # per cent: a smaller share beyond the raster is not said (it would read 0.0)
+
+
+def _raster_box(gt, W, H):
+    """The raster's rectangle as (xmin, ymin, xmax, ymax)."""
+    return (gt[0], gt[3] - H * abs(gt[5]), gt[0] + W * gt[1], gt[3])
+
+
+def _zone_measures(in_zone, zone_field, shape_type):
+    """The measure of EVERY feature that the zone layer shows, also of those the run's own cursor passes over
+    because they lie beyond the raster: ({zone: the sum}, {object ID: the feature's measure}). The measure is
+    a polygon's area, a polyline's length (both in the layer's own units, read without building the shapes)
+    or 1 for a point. In a layer of longitude and latitude a polygon's area is multiplied by the cosine of its
+    latitude, so that polygons far apart in latitude are weighed nearly by their true areas."""
+    import arcpy
+    token = {"Polygon": "SHAPE@AREA", "Polyline": "SHAPE@LENGTH"}.get(shape_type)
+    geographic = False
+    if shape_type == "Polygon":
+        try:
+            geographic = arcpy.Describe(in_zone).spatialReference.type == "Geographic"
+        except Exception:
+            geographic = False
+    fields = ["OID@", zone_field] + ([token] if token else []) + (["SHAPE@XY"] if geographic else [])
+    totals, own = {}, {}
+    with arcpy.da.SearchCursor(in_zone, fields) as cur:
+        for row in cur:
+            if row[1] is None:
+                continue
+            m = 1.0 if token is None else float(row[2] or 0.0)
+            if geographic and row[3] is not None and row[3][1] is not None:
+                m *= max(0.0, math.cos(math.radians(float(row[3][1]))))
+            totals[row[1]] = totals.get(row[1], 0.0) + m
+            own[row[0]] = m
+    return totals, own
+
+
+def _inside_fraction(geom, rect, box, shape_type):
+    """The share (0 to 1) of a polygon's area, or of a polyline's length, that lies on the raster's rectangle
+    (``rect`` the rectangle as a polygon, ``box`` its four numbers); None when it cannot be worked out."""
+    try:
+        e = geom.extent
+        if e.XMin >= box[0] and e.YMin >= box[1] and e.XMax <= box[2] and e.YMax <= box[3]:
+            return 1.0
+        if shape_type == "Polygon":
+            whole = float(geom.area)
+            if whole <= 0.0:
+                return 1.0
+            return max(0.0, min(1.0, float(geom.intersect(rect, 4).area) / whole))
+        whole = float(geom.length)
+        if whole <= 0.0:
+            return 1.0
+        return max(0.0, min(1.0, float(geom.intersect(rect, 2).length) / whole))
+    except Exception:
+        return None
+
+
+def outside_shares(totals, inside, unknown=()):
+    """{zone: the per cent of its measure that lies beyond the raster}, from the zones' whole measures and the
+    measures of their parts on the raster. A zone with no measure, or among ``unknown``, is left out."""
+    out = {}
+    for key, total in totals.items():
+        if key in unknown or not total or total <= 0.0:
+            continue
+        on = max(0.0, min(float(total), float(inside.get(key, 0.0))))
+        out[key] = 100.0 if on <= 0.0 else 100.0 * (1.0 - on / float(total))
+    return out
+
+
+def _per_cent(p):
+    return "more than 99.9%" if p > 99.9 else "{:.1f}%".format(p)
+
+
+def outside_words(shares, measure, most=8):
+    """The warning of the zones that lie partly or wholly beyond the raster's extent, or None. ``measure`` is
+    what the shares are shares of: area, length, points or cells. The zones with the largest shares are named."""
+    part = sorted(((p, str(k)) for k, p in shares.items() if OUTSIDE_FLOOR <= p < 100.0),
+                  key=lambda t: (-t[0], t[1]))
+    gone = sum(1 for p in shares.values() if p >= 100.0)
+    out = []
+    if part:
+        one = len(part) == 1
+        rest = len(part) - most
+        head = "{} partly beyond the raster's extent, and {} statistics are of the part on the raster only.".format(
+            "1 zone lies" if one else "{:,} zones lie".format(len(part)), "its" if one else "their")
+        if rest > 0:
+            # (Jeff, 27 December 2026: with more than 8, the report states that these are only the 8 largest)
+            head += " Only the {} zones with the largest shares are listed here, of the {:,}: {}.".format(
+                most, len(part), "the other zone has a smaller share" if rest == 1 else
+                "the other {:,} have smaller shares".format(rest))
+        out.append("{} The share of {} {} that is beyond the raster: {}.".format(
+            head, "its" if one else "each listed zone's" if rest > 0 else "each zone's", measure,
+            "; ".join("{} {}".format(k, _per_cent(p)) for p, k in part[:most])))
+    if gone:
+        out.append("{} wholly beyond the raster's extent and {} not summarized.".format(
+            "1 zone lies" if gone == 1 else "{:,} zones lie".format(gone), "is" if gone == 1 else "are"))
+    return " ".join(out) or None
+
+
+def _points_outside(in_zone, zone_field, keys_, xs, ys, gt, W, H, messages):
+    """Warns of the zones of points that lie partly or wholly beyond the raster's extent (never stops a run)."""
+    try:
+        totals, _own = _zone_measures(in_zone, zone_field, "Point")
+        box = _raster_box(gt, W, H)
+        inside = {}
+        for k, x, y in zip(keys_, xs, ys):
+            if box[0] <= x <= box[2] and box[1] <= y <= box[3]:
+                inside[k] = inside.get(k, 0.0) + 1.0
+        words = outside_words(outside_shares(totals, inside), "points")
+        if words:
+            _warn(messages, words)
+    except Exception:
+        pass
+
+
+def _zone_raster_outside(zband, zW, zH, zgt, znodata, gt, W, H):
+    """{zone: the per cent of the zone raster's cells of that zone whose centers lie beyond the input raster's
+    extent}; empty when the zone raster lies on the input raster altogether (nothing is then read)."""
+    box = _raster_box(gt, W, H)
+    zx = zgt[0] + (np.arange(zW) + 0.5) * zgt[1]
+    zy = zgt[3] - (np.arange(zH) + 0.5) * abs(zgt[5])
+    col_in = (zx >= box[0]) & (zx < box[2])
+    row_in = (zy > box[1]) & (zy <= box[3])
+    if col_in.all() and row_in.all():
+        return {}
+    total, inside = {}, {}
+    step = max(1, 4000000 // max(1, zW))
+    for rs in range(0, zH, step):
+        n = min(step, zH - rs)
+        z = zband.ReadAsArray(0, rs, zW, n)
+        ok = np.ones(z.shape, bool) if znodata is None else (z != znodata)
+        ok = _mh.mask_band_valid(zband, ok, 0, rs)
+        if not ok.any():
+            continue
+        for where, into in ((ok, total), (ok & row_in[rs:rs + n][:, None] & col_in[None, :], inside)):
+            if where.any():
+                vals, counts = np.unique(z[where], return_counts=True)
+                for v, c in zip(vals.tolist(), counts.tolist()):
+                    into[int(v)] = into.get(int(v), 0.0) + float(c)
+    return outside_shares(total, inside)
+
+
 def _zone_cursor(in_zone, fields, rsr, gt, W, H, messages, what):
     """SearchCursor over the zone features restricted (when this arcpy
     supports spatial_filter) to features INTERSECTING the raster's extent:
@@ -2823,14 +2977,28 @@ def _run_zonal_shapes(in_zone, zone_field, shape_type, band, gt, W, H,
     n_null = 0
     n_curved = 0
     min_cs = min(gt[1], abs(gt[5]))
-    with _zone_cursor(in_zone, [zone_field, "SHAPE@"], rsr, gt, W, H,
+    # the share of every zone that lies beyond the raster (the warning of outside_words): the measure of every
+    # feature of the layer, then the part of each feature read here that is on the raster's rectangle
+    try:
+        totals, own = _zone_measures(in_zone, zone_field, shape_type)
+        rect, box = _raster_extent_polygon(gt, W, H, rsr), _raster_box(gt, W, H)
+    except Exception:
+        totals = own = rect = box = None
+    inside, unknown = {}, set()
+    with _zone_cursor(in_zone, [zone_field, "SHAPE@", "OID@"], rsr, gt, W, H,
                       messages, "features") as cur:
-        for key, geom in cur:
+        for key, geom, oid in cur:
             if geom is None:
                 continue
             if key is None:
                 n_null += 1
                 continue
+            if totals is not None:
+                frac = _inside_fraction(geom, rect, box, shape_type) if oid in own else None
+                if frac is None:
+                    unknown.add(key)
+                else:
+                    inside[key] = inside.get(key, 0.0) + own[oid] * frac
             # TRUE-CURVE geometries (circles, arcs) expose only their arc
             # endpoints when the vertices are read, which would collapse a
             # circle to a degenerate 2-3 point 'polygon' containing nothing.
@@ -2850,6 +3018,14 @@ def _run_zonal_shapes(in_zone, zone_field, shape_type, band, gt, W, H,
     if n_null:
         _warn(messages, "{:,} feature(s) have a NULL zone value and were "
                         "skipped.".format(n_null))
+    if totals is not None:
+        try:
+            words = outside_words(outside_shares(totals, inside, unknown),
+                                  "area" if shape_type == "Polygon" else "length")
+            if words:
+                _warn(messages, words)
+        except Exception:
+            pass
     if not groups:
         _warn(messages, "No usable zone features were found.")
         return

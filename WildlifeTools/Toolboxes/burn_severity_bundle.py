@@ -721,6 +721,85 @@ def fill_values(kind, classes, a, nodata, np):
     return fills
 
 
+# A continuous raster -> the class raster of the same fire, made on the same cells (MTBS only: the pair that was
+# measured, see measured_zeros).
+ZERO_PARTNER = {"dnbr": "dnbr6"}
+ZERO_FILL = -32768
+
+
+def measured_zeros(rasters, product, src, a, np):
+    """Which cells of 0 in a continuous raster are MEASUREMENTS and not cells without data, or None where that
+    cannot be told. ``rasters`` are the fire's bundle rasters (product -> path).
+
+    MTBS's dNBR files mostly declare 0 as their "no data" value, and 0 is the fill around the image. But a dNBR
+    of exactly 0 is also a measurement: no change. MTBS's page of product descriptions says nothing of it (read
+    27 December 2026), so the data were measured, on the 13 MTBS fires of one bundle: inside the perimeters 772
+    cells held 0, about as many as held -1 or +1, in patches of 1 to 3 cells, none of them joined to the fill;
+    and at those cells MTBS's own class raster (dnbr6) held "Unburned to Low" at 759, its mask class at 4 and 0
+    at 9, and the RdNBR raster held values. So (Jeff, 27 December 2026) a cell of 0 is a value where the class
+    raster of the same fire holds a class that is not its mask, and is without data everywhere else, as the
+    file declares. Only where the two rasters are on the same cells."""
+    partner = ZERO_PARTNER.get(str(product).lower())
+    key = next((k for k in rasters if str(k).lower() == partner), None) if partner else None
+    if key is None or PRODUCTS.get(partner, (None, None))[1] is None:
+        return None
+    try:
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        own, other = gdal.Open(src), gdal.Open(rasters[key])
+        if other.RasterCount != 1 or (other.RasterXSize, other.RasterYSize) != (own.RasterXSize, own.RasterYSize):
+            return None
+        g0, g1 = own.GetGeoTransform(), other.GetGeoTransform()
+        if any(abs(p - q) > 1e-6 * max(1.0, abs(g0[1])) for p, q in zip(g0, g1)):
+            return None
+        c = other.GetRasterBand(1).ReadAsArray()
+        own = other = None
+    except Exception:                                            # noqa: BLE001
+        return None
+    if c.shape != a.shape:
+        return None
+    classes = [int(k["value"]) for k in PRODUCTS[partner][1] if not k.get("mask")]
+    return (a == 0) & np.isin(c, classes)
+
+
+def keep_measured_zeros(tif, measured, into=ZERO_FILL):
+    """In a one-band GeoTIFF whose "no data" value is 0: rewrites every cell of 0 that is not in ``measured`` as
+    ``into`` and declares ``into`` as the "no data" value, so that the measured cells of 0 are values. Only
+    ever used on this tool's scratch copy of a bundle raster."""
+    from osgeo import gdal
+
+    gdal.UseExceptions()
+    ds = gdal.Open(tif, gdal.GA_Update)
+    band = ds.GetRasterBand(1)
+    a = band.ReadAsArray()
+    a[(a == 0) & ~measured] = into
+    band.WriteArray(a)
+    band.SetNoDataValue(float(into))
+    band.FlushCache()
+    ds = None
+
+
+def zeros_kept_words(kept):
+    """What a run says of the cells of 0 it kept as values: ``kept`` is [(raster name, cells), ...]."""
+    if not kept:
+        return None
+    one = len(kept) == 1
+    cells = sum(n for _name, n in kept)
+    return ("In {} ({}), {} of 0 {} kept as {}. The bundle's file declares 0 as its \"no data\" value, which it is "
+            "around the image; but at {} the class raster of the same fire holds a severity class, so {} "
+            "that did not change between the two images and not {} without data. The {} -32768 as "
+            "{} \"no data\" value in place of 0, and {} other cells of 0 are NoData as before.".format(
+                "1 dNBR raster" if one else "{} dNBR rasters".format(n0(len(kept))),
+                "; ".join(name for name, _n in kept[:6]) + (" ..." if len(kept) > 6 else ""),
+                "1 cell" if cells == 1 else "{} cells".format(n0(cells)), "is" if cells == 1 else "are",
+                "a value" if cells == 1 else "values",
+                "that cell" if cells == 1 else "those cells",
+                "it is a cell" if cells == 1 else "they are cells", "a cell" if cells == 1 else "cells",
+                "copy declares" if one else "copies declare", "its" if one else "their",
+                "its" if one else "their"))
+
+
 def merge_fill(tif, values, into):
     """Rewrites the cells of a one-band GeoTIFF that hold any of ``values``
     as ``into``. Only ever used on this tool's scratch copy of a bundle
@@ -1052,6 +1131,7 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
     shared = set(k for ks in by_name.values() if len(ks) > 1 for k in ks)
     named_with_id = []
     still_open = []              # rasters of an earlier run, in a folder, that a program holds open
+    zeros_kept = []              # (raster, cells) of the cells of 0 kept as values (measured_zeros)
     had = set()                       # (program, fire ID, product) already written in this run
     for key in sorted(fires):
         program, event, map_id = key
@@ -1105,10 +1185,24 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
             # of those values, and where the cells use more than one the others are rewritten as the first
             fix = None
             fills = fill_values(kind, classes, a, nodata, np)
+            # a dNBR of 0 that MTBS's own class raster shows to be a measurement stays a value (measured_zeros):
+            # told from the bundle's own cells, before any other fill value is rewritten as 0
+            measured = None
+            if (bands == 1 and kind == "continuous" and fills and fills[0] == 0 and a.dtype.kind == "i"
+                    and a.dtype.itemsize >= 2):
+                measured = measured_zeros(d["rasters"], product, src, a, np)
+                if measured is not None and not bool(measured.any()):
+                    measured = None
             if len(fills) > 1 and bands == 1:          # (an image of several bands is copied as it is)
                 merge_fill(tmp, fills[1:], fills[0])
                 a = a.copy()
                 a[np.isin(a, fills[1:])] = fills[0]
+            if measured is not None:
+                keep_measured_zeros(tmp, measured)
+                a = a.copy()
+                a[(a == 0) & ~measured] = ZERO_FILL
+                fills = [ZERO_FILL]
+                zeros_kept.append((os.path.basename(final), int(measured.sum())))
             if fills and fills[0] != nodata:
                 fix = fills[0]
             write_stats = B.write_statistics(tmp, also_nodata=fix)
@@ -1179,6 +1273,8 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
     id_words = B.named_with_id_words(named_with_id, programs[0] if len(programs) == 1 else "program")
     if id_words:
         say(id_words)
+    if zeros_kept_words(zeros_kept):
+        say(zeros_kept_words(zeros_kept))
     if still_open:
         warn("{} of an earlier run could not be replaced, most likely because {} open in ArcGIS Pro or in "
              "another program: {}{}. {} left exactly as {}, and {} not in this run's summary. To replace {}, "

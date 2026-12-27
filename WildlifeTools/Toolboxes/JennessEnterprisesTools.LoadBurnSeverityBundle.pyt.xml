@@ -12,7 +12,7 @@
 
 <b>What the percentages are of.</b> The cells the program assessed. Cells outside the fire, cells without data, and the program's mask classes (cloud, smoke, developed land) are not in the total. A mask class is listed with its area and no percent.
 
-<b>Statistics.</b> The tool computes each raster's statistics itself and stores them with the raster. The statistics stored with a continuous raster describe the whole raster, which is the rectangle around the fire. The summary table describes only the cells inside the fire's perimeter: for each classified raster the cells, hectares, acres and percent in each class, and for each continuous raster the mean, standard deviation, minimum, median and maximum.
+<b>Statistics.</b> The tool computes each raster's statistics itself and stores them with the raster. The statistics stored with a continuous raster describe the whole raster, which is the rectangle around the fire. The summary table describes only the cells inside the fire's perimeter: for each classified raster the cells, hectares, acres and percent in each class, and for each continuous raster the mean, standard deviation, minimum, median and maximum. A dNBR of 0 in an MTBS raster is kept as a value where MTBS's class raster of the same fire holds a severity class (any class but its mask): such a cell did not change between the two images. Elsewhere a 0 is NoData, as the file declares, which is true of the fill around the image. The copy then declares -32768 as its no-data value, and the run's messages give the number of cells kept.
 
 <b>No-data values.</b> Some bundle files declare one value as "no data" and use another. The tool finds those cases, leaves both values out of every statistic, and declares the right value on its copy.
 
