@@ -46,6 +46,7 @@ namespace WildlifeTools.OnlineData.BurnSeverity
         {
             InitializeComponent();
             panel.SetProgram(program);
+            panel.UseKeptAddress();
             Title = BurnActions.Title(panel.Program);
             global::WildlifeTools.Corridor.JennessIcon.Apply(this);
             WindowFit.Apply(this);     // never larger than the screen

@@ -1193,6 +1193,116 @@ internal static class Program
             try { Directory.Delete(there, true); } catch (Exception) { }
         }
 
+        // ---- a typed rectangle goes to the tool with its coordinate system (27 December 2026: bare numbers were
+        // reported as 3 by 3 cells in a map with a projected coordinate system)
+        Type actions = asm.GetType("WildlifeTools.OnlineData.Era5.Era5Actions", true);
+        MethodInfo boxArgument = actions.GetMethod("BoxArgument", Any);
+        string boxText = (string)boxArgument.Invoke(null, new object[] { -100.0, 10.0, 100.0, 60.0 });
+        Check("a typed rectangle is passed as its four numbers and then WGS 84, never as bare numbers",
+            boxText.StartsWith("-100 10 100 60 GEOGCS[\"GCS_WGS_1984\",", StringComparison.Ordinal)
+            && boxText.EndsWith("UNIT[\"Degree\",0.0174532925199433]]", StringComparison.Ordinal), boxText);
+        var before = Thread.CurrentThread.CurrentCulture;
+        string past;
+        try
+        {
+            Thread.CurrentThread.CurrentCulture = new System.Globalization.CultureInfo("de-DE");
+            past = (string)boxArgument.Invoke(null, new object[] { 170.0, 50.5, 190.25, 60.0 });
+        }
+        finally
+        {
+            Thread.CurrentThread.CurrentCulture = before;
+        }
+        Check("... past 180 as typed, with a period for the decimals in any language of Windows",
+            past.StartsWith("170 50.5 190.25 60 GEOGCS[", StringComparison.Ordinal), past);
+
+        // ---- the question the other Online Data windows ask before a run replaces datasets (27 December 2026)
+        Type replaceAll = asm.GetType("WildlifeTools.OnlineData.OnlineReplace", true);
+        MethodInfo existing = replaceAll.GetMethod("Existing", Any);
+        MethodInfo ask = replaceAll.GetMethod("Question", Any);
+        MethodInfo onDiskOf = replaceAll.GetMethod("OnDisk", Any);
+        var opened = new List<string>();
+        Func<string, IEnumerable<string>> namesIn = g =>
+        {
+            opened.Add(g);
+            return g.EndsWith("locked.gdb", StringComparison.OrdinalIgnoreCase) ? null : new[] { "Stations", "values" };
+        };
+        Func<string, bool> onDisk = p => p.EndsWith(@"\old.dbf", StringComparison.OrdinalIgnoreCase);
+        var found = (List<string>)existing.Invoke(null, new object[]
+        {
+            new[]
+            {
+                @"D:\a\Data.gdb\stations", "\"D:/a/Data.gdb/VALUES/\"", @"D:\a\Data.gdb\new_one", @"D:\a\Data.gdb\stations", "", null,
+                @"memory\stations", @"D:\a\old.dbf", @"D:\a\new.dbf", @"D:\a\Data.gdb", @"D:\a\locked.gdb\stations",
+                @"D:\a\My.gdb_exports\old.dbf", @"D:\a\Data.gdb\group\Values",
+            },
+            namesIn, onDisk,
+        });
+        Check("of a run's outputs, those that exist: in a geodatabase by name, in any case and inside a feature dataset; "
+            + "in a folder by its file; each once and in order; nothing for the memory workspace, a geodatabase itself, "
+            + "a geodatabase that cannot be read, or an empty box",
+            found.SequenceEqual(new[]
+            {
+                @"D:\a\Data.gdb\stations", @"D:\a\Data.gdb\VALUES", @"D:\a\old.dbf", @"D:\a\My.gdb_exports\old.dbf",
+                @"D:\a\Data.gdb\group\Values",
+            }) && opened.Count(g => g == @"D:\a\Data.gdb") == 1, string.Join(" | ", found));
+        string Ask(params string[] outs) => (string)ask.Invoke(null, new object[] { outs.ToList() });
+        string one = Ask(@"D:\a\Data.gdb\stations") ?? "", two = Ask(@"D:\a\Data.gdb\stations", @"D:\a\old.dbf") ?? "";
+        Check("none exists: nothing is asked", Ask() == null);
+        Check("one exists: it is named, with what ArcGIS does to it and how to keep it",
+            one.StartsWith("This dataset exists:", StringComparison.Ordinal) && one.Contains(@"D:\a\Data.gdb\stations")
+            && one.Contains("ArcGIS removes it when the run starts") && one.Contains("leaves nothing in its place")
+            && one.Contains("answer No and give another name") && one.EndsWith("Replace it?", StringComparison.Ordinal), one);
+        Check("two exist: both are named",
+            two.StartsWith("These datasets exist:", StringComparison.Ordinal) && two.Contains(@"D:\a\Data.gdb\stations")
+            && two.Contains(@"D:\a\old.dbf") && two.Contains("ArcGIS removes them") && two.EndsWith("Replace them?", StringComparison.Ordinal), two);
+        string tables = Path.Combine(Path.GetTempPath(), "online_replace_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tables);
+        try
+        {
+            File.WriteAllText(Path.Combine(tables, "values.dbf"), "x");
+            File.WriteAllText(Path.Combine(tables, "stations.shp"), "x");
+            bool There(string name) => (bool)onDiskOf.Invoke(null, new object[] { Path.Combine(tables, name) });
+            Check("in a folder: a table or shapefile typed without its extension is found by the file the tool would make",
+                There("values.dbf") && There("values") && There("stations") && !There("values.csv") && !There("other")
+                && (bool)onDiskOf.Invoke(null, new object[] { tables }));
+        }
+        finally
+        {
+            try { Directory.Delete(tables, true); } catch (Exception) { }
+        }
+
+        // ---- GBIF: the note under the names found says which are older names, before one is added
+        Type gbifPanel = asm.GetType("WildlifeTools.OnlineData.Gbif.GbifPanel", true);
+        Type taxonType = asm.GetType("WildlifeTools.OnlineData.Gbif.GbifTaxon", true);
+        MethodInfo olderNote = gbifPanel.GetMethod("OlderNamesNote", Any);
+        string Older(params string[] statuses)
+        {
+            var list = (System.Collections.IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(taxonType));
+            foreach (string s in statuses)
+            {
+                object t = Activator.CreateInstance(taxonType);
+                taxonType.GetField("Status", Any).SetValue(t, s);
+                list.Add(t);
+            }
+            return (string)olderNote.Invoke(null, new object[] { list });
+        }
+        Check("GBIF names found: no word when none is an older name",
+            Older() == "" && Older("ACCEPTED", null, "DOUBTFUL") == "");
+        Check("... all of them older names, or some: said, with what Add does",
+            Older("SYNONYM", "HETEROTYPIC_SYNONYM", "MISAPPLIED").StartsWith("All of these are older names (synonyms) in GBIF. Add one,", StringComparison.Ordinal)
+            && Older("SYNONYM").StartsWith("This is an older name (a synonym) in GBIF.", StringComparison.Ordinal)
+            && Older("ACCEPTED", "SYNONYM").StartsWith("1 of these is an older name (a synonym) in GBIF.", StringComparison.Ordinal)
+            && Older("ACCEPTED", "SYNONYM", "synonym").StartsWith("2 of these are older names (synonyms) in GBIF.", StringComparison.Ordinal)
+            && Older("SYNONYM").EndsWith("its records include those filed under the older name.", StringComparison.Ordinal),
+            Older("ACCEPTED", "SYNONYM", "synonym"));
+
+        // ---- iNaturalist: the window's limit is the engine's
+        Type inatPanel = asm.GetType("WildlifeTools.OnlineData.INaturalist.INatPanel", true);
+        long most = (long)inatPanel.GetField("MaxObservations", Any).GetRawConstantValue();
+        string engine = File.ReadAllText(Path.Combine(repo, "WildlifeTools", "Toolboxes", "inaturalist_observations.py"));
+        Check("iNaturalist: the window stops at 1,900,000 observations, the number the engine holds",
+            most == 1900000 && engine.Contains("\nMAX_OBSERVATIONS = 1900000\n"), most.ToString());
+
         // ---- the output file's name
         MethodInfo problemOf = panelType.GetMethod("OutputProblem", Any);
         string Why(string path, out string made)

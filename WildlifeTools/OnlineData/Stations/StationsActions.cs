@@ -401,14 +401,14 @@ namespace WildlifeTools.OnlineData.Stations
         /// geodatabase, or a shapefile in a folder (the engine writes
         /// both). The full path, or null when cancelled.</summary>
         internal static string BrowseStations(string current) =>
-            OnlineBrowse.FeatureClassOrShapefile(current, "Save the stations as");
+            OnlineBrowse.FeatureClassOrShapefile(current, "Save the stations as", false);
 
         /// <summary>Browse for the table of values: a name inside a
         /// geodatabase, or in a folder a dBASE table (.dbf, the form a name
         /// without an extension gets) or comma-separated text (.csv, kept
         /// when it is typed). The full path, or null when cancelled.</summary>
         internal static string BrowseTable(string current) =>
-            OnlineBrowse.Table(current, "Save the table of values as", ".dbf", new[] { ".dbf", ".csv" }, null);
+            OnlineBrowse.Table(current, "Save the table of values as", ".dbf", new[] { ".dbf", ".csv" }, null, false);
 
         /// <summary>The folder of downloaded files that the engine remembers
         /// for this Windows user (weather_stations.py keeps it in

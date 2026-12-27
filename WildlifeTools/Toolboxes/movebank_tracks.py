@@ -1303,7 +1303,7 @@ def _run(dataset, output=OUT_BOTH, out_points=None, out_lines=None, animals=None
                    "license_url": _acct.LICENSE_URLS.get(rec.get("license_type") or "", ""),
                    "issued": "", "animals": rec.get("number_of_individuals") or "",
                    "locations": str(n_fixes) if n_fixes else "", "citation": cite_study, "paper": "", "papers": [],
-                   "page": _acct.STUDY_PAGE.format(study_id), "account": session.user,
+                   "page": _acct.STUDY_PAGE.format(study_id),
                    # the investigator and the contact person are often the same: say it once
                    "owner": "; ".join(x for x in (
                        _acct.plain(rec.get("principal_investigator_name") or ""),
@@ -1879,10 +1879,10 @@ def _run(dataset, output=OUT_BOTH, out_points=None, out_lines=None, animals=None
     summary = ("Created {} by the Movebank Animal Tracks tool from {}. {} location {} of {} {}{}. "
                "{}{}{}{}{}{}".format(
                    datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-                   ("the Movebank study \"{}\" (study ID {}; license {}; {}), read with the Movebank account {}. "
+                   # (the account that read it is not named: Jeff, 27 December 2026)
+                   ("the Movebank study \"{}\" (study ID {}; license {}; {}), read with a Movebank account. "
                     "A study is not a published dataset: its owner can change it".format(
-                        package["title"], package["study_id"], package["license"], package["page"],
-                        package["account"])
+                        package["title"], package["study_id"], package["license"], package["page"])
                     if package and package.get("source") == "study" else
                     "the published dataset \"{}\" (DOI {}; license {}) in the Movebank Data Repository".format(
                        package["title"], package["doi"] or "none", package["license"] or "not stated")
@@ -1920,6 +1920,10 @@ def _run(dataset, output=OUT_BOTH, out_points=None, out_lines=None, animals=None
         readme = read_text_file(readme_path) if readme_path else None
     else:
         readme = read_readme(folder) if folder else None
+    if readme:
+        # no account's user name in the metadata, also from a README that an earlier version wrote
+        import movebank_account as _acct_names
+        readme = _acct_names.without_account(readme)
     terms = readme_terms(readme)
     limits = None
     if package or terms:

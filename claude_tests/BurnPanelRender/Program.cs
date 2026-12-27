@@ -26,11 +26,13 @@
 //   dotnet build WildlifeTools -c Release        (ArcGIS Pro closed)
 //   dotnet run --project claude_tests/BurnPanelRender -- <output folder>
 //
-// With --offline it makes NO request: it checks only the line under the
+// With --offline it makes NO request: it checks the kept address of the bundle
+// requests (in a settings folder of its own) and the line under the
 // list (BurnPanel.SearchNote) and stops. With --dll <path> it loads that
 // DLL in place of the built add-in (a compile-only DLL from obj will do).
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -92,6 +94,89 @@ internal static class Program
         }
     }
 
+    /// <summary>The kept address: the settings file, the line beside the box, and the box itself. No request.</summary>
+    private static bool KeptAddress(Type panelType, Type settingsType, string own)
+    {
+        const string Maria = "maria@example.org";
+        string file = Path.Combine(own, "burn_window.json");
+        string Kept() => (string)settingsType.GetProperty("BundleEmail", Any)
+            .GetValue(settingsType.GetMethod("Load", Any).Invoke(null, null));
+        void Keep(string address)
+        {
+            object s = Activator.CreateInstance(settingsType, true);
+            settingsType.GetProperty("BundleEmail", Any).SetValue(s, address);
+            settingsType.GetMethod("Save", Any).Invoke(s, null);
+        }
+        string Note(bool ask, string email) => (string)panelType.GetMethod("BundleNote", Any)
+            .Invoke(null, new object[] { ask, email });
+        string Sent(bool ask, string email) => (string)panelType.GetMethod("AddressToSend", Any)
+            .Invoke(null, new object[] { ask, email });
+        var checks = new List<(string Name, bool Ok, string Got)>();
+        void Check(string name, bool ok, string got = "") => checks.Add((name, ok, got));
+
+        Check("the settings file is this program's own", (string)settingsType.GetProperty("FilePath", Any).GetValue(null) == file);
+        Check("nothing is kept at first", Kept() == null && !File.Exists(file));
+        Keep(Maria);
+        Check("an address that is kept comes back", File.Exists(file) && Kept() == Maria, Kept());
+        Keep("maria+fires@example.org");
+        Check("an address with a plus sign comes back as it was", Kept() == "maria+fires@example.org", Kept());
+        Keep("");
+        Check("no address: the file is removed, and nothing is kept", !File.Exists(file) && Kept() == null);
+        File.WriteAllText(file, "not json {");
+        Check("a file that cannot be read: nothing is kept, and nothing fails", Kept() == null);
+        File.WriteAllText(file, "{\"bundle_email\": \"maria@example.org; del /s *\"}");
+        Check("text that is no address is not taken from the file", Kept() == null, Kept());
+        File.WriteAllText(file, "{\"bundle_email\": \"" + new string('a', 300) + "@example.org\"}");
+        Check("text too long for an address is not taken from the file", Kept() == null);
+        File.WriteAllText(file, "{\"bundle_email\": 7}");
+        Check("a number is not taken from the file", Kept() == null);
+        File.Delete(file);
+
+        Check("the line: nothing asked, no address", Note(false, "") == "No bundle is requested.", Note(false, ""));
+        Check("the line: an address in the box and nothing asked",
+            Note(false, Maria) == "No bundle is requested: check the box above.", Note(false, Maria));
+        Check("the line: asked, no address yet", Note(true, " ").StartsWith("Give the address"), Note(true, " "));
+        Check("the line: asked, with an address",
+            Note(true, Maria) == "The portal will email a download link to this address.", Note(true, Maria));
+        Check("the line: asked, with text that is no address", Note(true, "maria").Contains("does not look like"), Note(true, "maria"));
+        Check("an address goes to the tool only when the bundles are asked for",
+            Sent(false, Maria) == "" && Sent(true, "  " + Maria + " ") == Maria && Sent(true, null) == "");
+
+        // the box itself
+        Keep(Maria);
+        var bare = (FrameworkElement)Activator.CreateInstance(panelType);
+        Check("a panel built alone reads no settings", ((TextBox)bare.FindName("EmailBox")).Text == "");
+        var panel = (FrameworkElement)Activator.CreateInstance(panelType);
+        panelType.GetMethod("UseKeptAddress", Any).Invoke(panel, null);
+        var box = (TextBox)panel.FindName("EmailBox");
+        var ask = (CheckBox)panel.FindName("AskBox");
+        var line = (TextBlock)panel.FindName("EmailNote");
+        var images = (CheckBox)panel.FindName("ImagesBox");
+        Check("the window fills in the kept address", box.Text == Maria, box.Text);
+        Check("a kept address asks for nothing: the box that asks is unchecked",
+            ask.IsChecked != true && line.Text == "No bundle is requested: check the box above." && !images.IsEnabled, line.Text);
+        ask.IsChecked = true;
+        Check("checking the box asks for the bundles",
+            line.Text == "The portal will email a download link to this address." && images.IsEnabled, line.Text);
+        box.Text = "";
+        Check("an emptied box asks for nothing and forgets the address",
+            ask.IsChecked != true && line.Text == "No bundle is requested." && !File.Exists(file) && Kept() == null, line.Text);
+        box.Text = Maria;
+        Check("typing an address checks the box, and nothing is kept before a run",
+            ask.IsChecked == true && !File.Exists(file), line.Text);
+        ask.IsChecked = false;
+        Check("unchecking the box leaves the address and asks for nothing",
+            box.Text == Maria && line.Text == "No bundle is requested: check the box above.", line.Text);
+
+        foreach (var c in checks.Where(c => !c.Ok))
+        {
+            Console.WriteLine("KEPT ADDRESS FAILED: " + c.Name + " -> " + c.Got);
+        }
+        bool all = checks.All(c => c.Ok);
+        Console.WriteLine(all ? "KEPT ADDRESS OK (" + checks.Count + ")" : "KEPT ADDRESS FAILED");
+        return all;
+    }
+
     private static int Run(string outDir, bool offline, string dllGiven)
     {
         string dll = dllGiven ?? FindDll();
@@ -141,11 +226,30 @@ internal static class Program
             Console.WriteLine("NOTE FAILED: " + n.Name + " -> " + n.Got);
         }
         Console.WriteLine(notes.All(n => n.Ok) ? "NOTES OK (" + notes.Length + ")" : "NOTES FAILED");
+
+        // The address of the last request for bundles (Jeff, 27 December 2026). From here on the settings folder is
+        // a folder of this program's own, so that nothing below reads, shows or changes the user's real file: the
+        // pictures of the live part must never hold a real address.
+        Type settingsType = asm.GetType("WildlifeTools.OnlineData.BurnSeverity.BurnSettings", true);
+        string own = Path.Combine(Path.GetTempPath(), "burn_panel_render_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(own);
+        settingsType.GetProperty("FolderOverride", Any).SetValue(null, own);
+        bool keptOk;
+        try
+        {
+            keptOk = KeptAddress(panelType, settingsType, own);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("KEPT ADDRESS THREW: " + (ex.InnerException ?? ex));
+            keptOk = false;
+        }
         if (offline)
         {
-            return notes.All(n => n.Ok) ? 0 : 1;
+            try { Directory.Delete(own, true); } catch (Exception) { }
+            return notes.All(n => n.Ok) && keptOk ? 0 : 1;
         }
-        bool ok = notes.All(n => n.Ok);
+        bool ok = notes.All(n => n.Ok) && keptOk;
         foreach (string program in new[] { "MTBS", "RAVG", "BAER" })
         {
             var panel = (FrameworkElement)Activator.CreateInstance(panelType);
@@ -217,6 +321,7 @@ internal static class Program
             ok &= grid.Items.Count == 0 && Find<TextBlock>("ChosenText").Text.StartsWith("No fire is checked");
         }
         Console.WriteLine(ok ? "PANEL OK" : "PANEL FAILED");
+        try { Directory.Delete(own, true); } catch (Exception) { }
         return ok ? 0 : 1;
     }
 

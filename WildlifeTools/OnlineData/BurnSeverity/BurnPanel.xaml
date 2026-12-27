@@ -171,16 +171,19 @@
 
             <TextBlock Style="{StaticResource Head}" Margin="0,14,0,4" Text="Data bundles, by email (optional)" />
             <TextBlock TextWrapping="Wrap"
-                       Text="A fire's data bundle holds what the image services do not: the continuous indices, with their true cells and in the projection chosen below, and the rasters of fires too recent to be in the national mosaics. The Burn Severity Portal sends bundles by email only. Give an address and the tool asks the portal for the bundles of the checked fires, in one request." />
+                       Text="A fire's data bundle holds what the image services do not: the continuous indices, with their true cells and in the projection chosen below, and the rasters of fires too recent to be in the national mosaics. The Burn Severity Portal sends bundles by email only. Check the box below and give an address, and the tool asks the portal for the bundles of the checked fires, in one request." />
             <TextBlock TextWrapping="Wrap" FontWeight="SemiBold" Margin="0,4,0,0"
                        Text="Nothing is downloaded by this window. The portal emails you a link, usually within minutes. You download the zip file yourself, then load it with Load Burn Severity Bundle (Online Data)." />
+            <CheckBox x:Name="AskBox" Margin="0,6,0,0" Checked="OnAskChanged" Unchecked="OnAskChanged"
+                      Content="Ask the portal for the data bundles of the checked fires"
+                      ToolTip="Checked: Get the data also sends one request to the Burn Severity Portal for the data bundles of the checked fires, and the portal emails a download link to the address below. Unchecked: no bundle is requested, whatever the address box holds. The box is unchecked each time this window opens, and typing an address checks it." />
             <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
               <TextBlock Text="Email address:" VerticalAlignment="Center" />
               <TextBox x:Name="EmailBox" Width="320" Height="24" Margin="8,0,0,0" VerticalContentAlignment="Center"
                        TextChanged="OnEmailChanged"
-                       ToolTip="The address the Burn Severity Portal sends the download link to. It is sent to the portal and is not kept by this tool. Empty: no bundle is requested." />
+                       ToolTip="The address the Burn Severity Portal sends the download link to. It is sent to the portal only when the box above is checked. The address of your last request for bundles is kept on this computer, with the settings of your own Windows account, and is filled in here the next time. It is not written to the outputs, their metadata or the project. Empty the box and it is forgotten." />
               <TextBlock x:Name="EmailNote" Style="{StaticResource Note}" VerticalAlignment="Center" Margin="10,0,0,0"
-                         Text="Empty: no bundle is requested." />
+                         Text="No bundle is requested." />
             </StackPanel>
             <CheckBox x:Name="ImagesBox" Margin="0,6,0,0" IsEnabled="False"
                       Content="Include the pre-fire and post-fire images in the bundles"
@@ -198,7 +201,7 @@
             <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
               <Button x:Name="GetButton" Content="Get the data" Height="30" Padding="18,0" Click="OnGet"
                       ToolTipService.ShowOnDisabled="True"
-                      ToolTip="Writes the perimeters of the checked fires, fetches the classified rasters asked for, each with the name, area and percent of every class in its attribute table, adds them to the active map, and sends the bundle request if an email address is given. The work is done by this program's Burn Severity geoprocessing tool, so the run is also recorded in the Geoprocessing History." />
+                      ToolTip="Writes the perimeters of the checked fires, fetches the classified rasters asked for, each with the name, area and percent of every class in its attribute table, adds them to the active map, and sends the bundle request if the box that asks for the data bundles is checked. The work is done by this program's Burn Severity geoprocessing tool, so the run is also recorded in the Geoprocessing History." />
               <Button x:Name="CancelButton" Content="Cancel" Height="30" Padding="14,0" Margin="8,0,0,0"
                       Click="OnCancel" IsEnabled="False" />
               <Button x:Name="CopyReportButton" Content="Copy report" Height="30" Padding="14,0" Margin="24,0,0,0"

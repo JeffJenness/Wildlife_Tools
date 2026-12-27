@@ -590,9 +590,14 @@ namespace WildlifeTools.OnlineData.Movebank
             SetStatus(null);
             SetBusy(true);
             var cts = _workCts = new CancellationTokenSource();
-            LogBox.Document.Blocks.Clear();
             try
             {
+                if (!await OnlineReplace.ConfirmAsync(MovebankActions.Title, outPoints, outLines))
+                {
+                    SetStatus(OnlineReplace.NotStarted);
+                    return;
+                }
+                LogBox.Document.Blocks.Clear();
                 Step(1, "Starting the geoprocessing tool...");
                 _toolMessages = 0;
                 _toolSaidCancelled = false;

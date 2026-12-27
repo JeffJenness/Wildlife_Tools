@@ -591,9 +591,11 @@ bundle = portal.queued[0] if portal.queued else None
 form = bundle.form() if bundle else {}
 body = json.loads(form.get("products", ["{}"])[0])
 check("bundles: one request, in the form of the portal's own viewer, its origin 'External' as the portal asked, "
-      "with the address to mail the link to",
+      "with the address to mail the link to; it names itself by its User-Agent and names no page of the portal as "
+      "the page it came from (no Referer: Jeff, 27 December 2026)",
       len(portal.queued) == 1 and form.get("email") == [EMAIL] and form.get("request_origin") == ["'External'"]
-      and bundle.headers.get("referer") == B.PORTAL + "viewer/" and body["download_type"] == "mapping_products"
+      and bundle.headers.get("referer") is None and bundle.headers.get("user-agent") == B.USER_AGENT
+      and body["download_type"] == "mapping_products"
       and body["projection"] == "UTM", (form.get("email"), bundle and bundle.headers))
 check("bundles: an ordinary fire by its map ID, a non-standard one by its file; every product of the program, and the two images",
       body.get("mapping_ids") == [10016001] and body.get("mapping_bundles") == [["mtbs/2020/AZ3300011100020200601.zip", 10016002]]

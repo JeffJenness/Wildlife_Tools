@@ -91,6 +91,8 @@ namespace WildlifeTools.OnlineData.BurnSeverity
         private readonly List<CheckBox> _products = new List<CheckBox>();
         private CancellationTokenSource _searchCts, _workCts;
         private bool _busy, _loadedOnce, _filling;
+        private BurnSettings _settings;       // null until the window asks for the kept address: a panel built alone keeps nothing
+        private bool _fillingEmail;           // true while the kept address is put into its box
         private int _toolMessages;
         private bool _toolSaidCancelled;
         private DispatcherTimer _mapTimer;
@@ -501,17 +503,77 @@ namespace WildlifeTools.OnlineData.BurnSeverity
         // =====================================================================
         //  getting the data
         // =====================================================================
-        private static bool LooksLikeEmail(string s) => Regex.IsMatch(s ?? "", @"^[^@\s]+@[^@\s]+\.[^@\s]+$");
+        private static bool LooksLikeEmail(string s) => BurnSettings.LooksLikeEmail(s);
+
+        /// <summary>Fills the address box with the address of this Windows
+        /// user's last request for bundles, and from then on keeps the
+        /// address of each request (Jeff, 27 December 2026). Called by the
+        /// window. A panel built alone, as a test builds it, reads and
+        /// writes no settings. The kept address asks for nothing: the box
+        /// that asks for the bundles stays unchecked until the user checks
+        /// it or types an address.</summary>
+        public void UseKeptAddress()
+        {
+            _settings = BurnSettings.Load();
+            if (!string.IsNullOrEmpty(_settings.BundleEmail))
+            {
+                _fillingEmail = true;
+                EmailBox.Text = _settings.BundleEmail;
+                _fillingEmail = false;
+            }
+            ShowBundle();
+        }
+
+        /// <summary>The line beside the address box.</summary>
+        internal static string BundleNote(bool ask, string email)
+        {
+            string e = (email ?? "").Trim();
+            if (!ask)
+            {
+                return e.Length == 0 ? "No bundle is requested." : "No bundle is requested: check the box above.";
+            }
+            return e.Length == 0 ? "Give the address for the portal's email."
+                : LooksLikeEmail(e) ? "The portal will email a download link to this address."
+                : "That does not look like an email address yet.";
+        }
+
+        /// <summary>The address a run passes to the tool: none unless the
+        /// box that asks for the bundles is checked.</summary>
+        internal static string AddressToSend(bool ask, string email) => ask ? (email ?? "").Trim() : "";
+
+        private void ShowBundle()
+        {
+            if (AskBox == null || EmailNote == null || ImagesBox == null || ProjectionPanel == null)
+            {
+                return;                         // while the window is being built
+            }
+            bool ask = AskBox.IsChecked == true;
+            ImagesBox.IsEnabled = ask;
+            ProjectionPanel.IsEnabled = ask;
+            EmailNote.Text = BundleNote(ask, EmailBox.Text);
+        }
+
+        private void OnAskChanged(object sender, RoutedEventArgs e) => ShowBundle();
 
         private void OnEmailChanged(object sender, TextChangedEventArgs e)
         {
-            string email = EmailBox.Text.Trim();
-            bool on = email.Length > 0;
-            ImagesBox.IsEnabled = on;
-            ProjectionPanel.IsEnabled = on;
-            EmailNote.Text = !on ? "Empty: no bundle is requested."
-                : LooksLikeEmail(email) ? "The portal will email a download link to this address."
-                : "That does not look like an email address yet.";
+            if (AskBox == null)
+            {
+                return;
+            }
+            if (!_fillingEmail)
+            {
+                // The user's own typing. An address means a request, as it did before the box was there, and
+                // an emptied box means none: it also forgets the address kept from the last request.
+                bool some = EmailBox.Text.Trim().Length > 0;
+                AskBox.IsChecked = some;
+                if (!some && _settings != null && !string.IsNullOrEmpty(_settings.BundleEmail))
+                {
+                    _settings.BundleEmail = null;
+                    _settings.Save();
+                }
+            }
+            ShowBundle();
         }
 
         private async void OnGet(object sender, RoutedEventArgs e)
@@ -532,24 +594,40 @@ namespace WildlifeTools.OnlineData.BurnSeverity
                 Say("Give the output feature class for the perimeters, inside a file geodatabase.");
                 return;
             }
-            string email = EmailBox.Text.Trim();
+            bool ask = AskBox.IsChecked == true;
+            string email = AddressToSend(ask, EmailBox.Text);
+            if (ask && email.Length == 0)
+            {
+                Say("Give the email address for the data bundles, or uncheck the box that asks for them.");
+                return;
+            }
             if (email.Length > 0 && !LooksLikeEmail(email))
             {
-                Say("That does not look like an email address. Correct it, or empty the box to ask for no bundle.");
+                Say("That does not look like an email address. Correct it, or uncheck the box that asks for the data bundles.");
                 return;
             }
             if (email.Length > 0 && on.Count > 500)
             {
                 Say("The portal takes at most 500 fires in one bundle request, and " + N0(on.Count)
-                    + " are checked. Uncheck some, or empty the email box.");
+                    + " are checked. Uncheck some fires, or uncheck the box that asks for the data bundles.");
                 return;
             }
             SetStatus(null);
             SetBusy(true);
             var cts = _workCts = new CancellationTokenSource();
-            LogBox.Document.Blocks.Clear();
             try
             {
+                if (!await OnlineReplace.ConfirmAsync(BurnActions.Title(Program), perimeters))
+                {
+                    SetStatus(OnlineReplace.NotStarted);
+                    return;
+                }
+                if (email.Length > 0 && _settings != null)
+                {
+                    _settings.BundleEmail = email;      // the address of the last request, kept for this Windows user
+                    _settings.Save();
+                }
+                LogBox.Document.Blocks.Clear();
                 Step(1, "Starting the geoprocessing tool...");
                 _toolMessages = 0;
                 _toolSaidCancelled = false;

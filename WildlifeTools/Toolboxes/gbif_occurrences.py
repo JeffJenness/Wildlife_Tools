@@ -1723,6 +1723,71 @@ def count_records(flt):
     return int(r.get("count") or 0)
 
 
+# A run of several names says which of them have nothing that matches (tracker entry 90; Jeff, 27 December
+# 2026). It costs one count for each name, so it is made only for a run of 2 to MOST_NAMES_COUNTED names
+# that found something: a run of one name, or one that found nothing, has said it already.
+MOST_NAMES_COUNTED = 50
+
+
+def names_without(labels, count_one, total, cancelled, say, who="GBIF", things="records"):
+    """The warning for the names, of several, that have nothing that matches the other choices of a run, or
+    None. ``count_one(i)`` is the count for name ``i`` alone, with every other choice as it is. A count that
+    fails ends the check with a message and not the run: the check is a courtesy."""
+    n = len(labels)
+    if n < 2 or total <= 0:
+        return None
+    if n > MOST_NAMES_COUNTED:
+        say("The run asks for {} species or groups. With more than {}, the tool does not ask {} which of them "
+            "have no {} that match, which takes one request for each.".format(
+                n0(n), MOST_NAMES_COUNTED, who, things))
+        return None
+    empty = []
+    for i, label in enumerate(labels):
+        if cancelled():
+            raise Cancelled()
+        try:
+            if count_one(i) == 0:
+                empty.append(label)
+        except Cancelled:
+            raise
+        except Exception as e:                                   # noqa: BLE001
+            say("The tool could not ask {} which of the species or groups have no {} that match ({}). The run "
+                "goes on without that check.".format(who, things, str(e).strip().rstrip(".") or type(e).__name__))
+            return None
+    return none_of_words(empty, n, who, things)
+
+
+def none_of_words(empty, n, who="GBIF", things="records"):
+    """The words of that warning. ``empty``: the labels of the names with nothing; ``n``: how many names."""
+    if not empty or len(empty) >= n:
+        return None
+    rest = n - len(empty)
+    others = "the other one" if rest == 1 else "the other {}".format(n0(rest))
+    choices = "the other choices of this run (the study area, the dates and the rest)"
+    if len(empty) == 1:
+        return ("{} has no {} of {} that match {}. All of the {} are of {} asked for.".format(
+            who, things, empty[0], choices, things, others))
+    return ("{} has no {} of {} of the {} species or groups asked for that match {}: {}. All of the {} are of "
+            "{}.".format(who, things, n0(len(empty)), n0(n), choices, "; ".join(empty), things, others))
+
+
+def _warn_names_without(flt, total, cancelled, say, warn):
+    """names_without for a GBIF filter (the direct fetch and the download request)."""
+    import copy
+
+    def count_one(i):
+        one = copy.copy(flt)
+        one.taxon_keys = [flt.taxon_keys[i]]
+        return count_records(one)
+
+    labels = list(getattr(flt, "taxon_labels", None) or [])
+    if len(labels) != len(flt.taxon_keys):
+        labels = ["GBIF taxon " + str(k) for k in flt.taxon_keys]
+    words = names_without(labels, count_one, total, cancelled, say)
+    if words:
+        warn(words)
+
+
 def pages_words(total, different, repeats):
     """The warning when the pages of a direct fetch do not add up to the records GBIF counted, or None.
 
@@ -2488,6 +2553,7 @@ def _run(out_fc, method=METHOD_FETCH, taxa=None, study_area=None, extent=None, c
         if total > MAX_SEARCH:
             raise GbifError("There are {} records, more than the 100,000 that can be fetched directly. "
                             "Choose the method \"{}\" instead.".format(n0(total), METHOD_DOWNLOAD))
+        _warn_names_without(flt, total, cancelled, say, warn)
         results = fetch_search(flt, total, say, step, cancelled, warn) if total > 0 else []
         step(87, "Looking up the names of the sources...")
         titles = source_titles([o.get("datasetKey") for o in results], cancelled)
@@ -2562,6 +2628,7 @@ def _run(out_fc, method=METHOD_FETCH, taxa=None, study_area=None, extent=None, c
         out["written"] = r.written
         step(100, "Done: no records matched.")
         return out
+    _warn_names_without(flt, total, cancelled, say, warn)
     request = flt
     keep = None
     if not flt.polygon_fits_download():

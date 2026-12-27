@@ -1193,6 +1193,22 @@ class Catalog(object):
                             code, SET_WORDS["an"], sets["an"], SET_WORDS["lt"], sets["lt"])
         return None
 
+    def mixed_across(self, time_step, resolution, codes=None):
+        """A sentence when the variables of a run come from the two of PRISM's datasets, each variable from
+        one of them, else None (Jeff, 27 December 2026: a warning). ``mixed`` stops a run whose ONE variable
+        comes from both. Here each variable is whole, so the run goes on, but its columns are not of one
+        dataset. Only what the folders say is known: a variable whose folder names no dataset is left out
+        of the comparison. ``codes``: the variables the run asks for (None: all that are there)."""
+        by_set = {}
+        for code, sets in sorted(self.sets.get((time_step, resolution), {}).items()):
+            if (codes is None or code in codes) and len(sets) == 1:
+                by_set.setdefault(next(iter(sets)), []).append(code)
+        if len(by_set) < 2:
+            return None
+        return ("The variables of this run come from two of PRISM's datasets: {} from {}, and {} from {}. The "
+                "two are different data, so the columns of this table are not of one dataset. To have every "
+                "variable from the same dataset, give the folder of that dataset alone.").format(", ".join(by_set["an"]), SET_WORDS["an"], ", ".join(by_set["lt"]), SET_WORDS["lt"])
+
     def kind_words(self):
         """One line for each kind of grid found: for the messages."""
         out = []
@@ -3155,6 +3171,10 @@ def _run(in_features, prism_data, out_table, id_field=None, variables=None, date
                     warn("{}: the file holds no value of it at any date, so its columns are empty.".format(code))
         if source.kind == "catalog":
             cat = source.catalog
+            two_sets = cat.mixed_across(source.time_step, source.resolution,
+                                        [v.code for v in C.variables_from(variables)] if variables else None)
+            if two_sets:
+                warn(two_sets)
             if cat.repeats:
                 # (the last sentence since 26 December 2026: two copies that are alike in those three ways,
                 # in two subfolders, were chosen between with nothing said of how; tracker entry 126)

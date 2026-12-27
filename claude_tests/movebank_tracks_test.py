@@ -917,6 +917,34 @@ check("files on disk, a folder: loaded with nothing asked of Movebank, and the R
       and m.has("Loading Movebank data already on disk: Pronghorn movements near Flagstaff.csv.")
       and m.has("The README beside it says what it is: a dataset published in the Movebank Data Repository (DOI %s)." % DOI)
       and m.has("The README gives this citation for the data: " + CITE), (repr(r)[:150], m.lines[:4]))
+# A README that this tool wrote for a study before 27 December 2026 names the account in two sentences. It can
+# still be in a download folder, and it goes whole into the metadata of an output made from that folder.
+OLD_README = ("Movebank study: Pronghorn movements near Flagstaff\nMovebank study ID: 433126\n"
+              "Fetched 2026-12-01 10:15 with the Movebank account maria by the Movebank Animal Tracks tool of the Wildlife "
+              "and Forestry Tools add-in for ArcGIS Pro, through Movebank's direct-read service.\nRows fetched: 13\n\n"
+              "----------------------------------------------------------------------\nTerms of Use\n"
+              "License: the owner's own terms\n"
+              "The account maria accepted this study's license terms at Movebank before this download.\n"
+              "----------------------------------------------------------------------\n")
+bare = A.without_account(OLD_README)
+check("an older README of a study: the account's name is taken out of its two sentences, and nothing else is changed",
+      USER not in bare and "Fetched 2026-12-01 10:15 by the Movebank Animal Tracks tool of the Wildlife" in bare
+      and "\nThe account that fetched the study accepted this study's license terms at Movebank before this download.\n" in bare
+      and bare.count("\n") == OLD_README.count("\n") and A.without_account(README.decode()) == README.decode()
+      and A.without_account(None) is None and A.without_account("") == "", bare)
+old_folder = os.path.join(work, "older_readme")
+os.makedirs(old_folder)
+shutil.copy(data_path, old_folder)
+open(os.path.join(old_folder, "README_study.txt"), "w", encoding="utf-8", newline="\n").write(OLD_README)
+mb = fresh()
+r, op, ol, m = run(old_folder)
+md = arcpy.metadata.Metadata(op) if isinstance(r, dict) else None
+held = ((md.description or "") + (md.accessConstraints or "") + (md.summary or "")) if md else ""
+check("files on disk beside such an older README: the metadata holds the README and its terms, without the account's name",
+      isinstance(r, dict) and r["written"] == 8 and USER not in held and "Movebank study ID: 433126" in held
+      and "The account that fetched the study accepted this study's license terms" in (md.accessConstraints or "")
+      and USER in content(os.path.join(old_folder, "README_study.txt"), "r", encoding="utf-8"),
+      (repr(r)[:120], [s for s in held.split("<") if USER in s][:3]))
 os.remove(os.path.join(disk, "README.txt"))
 r, op, ol, m = run(' "%s" ' % data_path)
 check("files on disk, one file and no README: loaded, with a warning that the output carries no DOI or citation",
@@ -976,16 +1004,21 @@ check("study: sex from the animals' records, life stage from their deployments, 
       (lines["A1"]["animal_sex"], lines["A1"]["animal_life_stage"], lines["A1"]["sensor_types"], lines["B2"]["animal_life_stage"])
       == ("f", "adult", "gps", "yearling"), lines.get("A1"))
 readme = content(os.path.join(folder, "README_" + stem + ".txt"), "r", encoding="utf-8")
-check("study: the README says what the study is, who fetched it and how, and holds the terms that were accepted",
+check("study: the README says what the study is, when and how it was fetched, and holds the terms that were accepted",
       readme.startswith("Movebank study: Pronghorn movements near Flagstaff\r\nMovebank study ID: 433126\r\n".replace("\r\n", "\n"))
-      and "with the Movebank account maria" in readme and "Rows fetched: 13" in readme
+      and "with the Movebank account of the person who ran the tool." in readme and "Rows fetched: 13" in readme
       and "You may use these data for research only & must contact the owner before publishing." in readme
       and "Citation: Lopez M (2024) Pronghorn movements. Movebank study 433126." in readme, readme[:300])
 md = arcpy.metadata.Metadata(op)
-check("study: the metadata names the study and the account, and carries the terms under Use Limitations",
+check("study: the metadata names the study, and carries the terms under Use Limitations",
       'the Movebank study "Pronghorn movements near Flagstaff" (study ID 433126; license the owner\'s own terms;' in (md.summary or "")
-      and "read with the Movebank account maria" in (md.summary or "")
+      and "read with a Movebank account." in (md.summary or "")
       and "must contact the owner before publishing" in (md.accessConstraints or ""), md.summary)
+kept_text = readme + (md.summary or "") + (md.description or "") + (md.accessConstraints or "") + (md.credits or "")
+check("study: the account's user name is in the messages only: not in the README, not in the metadata (Jeff, 27 December 2026)",
+      USER not in kept_text and "Pronghorn movements near Flagstaff" in (md.description or "")
+      and m.has("The study's license terms were accepted in the name of the Movebank account maria, as you asked."),
+      [s for s in kept_text.split("\n") if USER in s][:3])
 check("study: the messages ask that the owner be contacted, and name the owner once",
       m.has("Movebank strongly encourages users to make a reasonable attempt to contact a study's owner")
       and m.has("This study's owner: Maria Lopez."), [s for s in m.lines if "owner" in s])

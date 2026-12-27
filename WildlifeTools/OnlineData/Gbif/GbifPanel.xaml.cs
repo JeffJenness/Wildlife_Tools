@@ -341,6 +341,29 @@ namespace WildlifeTools.OnlineData.Gbif
             }
         }
 
+        /// <summary>What the note under the names found says of the older
+        /// names (synonyms) among them, before any is added (Jeff, 27
+        /// December 2026: a search for Dendroica coronata listed seven such
+        /// names, and only the Rank column, cut short by its width, said
+        /// what they were). Empty when there is none.</summary>
+        internal static string OlderNamesNote(IReadOnlyList<GbifTaxon> list)
+        {
+            int n = list?.Count ?? 0;
+            int older = n == 0 ? 0 : list.Count(t => !string.IsNullOrEmpty(t.Status)
+                && (t.Status.IndexOf("SYNONYM", StringComparison.OrdinalIgnoreCase) >= 0
+                    || t.Status.IndexOf("MISAPPLIED", StringComparison.OrdinalIgnoreCase) >= 0));
+            if (older == 0)
+            {
+                return "";
+            }
+            string lead = older == n
+                ? (n == 1 ? "This is an older name (a synonym) in GBIF." : "All of these are older names (synonyms) in GBIF.")
+                : older == 1 ? "1 of these is an older name (a synonym) in GBIF."
+                : older.ToString(CultureInfo.InvariantCulture) + " of these are older names (synonyms) in GBIF.";
+            return lead + " Add one, and the name GBIF uses now is added in its place: its records include those filed "
+                + "under the older name.";
+        }
+
         private async Task SuggestAsync()
         {
             string typed = NameBox.Text.Trim();
@@ -395,7 +418,7 @@ namespace WildlifeTools.OnlineData.Gbif
                     SuggestGrid.SelectedIndex = 0;
                 }
                 FillSuggestions(_suggest.ToList(), cts.Token);
-                MatchNote.Text = note;
+                MatchNote.Text = (note + " " + OlderNamesNote(list)).Trim();
             }
             catch (OperationCanceledException)
             {
@@ -1652,6 +1675,13 @@ namespace WildlifeTools.OnlineData.Gbif
                     throw new InvalidOperationException("There are " + total.ToString("N0", CultureInfo.CurrentCulture)
                         + " records, more than the 100,000 that can be fetched directly. Choose the GBIF download instead.");
                 }
+                // asked last, after the count: a No costs nothing, and for a download nothing was requested of GBIF
+                if (!await OnlineReplace.ConfirmAsync(GbifActions.Title, System.IO.Path.Combine(gdb, name)))
+                {
+                    Log(OnlineReplace.NotStarted);
+                    Step(0, "Not started.");
+                    return;
+                }
                 await RunToolAsync(q, gdb, name, cts.Token);
             }
             catch (OperationCanceledException)
@@ -2015,6 +2045,12 @@ namespace WildlifeTools.OnlineData.Gbif
             {
                 GbifActions.ToolRequest q = BuildRequest(null, GbifActions.MethodLoad, gdb, name);
                 q.ExistingDownload = keyOrPath;
+                if (!await OnlineReplace.ConfirmAsync(GbifActions.Title, System.IO.Path.Combine(gdb, name)))
+                {
+                    Log(OnlineReplace.NotStarted);
+                    Step(0, "Not started.");
+                    return;
+                }
                 await RunToolAsync(q, gdb, name, cts.Token);
             }
             catch (OperationCanceledException)

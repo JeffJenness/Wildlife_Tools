@@ -1537,6 +1537,29 @@ check("each dataset's own folder is read",
       S.open_source([os.path.join(two, "an_4km")], max_age=0).dates("ppt") == [months[0]]
       and S.open_source([os.path.join(two, "lt_4km")], max_age=0).dates("ppt") == [months[1]])
 
+# Each variable whole, but from two of PRISM's datasets: the run goes on with a warning (Jeff, 27 December 2026)
+two_v = os.path.join(work, "downloads_two_variables")
+os.makedirs(os.path.join(two_v, "an_4km", "ppt"))
+os.makedirs(os.path.join(two_v, "lt_4km", "tmean"))
+write_grid(os.path.join(two_v, "an_4km", "ppt", "prism_ppt_us_25m_201901.tif"), PPT[0], "GTiff")
+write_grid(os.path.join(two_v, "lt_4km", "tmean", "prism_tmean_us_25m_201901.tif"), TMEAN[0], "GTiff")
+src2 = S.open_source([two_v], max_age=0)
+across = src2.catalog.mixed_across(src2.time_step, src2.resolution)
+check("variables from the two of PRISM's datasets, each variable from one: a sentence names which is from which; "
+      "none when the run asks for the variables of one dataset only, or all are of one",
+      bool(across) and "ppt from " + S.SET_WORDS["an"] + ", and tmean from " + S.SET_WORDS["lt"] in across
+      and src2.catalog.mixed_across(src2.time_step, src2.resolution, ["ppt"]) is None
+      and src2.catalog.mixed_across(src2.time_step, src2.resolution, ["tmean"]) is None
+      and S.open_source([os.path.join(two, "an_4km")], max_age=0).catalog.mixed_across(src2.time_step, src2.resolution) is None,
+      across)
+m = Msgs()
+S.run(pts, [two_v], os.path.join(gdb, "two_sets_out"), messages=m)
+m1 = Msgs()
+S.run(pts, [two_v], os.path.join(gdb, "two_sets_one_var"), variables=["ppt"], messages=m1)
+check("and a run of both variables warns of it, once; a run of one of them does not",
+      [w for w in m.warn if "come from two of PRISM's datasets" in w] == [across]
+      and not [w for w in m1.warn if "two of PRISM's datasets" in w], (m.warn, m1.warn))
+
 check("a grid on PRISM's own cells is a part of PRISM's whole-country grid; another grid is not",
       (S.whole_grid(S.Lattice(WIN.west, WIN.north, WIN.cell, 5, 5)).rows,
        S.whole_grid(S.Lattice(WIN.west, WIN.north, WIN.cell, 5, 5)).cols) == (621, 1405)

@@ -150,6 +150,15 @@ def record(i, lat=35.2, lon=-111.6, ds=DS1, **over):
     return o
 
 
+def asked_keys(pred):
+    """The taxon keys that a predicate asks for."""
+    if not isinstance(pred, dict):
+        return []
+    if pred.get("key") == "TAXON_KEY":
+        return [pred["value"]] if "value" in pred else list(pred.get("values") or [])
+    return [k for p in pred.get("predicates") or [] for k in asked_keys(p)]
+
+
 class FakeGbif:
     """What the stand-in answers."""
 
@@ -157,6 +166,7 @@ class FakeGbif:
         self.web = web
         self.records = []
         self.says_count = None
+        self.count_of = {}               # taxon key -> what a count that asks for that key ALONE says
         self.statuses = ["SUCCEEDED"]    # what the download's status is, poll after poll (the last one stays)
         self.polls = 0
         self.zip_bytes = b""
@@ -179,6 +189,9 @@ class FakeGbif:
         b = q.json()
         limit, offset = int(b["limit"]), int(b["offset"])
         total = len(self.records) if self.says_count is None else self.says_count
+        keys = asked_keys(b.get("predicate"))
+        if limit == 0 and len(keys) == 1 and keys[0] in self.count_of:
+            total = self.count_of[keys[0]]
         return {"offset": offset, "limit": limit, "endOfRecords": offset + limit >= len(self.records), "count": total,
                 "results": self.records[offset:offset + limit]}
 
@@ -967,6 +980,55 @@ top_ = G._to_wgs84(many_).extent.YMax
 check("study area: a projected polygon of 604 vertices with a straight side 400 km long keeps the place of that side "
       "when it is unprojected (its middle lies %.4f degrees north of its ends)" % (mid_.Y - end_.Y),
       mid_.Y - end_.Y > 0.005 and top_ >= mid_.Y - 1e-4, (top_, mid_.Y, end_.Y))
+
+# ---- one of several names has no record that matches (tracker entry 90; Jeff, 27 December 2026)
+ONE = ("GBIF has no records of Puma concolor that match the other choices of this run (the study area, the dates and the "
+       "rest). All of the records are of the other one asked for.")
+check("names with nothing: the words for one name and for several; none when every name, or no name, has nothing",
+      G.none_of_words(["Puma concolor"], 2) == ONE
+      and G.none_of_words(["Aus bus", "Cus dus"], 5) == "GBIF has no records of 2 of the 5 species or groups asked for that "
+      "match the other choices of this run (the study area, the dates and the rest): Aus bus; Cus dus. All of the records "
+      "are of the other 3." and G.none_of_words([], 3) is None and G.none_of_words(["a", "b"], 2) is None,
+      G.none_of_words(["Aus bus", "Cus dus"], 5))
+
+
+def busy(k):
+    raise G.GbifError("GBIF is busy (503).")
+
+
+said = []
+never = lambda: False                                                 # noqa: E731
+check("names with nothing: a count that fails ends the check with a message and not the run; one name, a run that "
+      "found nothing, and more than 50 names ask nothing; a cancelled run stops",
+      G.names_without(["a", "b"], busy, 5, never, said.append) is None and len(said) == 1
+      and "could not ask GBIF which of the species or groups have no records that match (GBIF is busy (503))" in said[0]
+      and G.names_without(["a"], busy, 5, never, said.append) is None
+      and G.names_without(["a", "b"], busy, 0, never, said.append) is None and len(said) == 1
+      and G.names_without(["n%d" % k for k in range(51)], busy, 5, never, said.append) is None
+      and "With more than 50, the tool does not ask GBIF" in said[1]
+      and isinstance(error_of(lambda: G.names_without(["a", "b"], busy, 5, lambda: True, said.append)), G.Cancelled), said)
+gbif = fresh()
+gbif.records = [record(k) for k in range(5)]
+gbif.count_of = {"2440902": 5, "2435099": 0}
+r, o, m = run(taxa="Antilocapra americana; Puma concolor", extent=BOX)
+counts = [asked_keys(q.json()["predicate"]) for q in web.asked("/v1/occurrence/search/predicate") if q.json()["limit"] == 0]
+check("fetch, several names, one with nothing that matches: a warning names it, after one count for each name",
+      isinstance(r, dict) and r["written"] == 5 and counts == [["2440902", "2435099"], ["2440902"], ["2435099"]] and m.warned(ONE),
+      (r, counts, m.warnings))
+gbif = fresh()
+gbif.records = [record(k) for k in range(5)]
+gbif.count_of = {"2440902": 3, "2435099": 2}
+r, o, m = run(taxa="Antilocapra americana; Puma concolor", extent=BOX)
+n_two = len([q for q in web.asked("/v1/occurrence/search/predicate") if q.json()["limit"] == 0])
+r1, o1, m1 = run(taxa="Antilocapra americana", extent=BOX)
+n_one = len([q for q in web.asked("/v1/occurrence/search/predicate") if q.json()["limit"] == 0]) - n_two
+gbif = fresh()
+r0, o0, m0 = run(taxa="Antilocapra americana; Puma concolor", extent=BOX)
+n_none = len([q for q in web.asked("/v1/occurrence/search/predicate") if q.json()["limit"] == 0])
+check("fetch: several names that each have some bring three counts and no warning; one name, or several that find "
+      "nothing at all, one count as before",
+      (n_two, n_one, n_none) == (3, 1, 1) and not m.warned("has no records of") and not m1.warned("has no records of")
+      and not m0.warned("has no records of"), (n_two, n_one, n_none, m.warnings))
 
 # ---- request a download
 gbif = fresh()

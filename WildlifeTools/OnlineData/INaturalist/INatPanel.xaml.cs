@@ -48,7 +48,10 @@ namespace WildlifeTools.OnlineData.INaturalist
         public event EventHandler CloseRequested;
 
         internal const long LargeRequest = 100000;      // above this the count warns how long it takes
-        internal const long MaxObservations = 2000000;  // above this the tool refuses the run
+        // Above this the tool refuses the run. 1,900,000 observations take 9,500 requests of 200, which leaves the
+        // rest of iNaturalist's 10,000 a day for the counts and lists (Jeff, 27 December 2026; it was 2,000,000).
+        // The same number as MAX_OBSERVATIONS in inaturalist_observations.py.
+        internal const long MaxObservations = 1900000;
         internal const double SecondsPerPage = 2.2;     // as in inaturalist_observations.py
 
         private readonly INatClient _inat = new INatClient();
@@ -852,7 +855,8 @@ namespace WildlifeTools.OnlineData.INaturalist
                       + (n > MaxObservations ? " That is more than the " + N0(MaxObservations) + " this tool fetches in one run, so "
                             + "the Get the observations button is greyed out. The limit respects iNaturalist, which says "
                             + "its service is not meant for copying its data in bulk, and it protects you: iNaturalist asks each user "
-                            + "to make fewer than 10,000 requests a day (2,000,000 observations) and may block a computer that goes "
+                            + "to make fewer than 10,000 requests a day (" + N0(MaxObservations) + " observations take 9,500 of them) "
+                            + "and may block a computer that goes "
                             + "beyond that. Narrow the species, the area, the dates or the grades, or use the GBIF Species "
                             + "Occurrences window, which can request a download of any size."
                          : n > LargeRequest ? " That is a large request: fetching them will take about " + Span(n / 200.0 * SecondsPerPage)
@@ -1038,6 +1042,11 @@ namespace WildlifeTools.OnlineData.INaturalist
                     Say("Give the output feature class, inside a file geodatabase.");
                     return;
                 }
+                if (!await OnlineReplace.ConfirmAsync(INatActions.Title, output))
+                {
+                    SetStatus(OnlineReplace.NotStarted);
+                    return;
+                }
                 SetStatus(null);
                 LogBox.Document.Blocks.Clear();
                 Step(1, "Starting the geoprocessing tool...");
@@ -1146,7 +1155,8 @@ namespace WildlifeTools.OnlineData.INaturalist
                 Text = "Greyed out because more than " + N0(MaxObservations) + " observations match, which is the most "
                     + "this tool fetches in one run. The limit respects iNaturalist, which says its service is not meant "
                     + "for copying its data in bulk. It also protects you: iNaturalist asks each user to make fewer than "
-                    + "10,000 requests a day, which is 2,000,000 observations, and may block a computer that goes beyond "
+                    + "10,000 requests a day, of which " + N0(MaxObservations) + " observations take 9,500, and may block a "
+                    + "computer that goes beyond "
                     + "that. Narrow the species, the area, the dates or the grades on tabs 1 and 2, then count again."
             }
         };

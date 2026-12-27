@@ -29,7 +29,8 @@ account, no password. It reads only. It never signs in, never requests a
 GBIF download, never asks the Burn Severity Portal for a data bundle, never
 accepts a Movebank study's license terms, never downloads a PRISM grid,
 never reads a Copernicus key or asks Copernicus's queue for anything, and
-never shows the Planetary Computer's reading token.
+never shows the Planetary Computer's reading token. Of NOAA it asks for
+one file: one weather station's hourly reports of this year.
 
 Three kinds of check:
 
@@ -307,6 +308,7 @@ def tool_requests():
     prism_requests()
     era5_requests()
     naip_requests()
+    station_requests()
 
 
 def era5_requests():
@@ -413,6 +415,79 @@ def prism_requests():
             code, head = r.getcode(), r.read(4)
         assert head[:2] == b"PK", "HTTP {}; it began with {!r}".format(code, head)
         return "HTTP {} and a zip file's first bytes".format(code)
+
+
+def station_requests():
+    """Weather stations: NOAA's National Centers for Environmental Information. ONE request, the file of one
+    station's hourly reports of this year (Jeff, 27 December 2026: one fresh station file at each check).
+    The file is read as Weather Station Data reads it. The columns the tool takes must be there, and its
+    rule for a variable wind that carries no code must still hold: through 26 March 2026 such a wind had
+    the measurement code V, from 27 March on it has no code, and the tool reads the report's own text
+    instead (tracker entry 89). A provider that stops filling in a code says nothing of it, so this part
+    looks."""
+    print("\nWeather stations (www.ncei.noaa.gov)")
+    try:
+        import io
+        import pyarrow.parquet as pq
+        import weather_stations as W
+    except Exception as e:                                       # noqa: BLE001
+        record("Stations", "import weather_stations", "FAIL", str(e))
+        return
+    station = "USW00003103"            # Flagstaff, Arizona: the station of the help page's examples
+    today = datetime.date.today()
+    year = today.year if today.month > 1 else today.year - 1     # in January the year's file holds little yet
+    address = W.hourly_url(station, year)
+    held = {}
+
+    @check("Stations", "NOAA sends one station's hourly file of {} whole (the one request of this part)".format(year))
+    def _():
+        req = urllib.request.Request(address, headers={"User-Agent": AGENT, "Accept": "*/*"})
+        with urllib.request.urlopen(req, timeout=300) as r:
+            code, promised, body = r.getcode(), r.headers.get("Content-Length"), r.read()
+        assert code == 200, "HTTP {}".format(code)
+        assert promised is None or int(promised) == len(body), \
+            "{:,} bytes came of the {} promised".format(len(body), promised)
+        assert body[:4] == b"PAR1" and body[-4:] == b"PAR1", "what came is not a whole Parquet file"
+        held["body"] = body
+        return "{}, {:,} bytes".format(address.rsplit("/", 1)[1], len(body))
+
+    if "body" not in held:
+        return
+    wind = ["wind_speed", "wind_direction", "wind_speed_Measurement_Code", "wind_direction_Measurement_Code"]
+
+    @check("Stations", "the file holds the columns the tool reads")
+    def _():
+        names = set(pq.read_schema(io.BytesIO(held["body"])).names)
+        must = ["DATE", "REM", "temperature", "precipitation"] + wind
+        lacking = [c for c in must if c not in names]
+        assert not lacking, "the file lacks {}".format(", ".join(lacking))
+        others = [c for c in W.HOUR_VARS if c not in names]
+        return "{} of the tool's {} columns of values{}".format(
+            len(W.HOUR_VARS) - len(others), len(W.HOUR_VARS),
+            " (not in this station's file: {})".format(", ".join(others)) if others else "")
+
+    @check("Stations", "a variable wind that carries no code is still said in the report's own text")
+    def _():
+        cols = ["DATE"] + wind + ["REM"]
+        t = pq.read_table(io.BytesIO(held["body"]), columns=cols).to_pydict()
+        bare = said = coded = 0
+        last_coded = ""
+        for when, speed, direction, s_code, d_code, words in zip(*(t[c] for c in cols)):
+            s, d = W._num(speed), W._num(direction)
+            s_code, d_code = str(s_code or "").strip(), str(d_code or "").strip()
+            if (d_code or s_code)[:1] == "V":
+                coded += 1
+                last_coded = max(last_coded, str(when)[:10])
+            elif s is not None and s > 0.0 and (d is None or not 0.0 <= d <= 360.0) and not d_code and not s_code:
+                # the reports the tool asks the text of (weather_stations.py, add_file)
+                bare += 1
+                said += bool(words and W._VRB.search(str(words)))
+        assert bare == 0 or said >= 0.95 * bare, (
+            "{:,} reports have a speed, no direction and no code, and {:,} of them say VRB in their text. The tool "
+            "takes such a report for a variable wind only when its text says so: read tracker entry 89 and the "
+            "rule in weather_stations.py (_VRB)".format(bare, said))
+        return "{:,} of the {:,} reports with a speed, no direction and no code say VRB; the code V is on {:,} " \
+               "reports{}".format(said, bare, coded, ", the last of " + last_coded if last_coded else "")
 
 
 def naip_requests():

@@ -764,6 +764,30 @@ with StandIn() as web:
     check("through ArcGIS, where tools may not replace datasets: a file that exists is refused, and nothing is asked",
           result is None and "already exists" in text and len(web.requests) == asked_before
           and open(dummy, "rb").read() == b"an earlier file", text[-400:])
+    # The window's typed rectangle, as the window sends it (Era5Actions.BoxArgument): four numbers and then WGS 84.
+    # Until 27 December 2026 the numbers went alone. Outside ArcGIS Pro they were read as degrees; in Pro, in a
+    # map with a projected coordinate system, longitude -100 to 100 was reported as 3 by 3 cells (Jeff's run of
+    # that day). Looks only: nothing is requested.
+    WGS84 = ('GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],'
+             'PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]')
+    look = dict(date_from="2025-01-30", date_to="2025-02-02", plan_only=True)
+    before_ = sent()
+    result, text = through_arcgis(extent="-100 10 100 60 " + WGS84, **look)
+    check("through ArcGIS, the window's typed rectangle with its coordinate system: read as degrees (803 by 203 cells)",
+          "on 803 by 203 cells" in text, text[-500:])
+    arcpy.env.outputCoordinateSystem = arcpy.SpatialReference(3857)
+    try:
+        result, text = through_arcgis(extent="-100 10 100 60 " + WGS84, **look)
+        result0, text0 = through_arcgis(extent="-100 10 100 60", **look)
+    finally:
+        arcpy.env.outputCoordinateSystem = None
+    print("  (bare numbers, where the session's output coordinate system is Web Mercator: %s)"
+          % [ln.strip()[:90] for ln in text0.splitlines() if " cells" in ln][:1])
+    check("... and the same where the session's output coordinate system is a projected one",
+          "on 803 by 203 cells" in text, text[-500:])
+    result, text = through_arcgis(extent="170 50 190 60 " + WGS84, **look)
+    check("... a rectangle typed past 180 is taken as typed, across the 180th meridian (83 by 43 cells), and no look "
+          "requested anything", "on 83 by 43 cells" in text and sent() == before_, text[-500:])
     check("through ArcGIS: every request was one the stand-in expected", web.unanswered == [], str(web.unanswered)[:300])
 
 # ---- the help: the page in the toolbox's table, and the sidecar in step with the tool itself

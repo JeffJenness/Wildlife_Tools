@@ -59,7 +59,9 @@ namespace WildlifeTools.OnlineData
                 if (cut > 0 && Directory.Exists(cur.Substring(0, cut)))
                 {
                     start = cur.Substring(0, cut);              // a file geodatabase is a folder on disk
-                    dlg.OverwritePrompt = true;
+                    // no question here: the window asks when the run starts (OnlineReplace), where it names
+                    // every output that exists; asked here as well, the user would answer twice
+                    dlg.OverwritePrompt = false;
                 }
                 dlg.InitialLocation = start ?? Project.Current?.DefaultGeodatabasePath;
             }
@@ -119,7 +121,7 @@ namespace WildlifeTools.OnlineData
         /// shapefile: ArcGIS Pro's own save dialog. Returns the full path:
         /// a name inside a geodatabase, or name.shp in a folder. Null when
         /// the user cancelled. Nothing is created.</summary>
-        internal static string FeatureClassOrShapefile(string current, string title)
+        internal static string FeatureClassOrShapefile(string current, string title, bool ask = true)
         {
             var dlg = new SaveItemDialog
             {
@@ -127,7 +129,7 @@ namespace WildlifeTools.OnlineData
                 DefaultExt = "",
                 Filter = ItemFilters.FeatureClasses_All,
             };
-            StartAt(dlg, current);
+            StartAt(dlg, current, ask);
             if (dlg.ShowDialog() != true || string.IsNullOrWhiteSpace(dlg.FilePath))
             {
                 return null;
@@ -143,7 +145,8 @@ namespace WildlifeTools.OnlineData
         /// <paramref name="dropped"/> is one the dialog may add that the
         /// tool does not write: it is replaced. Null when the user
         /// cancelled. Nothing is created.</summary>
-        internal static string Table(string current, string title, string folderExt, string[] kept, string[] dropped)
+        internal static string Table(string current, string title, string folderExt, string[] kept, string[] dropped,
+            bool ask = true)
         {
             var dlg = new SaveItemDialog
             {
@@ -151,7 +154,7 @@ namespace WildlifeTools.OnlineData
                 DefaultExt = "",
                 Filter = ItemFilters.Tables_All,
             };
-            StartAt(dlg, current);
+            StartAt(dlg, current, ask);
             if (dlg.ShowDialog() != true || string.IsNullOrWhiteSpace(dlg.FilePath))
             {
                 return null;
@@ -161,8 +164,10 @@ namespace WildlifeTools.OnlineData
 
         /// <summary>Opens a save dialog at the place of the path now in the
         /// box when that place is there, else at the project's default
-        /// geodatabase.</summary>
-        private static void StartAt(SaveItemDialog dlg, string current)
+        /// geodatabase. <paramref name="ask"/> false: the dialog does not ask
+        /// about a dataset that exists, because the window asks when the run
+        /// starts (OnlineReplace).</summary>
+        private static void StartAt(SaveItemDialog dlg, string current, bool ask = true)
         {
             try
             {
@@ -172,7 +177,7 @@ namespace WildlifeTools.OnlineData
                 if (cut > 0 && Directory.Exists(cur.Substring(0, cut)))
                 {
                     start = cur.Substring(0, cut);              // a file geodatabase is a folder on disk
-                    dlg.OverwritePrompt = true;
+                    dlg.OverwritePrompt = ask;
                 }
                 dlg.InitialLocation = start ?? Project.Current?.DefaultGeodatabasePath;
             }

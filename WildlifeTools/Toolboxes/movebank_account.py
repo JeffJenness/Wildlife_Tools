@@ -485,10 +485,25 @@ def citation(rec):
     return plain(rec.get("citation") or "")
 
 
+_NAMED_FETCH = re.compile(r"(Fetched [0-9][0-9: -]*) with the Movebank account .+? (by the Movebank Animal Tracks tool)")
+_NAMED_TERMS = re.compile(r"(?m)^The account .+? (accepted this study's license terms at Movebank)")
+
+
+def without_account(text):
+    """A README of a study as it goes into an output's metadata: without the user name of the account that
+    fetched the study. The READMEs this tool wrote until 27 December 2026 named the account in two sentences,
+    and such a file can still be in a download folder. A text that names no account comes back as it is."""
+    if not text:
+        return text
+    text = _NAMED_FETCH.sub(r"\1 \2", text)
+    return _NAMED_TERMS.sub(r"The account that fetched the study \1", text)
+
+
 def readme_text(rec, user, terms_text, date_from, date_to, rows):
     """The README this tool writes beside a study's files: what the study
     is, who to credit, and the terms that were accepted. Its "Terms of
-    Use" section is what the tool copies into the output's metadata."""
+    Use" section is what the tool copies into the output's metadata.
+    ``user`` is no longer written (see without_account)."""
     def line(label, key):
         v = plain(rec.get(key) or "")
         return "{}: {}\n".format(label, v) if v else ""
@@ -498,9 +513,11 @@ def readme_text(rec, user, terms_text, date_from, date_to, rows):
         "Movebank study: {}\n".format(rec.get("name") or ""),
         "Movebank study ID: {}\n".format(rec.get("id")),
         "Study page: {}\n".format(STUDY_PAGE.format(rec.get("id"))),
-        "Fetched {} with the Movebank account {} by the Movebank Animal Tracks tool of the Wildlife and Forestry "
-        "Tools add-in for ArcGIS Pro, through Movebank's direct-read service.\n".format(
-            datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), user),
+        # the account is not named (Jeff, 27 December 2026): the README goes whole into the outputs' metadata,
+        # and both travel with the data when they are shared
+        "Fetched {} by the Movebank Animal Tracks tool of the Wildlife and Forestry Tools add-in for ArcGIS Pro, "
+        "through Movebank's direct-read service, with the Movebank account of the person who ran the "
+        "tool.\n".format(datetime.datetime.now().strftime("%Y-%m-%d %H:%M")),
         "Rows fetched: {}{}\n".format(n0(rows), " (fixes from {} to {} only)".format(
             date_from or "the start", date_to or "the end") if (date_from or date_to) else ""),
         "\nA study in Movebank is not a published dataset: its owner can add to it and correct it, so the same "
@@ -517,9 +534,9 @@ def readme_text(rec, user, terms_text, date_from, date_to, rows):
         "\n----------------------------------------------------------------------\n",
         "Terms of Use\n",
         (terms_text.strip() + "\n") if terms_text else (
-            "License: {}\n{}The account {} accepted this study's license terms at Movebank before this "
-            "download.\n".format(license_name(rec),
-                                 "License terms of the study: {}\n".format(study_terms) if study_terms else "", user)),
+            "License: {}\n{}The account that fetched the study accepted this study's license terms at Movebank "
+            "before this download.\n".format(
+                license_name(rec), "License terms of the study: {}\n".format(study_terms) if study_terms else "")),
         "\nAll use of data from Movebank is also subject to Movebank's general terms of use ({}).\n".format(TERMS_OF_USE),
         "----------------------------------------------------------------------\n",
     ]

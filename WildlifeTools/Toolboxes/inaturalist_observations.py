@@ -73,7 +73,10 @@ SECONDS_PER_PAGE = 2.2          # one request and the pause; measured at about 1
 # iNaturalist's stated limits (https://api.inaturalist.org/v2/docs/, read 2026-11-15): requests are
 # throttled at 100 a minute, it asks for 60 a minute or fewer, and for fewer than 10,000 a day.
 DAILY_REQUESTS = 10000
-MAX_OBSERVATIONS = DAILY_REQUESTS * PAGE     # 2,000,000: a run that would need more is refused
+# A run that would need more is refused. 1,900,000 observations take 9,500 requests, which leaves the rest of
+# the day's 10,000 for the run's own counts and lists and for the window's (Jeff, 27 December 2026). Until then
+# the limit was the whole 10,000 (2,000,000 observations), and a run at the very top made a little more.
+MAX_OBSERVATIONS = 1900000
 TAXA_PER_REQUEST = 30
 
 GRADE_RESEARCH = "Research grade"
@@ -1440,13 +1443,26 @@ def _run(out_fc, taxa=None, study_area=None, extent=None, place=None, quality_gr
             "There are {} observations{}, and this tool does not fetch more than {} in one run. Nothing "
             "was fetched. The limit is there for two reasons. iNaturalist says its service is meant for "
             "applications and not for copying its data in bulk, and the tool respects that. And "
-            "iNaturalist asks each user to make fewer than {} requests a day, which at 200 observations a "
-            "request is {} observations, and says it may block, without notice, a computer that goes "
-            "beyond what it asks; the limit keeps that from happening to you. Narrow the species, the "
+            "iNaturalist asks each user to make fewer than {} requests a day, and says it may block, "
+            "without notice, a computer that goes beyond what it asks. At 200 observations a request, {} "
+            "observations take {} requests, which leaves the rest of a day's requests for the counts and "
+            "lists that a run and the window also ask for. Narrow the species, the "
             "area, the dates or the quality grades. For research-grade observations in bulk, the GBIF "
             "Species Occurrences tool can request a GBIF download of any size, and iNaturalist publishes "
             "data exports of its own (https://www.inaturalist.org/pages/developers).".format(
-                n0(total), where, n0(MAX_OBSERVATIONS), n0(DAILY_REQUESTS), n0(MAX_OBSERVATIONS)))
+                n0(total), where, n0(MAX_OBSERVATIONS), n0(DAILY_REQUESTS), n0(MAX_OBSERVATIONS),
+                n0(MAX_OBSERVATIONS // PAGE)))
+
+    def count_one(k):
+        # one name alone, with every other choice as it is (one request; two for a study area across 180)
+        import copy
+        one = copy.copy(q)
+        one.taxon_ids = [q.taxon_ids[k]]
+        return count(one)
+
+    lone = G.names_without(list(taxa_labels), count_one, total, cancelled, say, "iNaturalist", "observations")
+    if lone:
+        warn(lone)
     if total > LARGE_REQUEST:
         warn("That is a large request: {} observations{}. iNaturalist's service gives 200 observations a "
              "request and this tool makes no more than one request a second, so fetching them will take "

@@ -145,7 +145,7 @@
               <TextBlock Style="{StaticResource Note}" FontWeight="SemiBold" Margin="0,8,0,0"
                          Text="iNaturalist searches by rectangle, not by polygon. For a polygon layer, the observations are asked for in the rectangle around the polygons and cut to the polygons when they are written. The counts and the species list in this window are for the rectangle, so they can be higher than what is written." />
 
-              <TextBlock Style="{StaticResource Head}" Margin="0,16,0,4" Text="Or a place on iNaturalist" />
+              <TextBlock Style="{StaticResource Head}" Margin="0,16,0,4" Text="Place on iNaturalist (with or without a study area)" />
               <DockPanel>
                 <Button DockPanel.Dock="Right" Content="Find" Width="60" Height="26" Margin="8,0,0,0" Click="OnPlaceSearch"
                         ToolTip="List iNaturalist's places whose name starts with these letters." />
@@ -334,7 +334,7 @@
               <TextBlock x:Name="CountText" TextWrapping="Wrap" FontWeight="SemiBold" VerticalAlignment="Center" Margin="10,0,0,0" />
             </DockPanel>
             <TextBlock Style="{StaticResource Note}"
-                       Text="iNaturalist gives 200 observations for each request, and asks for no more than 60 requests a minute and 10,000 requests a day. This tool therefore makes no more than one request a second: about two minutes for 10,000 observations, about twenty minutes for 100,000 and about three hours for a million. A fetch can be cancelled at any time.&#10;&#10;Ten thousand requests bring 2,000,000 observations, so that is the most one run will fetch. When more than that match, the Get the observations button is greyed out. The limit respects iNaturalist, which says its service is not meant for copying its data in bulk, and it keeps iNaturalist from blocking your computer." />
+                       Text="iNaturalist gives 200 observations for each request, and asks for no more than 60 requests a minute and 10,000 requests a day. This tool therefore makes no more than one request a second: about two minutes for 10,000 observations, about twenty minutes for 100,000 and about three hours for a million. A fetch can be cancelled at any time.&#10;&#10;One run fetches at most 1,900,000 observations. Those take 9,500 requests, which leaves the rest of a day's 10,000 for the counts and lists that the window and the tool also ask for. When more than that match, the Get the observations button is greyed out. The limit respects iNaturalist, which says its service is not meant for copying its data in bulk, and it keeps iNaturalist from blocking your computer." />
             <TextBlock Style="{StaticResource Note}" Margin="0,6,0,0">
               <Run Text="For a large order, iNaturalist refers you to the data it publishes for bulk download:" />
               <Hyperlink NavigateUri="https://www.inaturalist.org/pages/developers" RequestNavigate="OnLink"

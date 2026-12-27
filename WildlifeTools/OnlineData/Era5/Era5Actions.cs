@@ -152,6 +152,28 @@ namespace WildlifeTools.OnlineData.Era5
         private static string Multi(IEnumerable<string> values) =>
             string.Join(";", values.Select(v => v.IndexOf(' ') >= 0 ? "'" + v + "'" : v));
 
+        /// <summary>WGS 84, as the text of a coordinate system.</summary>
+        internal const string Wgs84Wkt = "GEOGCS[\"GCS_WGS_1984\",DATUM[\"D_WGS_1984\",SPHEROID[\"WGS_1984\",6378137.0,298.257223563]],"
+            + "PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]";
+
+        /// <summary>A rectangle typed in degrees, as the tool's Extent
+        /// parameter takes it: its four numbers and then the coordinate
+        /// system they are in. Until 27 December 2026 the numbers went
+        /// alone. Outside Pro such a rectangle has no coordinate system and
+        /// the tool reads it as degrees, which is all the suites saw. In
+        /// Pro, with a map in a projected coordinate system, a rectangle
+        /// typed as longitude -100 to 100, latitude 10 to 60 was reported
+        /// as 3 by 3 cells (Jeff's run of that day): what the tool gives
+        /// for a rectangle 200 map units wide at 0, 0. That the numbers
+        /// were taken in the map's units is the reading that fits those
+        /// cells; it was not seen directly. With the coordinate system
+        /// stated there is nothing left to read into them.</summary>
+        internal static string BoxArgument(double west, double south, double east, double north)
+        {
+            CultureInfo inv = CultureInfo.InvariantCulture;
+            return string.Join(" ", new[] { west, south, east, north }.Select(v => v.ToString("0.######", inv))) + " " + Wgs84Wkt;
+        }
+
         /// <summary>Runs the ERA5 Climate Data geoprocessing tool. The
         /// argument order is the tool's parameter order. A run that only
         /// reports is not put in the Geoprocessing History.</summary>
@@ -163,9 +185,8 @@ namespace WildlifeTools.OnlineData.Era5
             object extentArg = "";
             if (r.Box.HasValue)
             {
-                // a rectangle without a coordinate system whose numbers are degrees: the tool reads it as WGS 84
                 var b = r.Box.Value;
-                extentArg = string.Join(" ", new[] { b.West, b.South, b.East, b.North }.Select(v => v.ToString("0.######", inv)));
+                extentArg = BoxArgument(b.West, b.South, b.East, b.North);
             }
             else if (r.Area != null && r.Area.Kind == AreaChoice.KindLayer && r.Area.Layer is FeatureLayer fl)
             {

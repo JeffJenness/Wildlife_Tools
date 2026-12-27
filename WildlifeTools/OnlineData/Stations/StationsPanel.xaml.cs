@@ -344,6 +344,11 @@ namespace WildlifeTools.OnlineData.Stations
             SetBusy(true);
             try
             {
+                if (!await OnlineReplace.ConfirmAsync("Weather Station Data", r.StationsPath, r.TablePath))
+                {
+                    SetStatus(OnlineReplace.NotStarted);
+                    return;
+                }
                 if (await RunToolAsync(r))
                 {
                     StationOutputs.Remember(StationsActions.ProjectPath(), r.StationsPath, r.TablePath);

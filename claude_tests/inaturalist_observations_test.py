@@ -189,6 +189,7 @@ class FakeINat:
         self.observations = []
         self.says_total = None           # what the count says, when not the true number
         self.by_box = False              # True: a count and a page hold only what lies in the rectangle asked for
+        self.by_taxon = False            # True: ... and only the taxa asked for (a taxon and what is under it)
         web.answer("/v1/controlled_terms", json={"results": TERMS})
         web.answer("/v1/taxa/", handler=self.taxon_by_id)
         web.answer("/v1/taxa", handler=self.taxa_by_name)
@@ -219,11 +220,15 @@ class FakeINat:
         return {"results": hits} if hits else (404, {}, {"error": "Not found", "status": 404})
 
     def in_box(self, q):
+        some = list(self.observations)
+        if self.by_taxon and q.one("taxon_id"):
+            asked = set(int(x) for x in q.one("taxon_id").split(","))
+            some = [o for o in some if asked & set([o["taxon"]["id"]] + list(o["taxon"].get("ancestor_ids") or []))]
         if not self.by_box or q.one("swlng") is None:
-            return list(self.observations)
+            return some
         w, s, e, n = (float(q.one(k)) for k in ("swlng", "swlat", "nelng", "nelat"))
         out = []
-        for o in self.observations:
+        for o in some:
             if o.get("location"):
                 lat, lon = (float(x) for x in o["location"].split(","))
                 if s <= lat <= n and w <= lon <= e:
@@ -335,8 +340,10 @@ refused("dates: one that cannot be read is refused, with the form to use", lambd
         'The first date "17 May" could not be read. Write it as YYYY-MM-DD.')
 check("time: 200 observations a request at about 2.2 seconds each", abs(I.seconds_to_fetch(100000) - 1100.0) < 1e-9,
       I.seconds_to_fetch(100000))
-check("limits: one run stops at 2,000,000 observations, iNaturalist's 10,000 requests a day",
-      (I.PAGE, I.DAILY_REQUESTS, I.MAX_OBSERVATIONS, I.PAUSE) == (200, 10000, 2000000, 1.0))
+check("limits: one run stops at 1,900,000 observations, which are 9,500 of iNaturalist's 10,000 requests a day "
+      "(Jeff, 27 December 2026)",
+      (I.PAGE, I.DAILY_REQUESTS, I.MAX_OBSERVATIONS, I.PAUSE) == (200, 10000, 1900000, 1.0)
+      and I.MAX_OBSERVATIONS // I.PAGE == 9500)
 check("errors in words: asked to slow down, busy, and anything else with the service's own reason",
       I.explain(429, "").startswith("iNaturalist is limiting requests from this computer")
       and I.explain(503, "<html>").startswith("iNaturalist is busy or unavailable right now")
@@ -883,11 +890,13 @@ check("run: a subspecies has its species, a genus has none",
 check("run: text too long for its field is shortened, and that is said",
       len(by_id["7003"]["description"]) == 1000 and m.has("1 long text values were shortened to fit their fields."), m.lines)
 cnt = web.asked("/v1/observations")
-check("run: the count is asked with the choices and for no observations",
-      len(cnt) == 1 and cnt[0].one("per_page") == "0" and cnt[0].one("taxon_id") == "42429,5001,42428"
-      and (cnt[0].one("swlng"), cnt[0].one("swlat"), cnt[0].one("nelng"), cnt[0].one("nelat")) == ("-112", "35", "-111", "36")
-      and (cnt[0].one("d1"), cnt[0].one("d2")) == ("2020-01-01", "2024-12-31") and cnt[0].one("quality_grade") is None
-      and cnt[0].one("captive") is None, cnt and cnt[0].query)
+check("run: the count is asked with the choices and for no observations, and then once for each of the three names, "
+      "with every other choice as it was (since 27 December 2026)",
+      len(cnt) == 4 and [c.one("taxon_id") for c in cnt] == ["42429,5001,42428", "42429", "5001", "42428"]
+      and all(c.one("per_page") == "0"
+              and (c.one("swlng"), c.one("swlat"), c.one("nelng"), c.one("nelat")) == ("-112", "35", "-111", "36")
+              and (c.one("d1"), c.one("d2")) == ("2020-01-01", "2024-12-31") and c.one("quality_grade") is None
+              and c.one("captive") is None for c in cnt), [c.query for c in cnt])
 check("run: the messages give the count, the grades and the licenses in words",
       m.has("iNaturalist has 5 observations that match.") and m.has("They are of 3 taxa. Quality grades: ")
       and m.has("CC0 (no restriction): 1") and m.has("all rights reserved (no license given: ask the observer before "
@@ -1003,11 +1012,44 @@ r, o, m = run(taxa="42429")
 check("a large request (150,000): warned beforehand, with the time it will take (about 28 minutes)",
       m.warned("That is a large request: 150,000 observations") and m.warned("will take about 28 minutes"), m.warnings[:1])
 inat = fresh()
-inat.says_total = 2000001
+inat.says_total = 1900001
 r, o, m = run(taxa="42429")
-check("more than 2,000,000: refused, with the reasons and what to do, and nothing is fetched",
-      isinstance(r, I.INatError) and "this tool does not fetch more than 2,000,000 in one run. Nothing was fetched." in str(r)
+check("more than 1,900,000: refused, with the reasons and what to do, and nothing is fetched",
+      isinstance(r, I.INatError) and "this tool does not fetch more than 1,900,000 in one run. Nothing was fetched." in str(r)
+      and "At 200 observations a request, 1,900,000 observations take 9,500 requests" in str(r)
       and web.asked("/v2/observations") == [] and not arcpy.Exists(o), repr(r)[:200])
+inat = fresh()
+inat.says_total = 1900000
+r, o, m = run(taxa="42429")
+check("exactly 1,900,000: not refused", "does not fetch more than" not in str(r) and len(web.asked("/v2/observations")) >= 1,
+      repr(r)[:200])
+
+# ---- one of several names has no observation that matches (tracker entry 90; Jeff, 27 December 2026)
+inat = fresh()
+inat.by_taxon = True
+inat.observations = [obs(8100 + k) for k in range(3)]                 # every one a pronghorn (42429)
+r, o, m = run(taxa="42429; 5000", extent=BOX)
+counted = [q.one("taxon_id") for q in web.asked("/v1/observations")]
+check("several names, one with nothing that matches: a warning names it, after one count for each name",
+      r == {"written": 3, "matched": 3} and counted == ["42429,5000", "42429", "5000"]
+      and m.warned("iNaturalist has no observations of Odocoileus hemionus that match the other choices of this run (the "
+                   "study area, the dates and the rest). All of the observations are of the other one asked for."),
+      (r, counted, m.warnings))
+inat = fresh()
+inat.by_taxon = True
+inat.observations = [obs(8200), obs(8201, tid=5000)]
+r, o, m = run(taxa="42429; 5000", extent=BOX)
+check("several names, each with some: three counts, and no warning",
+      r == {"written": 2, "matched": 2} and len(web.asked("/v1/observations")) == 3 and not m.warned("has no observations of"),
+      (r, m.warnings))
+r, o, m = run(taxa="42429", extent=BOX)
+n_one = len(web.asked("/v1/observations")) - 3
+inat = fresh()
+inat.by_taxon = True
+r2, o2, m2 = run(taxa="42429; 5000", extent=BOX)
+check("one name, or several that find nothing at all: one count, as before",
+      n_one == 1 and r2 == {"written": 0, "matched": 0} and len(web.asked("/v1/observations")) == 1
+      and not m2.warned("has no observations of"), (n_one, r2, len(web.asked("/v1/observations"))))
 inat = fresh()
 inat.observations = [obs(8000 + i) for i in range(6000)]
 r, o, m = run(taxa="42429")

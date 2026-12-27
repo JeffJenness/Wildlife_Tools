@@ -1469,9 +1469,13 @@ def request_bundles(email, fires, products, projection="UTM"):
     # Direct Download page sends "website"; only the word is changed, the form is the viewer's.
     data = ("products=" + urllib.parse.quote(json.dumps(body)) + "&email=" + urllib.parse.quote(email.strip())
             + "&request_origin=" + REQUEST_ORIGIN).encode("utf-8")
+    # No Referer is sent (Jeff, 27 December 2026: the request is to say what it is). Until then it named the
+    # portal's viewer page as the page it came from, as the viewer's own request does. The request says what
+    # it is by its User-Agent and by the origin above. TRIED by Jeff the same day, in ArcGIS Pro (build
+    # 1.127.126.15): the portal accepted a request for the bundles of seven MTBS fires without the header,
+    # and its e-mail brought one zip file with a folder for each of the seven.
     raw, _h = _read(QUEUE, data=data, timeout=120, tries=1,
-                    headers={"Content-type": "application/x-www-form-urlencoded; charset=UTF-8",
-                             "Referer": PORTAL + "viewer/"})
+                    headers={"Content-type": "application/x-www-form-urlencoded; charset=UTF-8"})
     text = raw.decode("utf-8", "replace")
     try:
         r = json.loads(text)
