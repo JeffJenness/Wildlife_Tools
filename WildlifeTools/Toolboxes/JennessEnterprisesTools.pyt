@@ -19918,6 +19918,17 @@ class _BurnSeverityTool(object):
                     "request.".format(F.MAX_BUNDLE_FIRES))
         return
 
+    def postExecute(self, parameters):
+        # ArcGIS calls this once the outputs are in the map. The rasters
+        # of the run go into group layers, fire by fire, as execute
+        # planned (Jeff, 27 December 2026; burn_severity.show_plan).
+        # Outside ArcGIS Pro there is no map, and nothing here may fail a
+        # run that has succeeded.
+        try:
+            burn_severity.show_plan()
+        except Exception:
+            pass
+
     def execute(self, parameters, messages):
         P = {p.name: p for p in parameters}
         try:
@@ -19958,6 +19969,9 @@ class _BurnSeverityTool(object):
             P["fires_found"].value = int(out.get("found") or 0)
             if out.get("rasters"):
                 P["out_rasters"].values = list(out["rasters"])
+                # what postExecute is to do with them in the map
+                F.keep_plan(out.get("groups"),
+                            F.group_name(self.PROGRAM, F.DOWNLOAD))
         except burn_severity.Cancelled:
             messages.addWarningMessage("Cancelled.")
         except burn_severity.FireError as e:
@@ -20073,7 +20087,14 @@ class LoadBurnSeverityBundle(object):
             displayName="Rasters", name="out_rasters",
             datatype="DERasterDataset", parameterType="Derived",
             direction="Output", multiValue=True)
-        return [bundle, ws, perims, summary, found, rasters]
+        # LAST, after the derived ones, so that no parameter and no output
+        # of a script or a model changes its place (Jeff, 27 December 2026).
+        add = arcpy.Parameter(
+            displayName="Add all rasters to the map",
+            name="add_to_map", datatype="GPBoolean",
+            parameterType="Optional", direction="Input")
+        add.value = True
+        return [bundle, ws, perims, summary, found, rasters, add]
 
     def isLicensed(self):
         return True
@@ -20148,8 +20169,22 @@ class LoadBurnSeverityBundle(object):
                 out_summary=P["out_summary"].valueAsText or None,
                 messages=messages)
             P["fires_loaded"].value = int(out.get("fires") or 0)
-            if out.get("rasters"):
+            # ArcGIS adds to the map what a tool hands back. With the box
+            # unchecked the rasters are written and not handed back, so
+            # none is added (Jeff, 27 December 2026).
+            add = P["add_to_map"].value
+            if out.get("rasters") and (add is None or bool(add)):
                 P["out_rasters"].values = list(out["rasters"])
+                # what postExecute is to do with them in the map
+                burn_severity.keep_plan(
+                    out.get("groups"), burn_severity.group_name(
+                        burn_severity.program_of(out["rasters"]),
+                        burn_severity.EXTRACTION))
+            elif out.get("rasters"):
+                messages.addMessage(
+                    "The rasters were not added to the map, because Add all "
+                    "rasters to the map is unchecked. They are in "
+                    "{}.".format(P["out_workspace"].valueAsText))
         except burn_severity_bundle.Cancelled:
             messages.addWarningMessage("Cancelled.")
         except burn_severity_bundle.BundleError as e:
@@ -20159,6 +20194,16 @@ class LoadBurnSeverityBundle(object):
         except Exception:
             importlib.reload(error_report)
             error_report.report(messages, self.label, parameters)
+
+    def postExecute(self, parameters):
+        # ArcGIS calls this once the outputs are in the map. The rasters
+        # go into group layers, fire by fire, as execute planned (Jeff,
+        # 27 December 2026; burn_severity.show_plan). Nothing here may
+        # fail the run.
+        try:
+            burn_severity.show_plan()
+        except Exception:
+            pass
 
 
 def _file_output_folder():

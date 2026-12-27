@@ -325,6 +325,13 @@ r = BB.run(zip_path, gdb, out_perimeters=perims, out_summary=summary, messages=m
 check("run: three fires, ten rasters, the perimeters and the summary",
       r["fires"] == 3 and len(r["rasters"]) == 10 and r["perimeters"] == perims and r["summary"] == summary,
       (r["fires"], len(r["rasters"]), r["perimeters"], r["summary"]))
+check("run: the rasters by fire, for the group layers of the map: each fire once, named for the fire and its year, "
+      "in the order of the names, and every raster of the run with one of them",
+      [g[0] for g in r["groups"]] == ["CREEK 2020", "JOHNSON 2 2021", "WOODBURY 2019"]
+      and sorted(p for _g, ps in r["groups"] for p in ps) == sorted(r["rasters"])
+      and [len(ps) for _g, ps in r["groups"]] == [len([p for p in r["rasters"] if os.path.basename(p).startswith(h)])
+                                                   for h in ("RAVG_", "BAER_", "MTBS_")],
+      r["groups"])
 check("run: it says where the zip was unpacked and what it holds",
       m.has("Unpacked the zip file into " + folder) and m.has("The bundle holds 3 fires."), m.lines[:2])
 check("run: each fire is listed with its rasters",
@@ -1372,6 +1379,39 @@ check("a dNBR of 0: it cannot be told for a product with no class raster beside 
       BB.measured_zeros({"rdnbr": "x.tif"}, "rdnbr", "x.tif", other_grid, np) is None
       and BB.measured_zeros({"dnbr": "x.tif"}, "dnbr", "x.tif", other_grid, np) is None
       and BB.measured_zeros({"dnbr": "x.tif", "dnbr6": "no_such_file.tif"}, "dnbr", "x.tif", other_grid, np) is None)
+
+# ---- the mask_area shapefiles that the portal sends with some fires (Jeff's run of 27 December 2026: four
+#      of them were reported as "NOT LOADED", among the files the tool could not read; "Is this a bug?")
+masked = os.path.join(work, "masked")
+mk_dir = os.path.join(masked, "mtbs", MT.lower())
+shutil.copytree(mt_dir, mk_dir)
+mk = "mtbs_%s_10016328_20190705_20200707_" % MT.lower()
+write_perimeter(os.path.join(mk_dir, mk + "mask_area.shp"), 26912, {"Event_ID": MT, "Incid_Name": "WOODBURY",
+                                                                     "Map_ID": 10016328})
+gdb_mk = arcpy.management.CreateFileGDB(work, "masked.gdb")[0]
+mm = Msgs()
+r_mk = BB.run(masked, gdb_mk, messages=mm)
+check("a mask_area shapefile: the run says in plain words what the file is and that it was not loaded, names it and "
+      "the folder, and does NOT warn of it as a file it could not read; the fire's rasters are loaded as before",
+      mm.has("1 mask_area shapefile of the bundle was not loaded: " + os.path.join("mtbs", MT.lower(), mk + "mask_area.shp") + ".")
+      and mm.has("hold as their mask class") and mm.has("add it to a map yourself from " + masked + ".")
+      and not mm.warned("NOT LOADED") and not any("mask_area" in w for w in mm.warnings)
+      and len(r_mk["rasters"]) == 5, (mm.lines, mm.warnings, len(r_mk["rasters"])))
+write_perimeter(os.path.join(mk_dir, mk + "other_part.shp"), 26912, {"Event_ID": MT, "Incid_Name": "WOODBURY",
+                                                                      "Map_ID": 10016328})
+mm = Msgs()
+BB.run(masked, gdb_mk, messages=mm)
+check("a shapefile of a kind the tool does not know, beside a mask_area file: it alone is warned of as NOT LOADED",
+      mm.warned("1 raster or shapefile beside the files that were read was NOT LOADED: "
+                + os.path.join("mtbs", MT.lower(), mk + "other_part.shp") + ".")
+      and not any("mask_area" in w for w in mm.warnings)
+      and mm.has("1 mask_area shapefile of the bundle was not loaded"), (mm.lines, mm.warnings))
+check("the words for several mask_area files, and for more than twelve",
+      BB.mask_words(["a_mask_area.shp", "b_mask_area.shp"], "D:\\x").startswith(
+          "2 mask_area shapefiles of the bundle were not loaded: a_mask_area.shp; b_mask_area.shp. ")
+      and "add them to a map yourself from D:\\x." in BB.mask_words(["a_mask_area.shp", "b_mask_area.shp"], "D:\\x")
+      and " and 3 more. " in BB.mask_words(["f%d_mask_area.shp" % i for i in range(15)], "D:\\x"),
+      BB.mask_words(["a_mask_area.shp", "b_mask_area.shp"], "D:\\x"))
 
 print("\n%d passed, %d failed%s" % (passed, failed, " (and %d known faults not yet fixed)" % known if known else ""))
 B.search = REAL_SEARCH

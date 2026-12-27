@@ -2114,10 +2114,13 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
                      "A fire's data bundle may have what the service lacks, and it is the only other source, but "
                      "it does not always hold a soil burn severity raster: for some fires none was published, "
                      "and the bundles of fires before 2017 are in an older form with the first classification (BARC) "
-                     "and no soil burn severity. The Burn Severity Portal sends bundles by email: give an email "
-                     "address to this tool to ask for them." if program == "BAER"
-                     else "Such a fire has its rasters only in its data bundle, which the Burn Severity Portal "
-                          "sends by email: give an email address to this tool to ask for it."))
+                     "and no soil burn severity. The Burn Severity Portal sends bundles by email" + (
+                         ", and this run has asked it for them." if bundle_message
+                         else ": give an email address to this tool to ask for them.") if program == "BAER"
+                     else "Such a fire has its rasters only in its data bundle, which " + (
+                         "this run has asked the Burn Severity Portal to send by email." if bundle_message
+                         else "the Burn Severity Portal sends by email: give an email address to this tool to "
+                              "ask for it.")))
         if all_rasters:
             say("These rasters are the image services' copies of {}'s national mosaics, in the Web Mercator "
                 "coordinate system with cells of 30 map units, cut to each fire's perimeter. They are right "
@@ -2221,7 +2224,10 @@ def _run(out_perimeters, program="MTBS", fire_name=None, year_from=None, year_to
                    "; data bundles requested by email" if bundle_message else ""))
     stamp_metadata(out_perimeters, program, summary, today, all_rasters, messages)
     step(100, "Done: {} fires.".format(n0(written)))
-    return {"found": len(fires), "written": written, "rasters": all_rasters, "bundle_message": bundle_message}
+    by_fire = [(fires[i]["properties"].get("event_id"), fires[i]["properties"].get("incid_name"), year_of(fires[i]), p)
+               for i in sorted(rasters) for p in rasters[i]]
+    return {"found": len(fires), "written": written, "rasters": all_rasters, "bundle_message": bundle_message,
+            "groups": rasters_by_fire(by_fire)}
 
 
 DESCRIPTIONS = {
@@ -2338,3 +2344,267 @@ def stamp_metadata(fc, program, summary, today, rasters, messages=None):
                 messages.addWarningMessage("Could not write the output's metadata: {}".format(e))
             except Exception:                                    # noqa: BLE001
                 pass
+
+
+# ---------------------------------------------------------------------------
+#  the map: the rasters of a run in group layers
+# ---------------------------------------------------------------------------
+# Jeff, 27 December 2026 (his second word on it, after he had seen the first form in ArcGIS Pro): "When multiple
+# datasets are loaded for a single fire, let's put all those datasets into their own group layer, with the group
+# layer named after the fire name. Each single-fire group layer should load set to visible and closed ... If
+# more than 2 fires ... then let's put all the new single-fire group layers into a larger group layer with the
+# larger group layer named after the tool and date ("RAVG Download 27 Dec 2026", "RAVG Bundle Extraction 27 Dec
+# 2026", for example). This larger containing group layer should load both visible and open." And on the way:
+# "make the group layer first, and then insert each layer into that group layer, and then add that final full
+# group layer to the map."
+#
+# How it is done. ArcGIS itself adds a tool's output rasters to the map, one by one, when ``execute`` is
+# complete; a tool cannot turn that off for outputs it declares as datasets. So ``execute`` only keeps the
+# plan (keep_plan), and ``postExecute`` (show_plan) takes the definition of each layer ArcGIS has just made,
+# builds the groups OFF the map as one layer file, puts that file into the map in ONE step, and removes the
+# single layers. The first form of that day made an empty group in the map and moved the layers into it one
+# at a time; in ArcGIS Pro the layers then showed no legend until they were closed and opened again.
+GROUP_FIRES_OVER = 2          # more fires than this in one run: one group layer for the whole run
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+DOWNLOAD = "Download"
+EXTRACTION = "Bundle Extraction"
+NO_PROGRAM = "Burn Severity"
+PLAN = None                   # what the last run wants in the map, from keep_plan until show_plan has used it
+
+
+def group_name(program, what, day=None):
+    """'RAVG Download 27 Dec 2026'. The month is in English whatever the language of the computer."""
+    d = day or datetime.date.today()
+    return "{} {} {} {} {}".format(program or NO_PROGRAM, what, d.day, MONTHS[d.month - 1], d.year)
+
+
+def program_of(rasters):
+    """The one program whose name begins the name of every raster (MTBS_..., RAVG_..., BAER_...), or 'Burn
+    Severity' where the rasters are of several programs or of none that is known."""
+    found = set()
+    for p in rasters or ():
+        head = os.path.basename(str(p).replace("/", "\\").rstrip("\\")).split("_")[0].upper()
+        found.add(head if head in PROGRAMS else "")
+    return found.pop() if len(found) == 1 and "" not in found else NO_PROGRAM
+
+
+def _same_path(path):
+    return os.path.normcase(os.path.normpath(str(path or "").strip().strip("'\"")))
+
+
+def rasters_by_fire(entries):
+    """The rasters of a run, fire by fire. ``entries`` = [(fire ID, fire name, year, raster path), ...] in the
+    run's order. Returns [(label, [paths]), ...] in the order of the labels, so that a fire is easy to find in
+    the Contents pane. A fire is told by its ID, so two assessments of one fire, or its rasters of two
+    programs, are one fire. The label is the fire's name and year, as the tools name a fire everywhere else
+    ('VOLUNTEER 2023'); where two fires of the run have the same name and year, each has its ID as well."""
+    fires, order = {}, []
+    for fire_id, name, year, path in entries or ():
+        ident = str(fire_id or "").strip().upper()
+        label = " ".join(x for x in (str(name or "").strip(), str(year or "").strip()) if x) or ident or "Fire"
+        key = ident or label.lower()
+        if key not in fires:
+            fires[key] = {"id": ident, "label": label, "paths": []}
+            order.append(key)
+        if path and path not in fires[key]["paths"]:
+            fires[key]["paths"].append(path)
+    count = {}
+    for key in order:
+        count[fires[key]["label"].lower()] = count.get(fires[key]["label"].lower(), 0) + 1
+    out = []
+    for key in order:
+        f = fires[key]
+        if f["paths"]:
+            twice = count[f["label"].lower()] > 1 and f["id"]
+            out.append(("{} ({})".format(f["label"], f["id"]) if twice else f["label"], f["paths"]))
+    return sorted(out, key=lambda g: g[0].lower())
+
+
+def layer_plan(groups, name):
+    """What a run wants in the map, top to bottom, or None when its rasters stay as ArcGIS adds them.
+
+    ``{"outer": name or None, "items": [("group", label, [paths]) or ("layer", path), ...]}``. A fire with
+    more than one raster gets a group of its own. With more than GROUP_FIRES_OVER fires, everything of the
+    run (the fires' groups, and the single raster of a fire that has only one) goes into one group named
+    ``name``. With that many fires or fewer there is no such group, and the single raster of a fire is left
+    alone. Inside a fire's group the rasters stand as ArcGIS stacks a run's outputs, the last one on top."""
+    groups = [(label, list(paths)) for label, paths in groups or () if paths]
+    many = len(groups) > GROUP_FIRES_OVER
+    items = []
+    for label, paths in groups:
+        if len(paths) > 1:
+            items.append(("group", label, paths[::-1]))
+        elif many:
+            items.append(("layer", paths[0]))
+    if not items:
+        return None
+    return {"outer": name if many else None, "items": items}
+
+
+def keep_plan(groups, name):
+    """For ``execute``: keeps what ``postExecute`` is to do with the run's rasters. No ArcGIS is used here."""
+    global PLAN
+    PLAN = layer_plan(groups, name)
+    return PLAN
+
+
+def _group_definition(name, uri, children, expanded):
+    """A group layer as ArcGIS Pro 3.8 saves one in a layer file, without its description, its link to
+    metadata and its elevation surface, which a group made here does not have."""
+    return {"type": "CIMGroupLayer", "name": name, "uRI": uri, "sourceModifiedTime": {"type": "TimeInstant"},
+            "useSourceMetadata": True, "expanded": bool(expanded), "layerType": "Operational",
+            "showLegends": True, "visibility": True, "displayCacheType": "Permanent", "maxDisplayCacheAge": 5,
+            "showPopups": True, "serviceLayerID": -1, "refreshRate": -1,
+            "refreshRateUnit": "esriTimeUnitsSeconds", "blendingMode": "Alpha",
+            "allowDrapingOnIntegratedMesh": True, "sublayerVisibilityMode": "Independent",
+            "layers": list(children)}
+
+
+def layer_documents(plan, definitions, head, taken=()):
+    """The layer files of a plan, as [(top name, document), ...], and the raster paths that are in them.
+
+    ``definitions`` = {path as _same_path gives it: the layer's definition}. A raster with no definition is
+    left out (it stays where it is in the map), and so is a group that would be empty. Each document has ONE
+    layer at its top: the group of the whole run, or, where there is none, one fire's group. A group of the
+    whole run whose name a layer of the map already has (``taken``: a second run on the same day) gets
+    " (2)". A fire's group is closed and visible; the group of the run is open and visible."""
+    counter = [0]
+
+    def uri():
+        counter[0] += 1
+        return "CIMPATH=burn_severity_layers/layer_{}.json".format(counter[0])
+
+    used = []
+
+    def raster(path, defs):
+        d = definitions.get(_same_path(path))
+        if d is None:
+            return None
+        d = json.loads(json.dumps(d))                # the map's own layer keeps its definition
+        d["uRI"] = uri()
+        defs.append(d)
+        used.append(path)
+        return d["uRI"]
+
+    def fire(label, paths, defs):
+        own = []
+        kids = [u for u in (raster(p, own) for p in paths) if u]
+        if not kids:
+            return None
+        g = _group_definition(label, uri(), kids, False)
+        defs.append(g)
+        defs.extend(own)
+        return g["uRI"]
+
+    def document(top, defs):
+        doc = dict(head)
+        doc.update({"type": "CIMLayerDocument", "layers": [top], "layerDefinitions": defs})
+        return doc
+
+    out = []
+    if plan.get("outer"):
+        inner, kids = [], []
+        for item in plan["items"]:
+            u = fire(item[1], item[2], inner) if item[0] == "group" else raster(item[1], inner)
+            if u:
+                kids.append(u)
+        if kids:
+            label, k = plan["outer"], 1
+            while label in taken:
+                k += 1
+                label = "{} ({})".format(plan["outer"], k)
+            g = _group_definition(label, uri(), kids, True)
+            out.append((label, document(g["uRI"], [g] + inner)))
+    else:
+        for item in plan["items"]:
+            defs = []
+            u = fire(item[1], item[2], defs) if item[0] == "group" else None
+            if u:
+                out.append((item[1], document(u, defs)))
+    return out, used
+
+
+def _definition_of(lyr):
+    """The definition ArcGIS has given a layer of the map, as a dict."""
+    import arcpy
+    return json.loads(arcpy.cim.GetJSONForCIMObject(lyr.getDefinition("V3"), "V3"))
+
+
+def _document_head():
+    """The version and build a layer file of this ArcGIS Pro carries ("3.8.0", 4371)."""
+    import arcpy
+    info = arcpy.GetInstallInfo()
+    head = {"version": ".".join((str(info.get("Version") or "3.0").split(".") + ["0"])[:2]) + ".0"}
+    try:
+        head["build"] = int(info.get("BuildNumber"))
+    except (TypeError, ValueError):
+        pass
+    return head
+
+
+def show_plan(the_map=None):
+    """For ``postExecute``, which ArcGIS calls once ``execute`` is complete and the outputs are in the
+    Contents pane of the active map (Esri's help, "Postprocessing validation in a Python toolbox"): puts the
+    run's rasters into the groups of the plan. The names of the groups put at the top of the map, or None
+    when nothing was done.
+
+    Only layers at the top of the map are taken: that is where ArcGIS puts a tool's outputs, and a layer the
+    user keeps in a group of their own stays there. Where ArcGIS has added none of the run's rasters (the
+    option that adds a tool's outputs to the map is off), the tool adds none either. The layer file goes in
+    at the place of the topmost single layer, so the groups stand where ArcGIS had put the rasters. The
+    single layers are removed only after the file is in. Outside ArcGIS Pro there is no map: the caller
+    swallows the error."""
+    global PLAN
+    plan, PLAN = PLAN, None
+    if not plan:
+        return None
+    import shutil
+    import tempfile
+    import arcpy
+    if the_map is None:
+        the_map = arcpy.mp.ArcGISProject("CURRENT").activeMap
+    if the_map is None:
+        return None
+    want = set()
+    for item in plan["items"]:
+        want.update(_same_path(p) for p in (item[2] if item[0] == "group" else [item[1]]))
+    single, order, names = {}, [], set()
+    for lyr in the_map.listLayers():
+        try:
+            names.add(lyr.name)
+            if lyr.isGroupLayer or lyr.longName != lyr.name or not lyr.supports("DATASOURCE"):
+                continue
+            key = _same_path(lyr.dataSource)
+            if key in want and key not in single:
+                single[key] = lyr
+                order.append(key)
+        except Exception:                                        # noqa: BLE001
+            continue
+    if not single:
+        return None
+    definitions = {}
+    for key in order:
+        try:
+            definitions[key] = _definition_of(single[key])
+        except Exception:                                        # noqa: BLE001
+            continue
+    documents, used = layer_documents(plan, definitions, _document_head(), names)
+    if not documents:
+        return None
+    folder = tempfile.mkdtemp(prefix="burn_layers_")
+    try:
+        first = single[order[0]]
+        for n, (label, doc) in enumerate(documents):
+            path = os.path.join(folder, "layers_{}.lyrx".format(n))
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh)
+            layer_file = arcpy.mp.LayerFile(path)
+            try:
+                the_map.insertLayer(first, layer_file, "BEFORE")
+            except Exception:                                    # noqa: BLE001
+                the_map.addLayer(layer_file, "TOP")
+        for p in used:
+            the_map.removeLayer(single[_same_path(p)])
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    return [label for label, _doc in documents]

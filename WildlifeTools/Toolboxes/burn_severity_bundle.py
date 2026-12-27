@@ -647,6 +647,28 @@ def find_passed_over(folder, fires):
     return sorted(out)
 
 
+MASK_FILE = "_mask_area.shp"
+
+
+def mask_words(masks, folder):
+    """What a run says of the mask_area shapefiles of a bundle, which it does not load. Until 27 December 2026
+    they were named among the files the tool could not read, as "NOT LOADED" (Jeff: "Is this a bug?"). What
+    is said of them here was measured on that day, on the bundles of his two runs: 4 of 18 RAVG fires and 2
+    of 7 MTBS fires came with the file; every cell of the mask class of their classified rasters (class 9 of
+    RAVG's, class 6 of MTBS's dnbr6) lay inside its polygons, the polygons held no other class of the fire,
+    and no fire without the file had a cell of the mask class."""
+    one = len(masks) == 1
+    return ("{} of the bundle {} not loaded: {}{}. The portal sends a mask_area shapefile with some fires. In "
+            "the two bundles this was checked on (27 December 2026: six fires of MTBS and RAVG that had one), "
+            "its polygons outlined the cells that the fire's classified rasters hold as their mask class, and "
+            "no fire without the file had such a cell. Those cells are in the rasters this tool loads, and the "
+            "summary table gives their area. To see the polygons, add {} to a map yourself from {}.").format(
+                "1 mask_area shapefile" if one else "{} mask_area shapefiles".format(n0(len(masks))),
+                "was" if one else "were", "; ".join(masks[:12]),
+                " and {} more".format(n0(len(masks) - 12)) if len(masks) > 12 else "",
+                "it" if one else "them", folder)
+
+
 def describe_raster(path):
     """(kind, classes or None, long name, cell area in square meters,
     values array, nodata) of a bundle raster."""
@@ -1016,6 +1038,10 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
                  "twice" if len(others) == 1 else "{} times".format(len(others) + 1),
                  os.path.relpath(kept, folder), "; ".join(os.path.relpath(o, folder) for o in others)))
     passed = find_passed_over(folder, fires)
+    masks = [p for p in passed if p.lower().endswith(MASK_FILE)]
+    if masks:
+        passed = [p for p in passed if p not in masks]
+        say(mask_words(masks, folder))
     if passed:
         # (two causes, and the warning names both: a file of BAER's older form that cannot be opened is passed
         # over in find_older without a word of its own)
@@ -1088,6 +1114,7 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
     perims = []                       # (key, attributes dict, geometry)
     rows = []                         # the summary
     all_rasters = []
+    by_fire = []                      # (fire ID, fire name, year, raster), for the map (B.rasters_by_fire)
     used = set()
     unnamed = []
     todo = sum(len(d["rasters"]) for d in fires.values()) or 1
@@ -1219,6 +1246,7 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
                     except OSError:
                         pass
             all_rasters.append(final)
+            by_fire.append((event, fire_name, year, final))
             stamp_raster(final, program,
                          "{} fire{}".format(fire_name, " of {}".format(year) if year else ""), event,
                          "Satellite image of {} bands ({})".format(bands, product) if bands > 1 else long_name,
@@ -1411,7 +1439,7 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
             pass
     step(100, "Done: {} fires, {} rasters.".format(n0(len(fires)), n0(len(all_rasters))))
     return {"fires": len(fires), "perimeters": out_perimeters if perims else "", "summary": out_summary or "",
-            "rasters": all_rasters, "rows": rows}
+            "rasters": all_rasters, "rows": rows, "groups": B.rasters_by_fire(by_fire)}
 
 
 def _inside(raster, shape, np):

@@ -125,10 +125,17 @@ web.answer("/queue", handler=enqueue, method="POST")
 copy_dir = os.path.join(work, "Toolboxes_copy")
 shutil.copytree(TOOLBOXES, copy_dir, ignore=shutil.ignore_patterns("__pycache__"))
 engine = os.path.join(copy_dir, "burn_severity.py")
+RECORD = os.path.join(work, "plans.txt")
 with io.open(engine, "a", encoding="utf-8", newline="\n") as fh:
     fh.write("\n\n# (added by burn_severity_dialog_test.py to its own copy: the stand-in's addresses)\n"
              "GEOSERVER = %r\nIMAGERY = %r\nQUEUE = %r\nPAUSE = 0.0\n" % (
                  web.url + "geoserver/", web.url + "images/", web.url + "queue"))
+    # (and a note of every plan the tool asks the engine to show in the map. It is in the file, and not put
+    # on the module from here, because the tool reloads its engine at every run.)
+    fh.write("\n_real_show_plan = show_plan\n\n\ndef show_plan(the_map=None):\n"
+             "    with open(%r, 'a', encoding='utf-8') as _fh:\n"
+             "        _fh.write(json.dumps(PLAN) + '\\n')\n"
+             "    return _real_show_plan(the_map)\n" % RECORD)
 sys.path.insert(0, copy_dir)
 pyt_path = os.path.join(copy_dir, "JennessEnterprisesTools.pyt")
 loader = importlib.machinery.SourceFileLoader("jenness_pyt_copy", pyt_path)
@@ -216,6 +223,125 @@ try:
 except Exception as e:                                                # noqa: BLE001
     shown = ["(could not be read: %r)" % e]
 check("run: the result's own record of its inputs does not hold the address", EMAIL not in " ".join(shown), shown)
+
+# ---- 3. Load Burn Severity Bundle: "Add all rasters to the map", and the group layer (Jeff, 27 December 2026)
+import datetime  # noqa: E402
+
+import numpy as np  # noqa: E402
+from osgeo import gdal, osr  # noqa: E402
+
+gdal.UseExceptions()
+LP = pyt.LoadBurnSeverityBundle().getParameterInfo()
+check("bundle dialog: the parameters and the outputs that a script or a model already uses keep their names and "
+      "their places, and the new box is the LAST of all",
+      [p.name for p in LP] == ["in_bundle", "out_workspace", "out_perimeters", "out_summary", "fires_loaded",
+                               "out_rasters", "add_to_map"], [p.name for p in LP])
+check("bundle dialog: 'Add all rasters to the map' is a check box, optional, and checked",
+      LP[-1].displayName == "Add all rasters to the map" and LP[-1].datatype == "Boolean"
+      and LP[-1].parameterType == "Optional" and LP[-1].direction == "Input" and LP[-1].value is True,
+      (LP[-1].displayName, LP[-1].datatype, LP[-1].parameterType, LP[-1].direction, LP[-1].value))
+
+# postExecute, which ArcGIS calls when the outputs are in the map. Outside ArcGIS Pro there is no map. The
+# copy of the engine notes every plan it is asked to show (see the lines added to it above).
+import json  # noqa: E402
+
+
+def plans():
+    if not os.path.exists(RECORD):
+        return []
+    with io.open(RECORD, encoding="utf-8") as fh:
+        return [json.loads(ln) for ln in fh if ln.strip()]
+
+
+check("the download run above: ArcGIS called postExecute when the run was complete, and the run had kept no plan "
+      "(it fetched no raster)", plans() == [None], plans())
+two_ = [os.path.join(work, "my rasters", "RAVG_ALPHA_2020_%s.tif" % p) for p in ("dnbr", "dnbr_ba7")]
+for cls in (pyt.RAVGBurnSeverity, pyt.MTBSBurnSeverity, pyt.BAERBurnSeverity, pyt.LoadBurnSeverityBundle):
+    t_ = cls()
+    ps_ = t_.getParameterInfo()
+    pyt.burn_severity.keep_plan([("ALPHA 2020", two_)], "x")
+    try:
+        back = t_.postExecute(ps_)
+    except Exception as e:                                            # noqa: BLE001
+        back = e
+    check("%s after a run, outside ArcGIS Pro where there is no map: the tool asks the engine to show the plan that "
+          "was kept, the plan is used up, and the error there does not fail the run" % cls.__name__,
+          back is None and plans()[-1] == {"outer": None, "items": [["group", "ALPHA 2020", two_[::-1]]]}
+          and pyt.burn_severity.PLAN is None, (back, plans()[-1:], pyt.burn_severity.PLAN))
+t_ = pyt.RAVGBurnSeverity()
+try:
+    back = t_.postExecute(t_.getParameterInfo())
+except Exception as e:                                                # noqa: BLE001
+    back = e
+check("a run that kept no plan: nothing happens", back is None and plans()[-1] is None, (back, plans()[-1:]))
+
+# a bundle of one fire, made up here, and the tool run by ArcGIS with the box checked and unchecked
+EVENT, MAPID = "AZ3525811164320190721", 10016328
+b_dir = os.path.join(work, "bundle", "mtbs", EVENT.lower())
+os.makedirs(b_dir)
+stem = os.path.join(b_dir, "mtbs_%s_%d_20190705_20200707_" % (EVENT.lower(), MAPID))
+cells = np.zeros((16, 20), np.uint8)
+cells[3:13, 4:16] = np.repeat(np.arange(1, 6, dtype=np.uint8), 24).reshape(10, 12)
+ds = gdal.GetDriverByName("GTiff").Create(stem + "dnbr6.tif", 20, 16, 1, gdal.GDT_Byte)
+ds.SetGeoTransform((400000.0, 30.0, 0.0, 3900480.0, 0.0, -30.0))
+sr = osr.SpatialReference()
+sr.ImportFromEPSG(26912)
+ds.SetProjection(sr.ExportToWkt())
+ds.GetRasterBand(1).WriteArray(cells)
+ds = None
+ds = gdal.GetDriverByName("GTiff").Create(stem + "dnbr.tif", 20, 16, 1, gdal.GDT_Int16)     # a second raster,
+ds.SetGeoTransform((400000.0, 30.0, 0.0, 3900480.0, 0.0, -30.0))                              # so the fire has
+ds.SetProjection(sr.ExportToWkt())                                                           # a group of its own
+ds.GetRasterBand(1).SetNoDataValue(-32768)
+ds.GetRasterBand(1).WriteArray((np.arange(320).reshape(16, 20) + 100).astype(np.int16))
+ds = None
+fc = arcpy.management.CreateFeatureclass(b_dir, os.path.basename(stem) + "burn_bndy.shp", "POLYGON",
+                                         spatial_reference=arcpy.SpatialReference(26912))[0]
+spec = [("Event_ID", "TEXT", EVENT), ("Incid_Name", "TEXT", "WOODBURY"), ("Incid_Type", "TEXT", "Wildfire"),
+        ("Map_ID", "LONG", MAPID), ("Map_Prog", "TEXT", "MTBS"), ("Asmnt_Type", "TEXT", "Extended"),
+        ("BurnBndAc", "DOUBLE", 26.7), ("Ig_Date", "DATE", datetime.datetime(2019, 6, 8))]
+for nm, kind, _v in spec:
+    arcpy.management.AddField(fc, nm, kind, field_length=60 if kind == "TEXT" else None)
+ring = [(400120.0, 3900090.0), (400120.0, 3900390.0), (400480.0, 3900390.0), (400480.0, 3900090.0)]
+with arcpy.da.InsertCursor(fc, ["SHAPE@"] + [x[0] for x in spec]) as cur:
+    cur.insertRow([arcpy.Polygon(arcpy.Array([arcpy.Point(x, y) for x, y in ring + ring[:1]]),
+                                 arcpy.SpatialReference(26912))] + [x[2] for x in spec])
+bundle_dir = os.path.join(work, "bundle")
+for label, extra, added in (("checked (the box is not given, as in a script written before it was there)", [], True),
+                            ("unchecked", [False], False)):
+    ws_ = arcpy.management.CreateFileGDB(work, "loaded_%s.gdb" % ("yes" if added else "no"))[0]
+    perims_, table_ = os.path.join(ws_, "perims"), os.path.join(ws_, "summary")
+    try:
+        res = arcpy.LoadBurnSeverityBundle_jenness(bundle_dir, ws_, perims_, table_, *extra)
+        said = res.getMessages()
+        outs = [res.getOutput(i) for i in range(res.outputCount)]
+    except Exception as e:                                            # noqa: BLE001
+        res, said, outs = None, "FAILED: %r\n%s" % (e, arcpy.GetMessages()), []
+    rasters_ = [os.path.join(ws_, "MTBS_WOODBURY_2019_" + p) for p in ("dnbr", "dnbr6")]
+    made = all(arcpy.Exists(p) for p in rasters_) and arcpy.Exists(perims_) and arcpy.Exists(table_)
+    handed = str(outs[3]) if len(outs) > 3 else None
+    check("bundle run, the box %s: the rasters are extracted and the perimeters and the summary table are made"
+          % label, res is not None and made and len(outs) == 4 and str(outs[2]) == "1", (outs, said[-1200:]))
+    if added:
+        check("bundle run, the box checked: the tool hands the rasters back, so ArcGIS adds them to the map, and says "
+              "nothing of rasters not added",
+              handed is not None and sorted(os.path.normcase(p.strip("'")) for p in handed.split(";"))
+              == sorted(os.path.normcase(p) for p in rasters_) and "were not added to the map" not in said,
+              (handed, said[-600:]))
+        last_ = plans()[-1] if plans() else "(no plan was noted)"
+        check("bundle run, the box checked: the plan the tool keeps for the map is the fire's own group, named for the "
+              "fire and its year, with its two rasters (the last on top), and no group for the run (one fire)",
+              isinstance(last_, dict) and last_.get("outer") is None and len(last_["items"]) == 1
+              and last_["items"][0][:2] == ["group", "WOODBURY 2019"]
+              and [os.path.normcase(p) for p in last_["items"][0][2]] == [os.path.normcase(p) for p in rasters_[::-1]],
+              last_)
+    else:
+        check("bundle run, the box unchecked: the tool hands NO raster back, so ArcGIS adds none to the map, and says "
+              "so and where the rasters are", handed in ("", None, "None")
+              and "The rasters were not added to the map, because Add all rasters to the map is unchecked. They "
+                  "are in " + ws_ + "." in said, (handed, said[-600:]))
+        check("bundle run, the box unchecked: no plan is kept for the map", bool(plans()) and plans()[-1] is None,
+              plans()[-1:])
 
 check("at the end: every request found an answer prepared", web.unanswered == [], web.unanswered)
 check("at the end: nothing tried to reach another computer", guard.attempts == [], guard.attempts)
