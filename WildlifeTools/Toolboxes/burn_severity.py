@@ -2470,7 +2470,10 @@ def layer_documents(plan, definitions, head, taken=()):
     left out (it stays where it is in the map), and so is a group that would be empty. Each document has ONE
     layer at its top: the group of the whole run, or, where there is none, one fire's group. A group of the
     whole run whose name a layer of the map already has (``taken``: a second run on the same day) gets
-    " (2)". A fire's group is closed and visible; the group of the run is open and visible."""
+    " (2)". A fire's group is closed and visible; the group of the run is open and visible. A raster that
+    stands directly in the group of the run (the one raster of a fire that has only one) has its legend
+    closed, so that a run of many such fires takes one line a fire in the Contents pane, as a fire's group
+    does (Jeff, 27 December 2026); a raster inside a fire's group keeps the legend ArcGIS gave it."""
     counter = [0]
 
     def uri():
@@ -2479,12 +2482,14 @@ def layer_documents(plan, definitions, head, taken=()):
 
     used = []
 
-    def raster(path, defs):
+    def raster(path, defs, closed=False):
         d = definitions.get(_same_path(path))
         if d is None:
             return None
         d = json.loads(json.dumps(d))                # the map's own layer keeps its definition
         d["uRI"] = uri()
+        if closed:
+            d["expanded"] = False
         defs.append(d)
         used.append(path)
         return d["uRI"]
@@ -2508,7 +2513,7 @@ def layer_documents(plan, definitions, head, taken=()):
     if plan.get("outer"):
         inner, kids = [], []
         for item in plan["items"]:
-            u = fire(item[1], item[2], inner) if item[0] == "group" else raster(item[1], inner)
+            u = fire(item[1], item[2], inner) if item[0] == "group" else raster(item[1], inner, closed=True)
             if u:
                 kids.append(u)
         if kids:
@@ -2581,6 +2586,10 @@ def _note(seen, the_map, trouble):
         except Exception as e:                                   # noqa: BLE001
             lines.append("the map could not be listed: {!r}".format(e))
         folder = NOTE_FOLDER or tempfile.gettempdir()
+        if not NOTE_FOLDER and os.path.basename(folder.rstrip("\\/")).lower().startswith("arcgisprotemp"):
+            # ArcGIS Pro gives itself a temporary folder of its own (seen 27 December 2026:
+            # ...\Temp\ArcGISProTemp9408), and that folder may go when ArcGIS Pro closes
+            folder = os.path.dirname(folder.rstrip("\\/"))
         names = [NOTE_NAME + "last.txt"]
         if trouble:
             names.append(NOTE_NAME + datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".txt")
