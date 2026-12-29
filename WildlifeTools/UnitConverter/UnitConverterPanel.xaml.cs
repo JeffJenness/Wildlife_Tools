@@ -98,6 +98,8 @@ namespace WildlifeTools.UnitConverter
         public UnitConverterPanel()
         {
             InitializeComponent();
+            global::WildlifeTools.PythonCopy.Attach(btnCopyPython, btnConvertField, PythonCommandAsync,
+                s => txtStatus.Text = s);
             _num = new Picker { Cls = cmbClass, FindFrom = txtFindFrom, FindTo = txtFindTo, From = lstFrom, To = lstTo,
                                 FromDef = txtFromDef, ToDef = txtToDef };
             _tab = new Picker { Cls = cmbClassT, FindFrom = txtFindFromT, FindTo = txtFindToT, From = lstFromT, To = lstToT,
@@ -615,6 +617,22 @@ namespace WildlifeTools.UnitConverter
             string tag = new string((toUnit ?? "").Where(char.IsLetterOrDigit).Take(6).ToArray());
             string name = field + "_" + (tag.Length > 0 ? tag : "conv");
             return dbf && name.Length > 10 ? name.Substring(0, 10) : name;
+        }
+
+        /// <summary>The Python command of the run that Convert Field would
+        /// start now, for the Copy Python button (which is greyed out
+        /// whenever Convert Field is). Nothing is run.</summary>
+        private System.Threading.Tasks.Task<string> PythonCommandAsync()
+        {
+            var t = cmbTable.SelectedItem as UnitConverterActions.TableChoice;
+            string field = cmbField.SelectedItem as string;
+            UnitDef a = _tab.FromUnit, b = _tab.ToUnit;
+            if (t == null || field == null || a == null || b == null)
+            {
+                return System.Threading.Tasks.Task.FromResult<string>(null);
+            }
+            return System.Threading.Tasks.Task.FromResult(
+                UnitConverterActions.Python(t, field, a.Name, b.Name, txtOutField.Text.Trim()));
         }
 
         private async void OnConvertField(object sender, RoutedEventArgs e)

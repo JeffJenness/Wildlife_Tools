@@ -168,6 +168,8 @@
                       ToolTip="Works out what the choices of tabs 1 and 2 would ask of Copernicus, and reports it below: the cells, the time steps, how many requests it takes, how long the wait is expected to be and how large the file would be. Nothing is downloaded and no file is written. It reads Copernicus's public catalogue, and needs no key. The same check is made by itself when this tab is opened: it then shows only the expected wait and one line on the request under the buttons, and leaves the report as it is." />
               <Button x:Name="GetButton" Content="Get the data" Height="30" Padding="18,0" Margin="8,0,0,0" Click="OnGet"
                       ToolTip="Asks Copernicus for the values, waits for each request to be prepared, downloads it, and writes the netCDF file. Copernicus puts every request in a queue and prepares it in its own time, which can be many minutes. Before anything is asked for, the request is checked and the expected wait is shown; where the wait looks longer than a quarter of an hour, you are asked whether to start." />
+              <!-- copies the Python command of the run and runs nothing; greyed out whenever Get the data is -->
+              <Button x:Name="CopyPythonButton" Height="30" MinWidth="36" Padding="6,0" Margin="4,0,0,0" />
               <Button x:Name="CancelButton" Content="Cancel" Height="30" Padding="14,0" Margin="8,0,0,0"
                       Click="OnCancel" IsEnabled="False"
                       ToolTip="Stops the run. No file is written, and a request that is waiting at Copernicus is taken out of its queue." />

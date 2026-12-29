@@ -337,6 +337,14 @@
     <Content Include="Images\Puzzle_32.png" />
     <Content Include="DarkImages\Puzzle_16.png" />
     <Content Include="DarkImages\Puzzle_32.png" />
+    <Content Include="Images\Ripples_16.png" />
+    <Content Include="Images\Ripples_32.png" />
+    <Content Include="DarkImages\Ripples_16.png" />
+    <Content Include="DarkImages\Ripples_32.png" />
+    <Content Include="Images\AmbientSounds_16.png" />
+    <Content Include="Images\AmbientSounds_32.png" />
+    <Content Include="DarkImages\AmbientSounds_16.png" />
+    <Content Include="DarkImages\AmbientSounds_32.png" />
     <Content Include="Images\Diversity_16.png" />
     <Content Include="Images\Diversity_32.png" />
     <Content Include="DarkImages\Diversity_16.png" />
@@ -559,6 +567,17 @@
        NOT reach the AssemblyCache, so both trees are required and must stay
        in sync (a stale Install/Toolboxes silently reverts the AssemblyCache
        help on every reinstall). -->
+  <!-- The recordings of the Ripples window's two sounds (Ambient/AmbientPlayer.cs) and the list of
+       where each comes from. They are read from beside the add-in's own files, so they go into the
+       build output only (which the packaging step zips under Install/, the tree ArcGIS Pro extracts
+       into the add-in's AssemblyCache folder) and NOT to the root of the archive as well: there they
+       would only make the add-in larger by their size a second time. -->
+  <ItemGroup>
+    <None Remove="Sounds\**\*.mp3;Sounds\**\*.wav;Sounds\**\*.md" />
+    <None Include="Sounds\**\*.mp3;Sounds\**\*.wav;Sounds\**\*.md">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
   <ItemGroup>
     <None Remove="Toolboxes\**\*.pyt;Toolboxes\**\*.py;Toolboxes\**\*.lyrx;Toolboxes\**\*.xml;Toolboxes\**\*.html;Toolboxes\**\*.css;Toolboxes\**\*.png;Toolboxes\**\*.json" />
     <Content Include="Toolboxes\**\*.pyt;Toolboxes\**\*.py;Toolboxes\**\*.lyrx;Toolboxes\**\*.xml;Toolboxes\**\*.html;Toolboxes\**\*.css;Toolboxes\**\*.png;Toolboxes\**\*.json" />

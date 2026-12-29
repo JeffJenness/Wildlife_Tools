@@ -89,6 +89,7 @@ namespace WildlifeTools.OnlineData.Movebank
             AreaBox.SelectedIndex = 0;
             ShowAccount();
             ReportCopy.Attach(CopyReportButton, LogBox);
+            global::WildlifeTools.PythonCopy.Attach(CopyPythonButton, GetButton, PythonCommandAsync, SetStatus);
             DrawDetail();                           // the details box says what to click
             Loaded += OnLoaded;
             Unloaded += (_, _) =>
@@ -543,19 +544,25 @@ namespace WildlifeTools.OnlineData.Movebank
             LinesBox.IsEnabled = OutPoints.IsChecked != true;
         }
 
-        private async void OnGet(object sender, RoutedEventArgs e)
+        /// <summary>What Get the data has checked before it starts.</summary>
+        private sealed class Ready
         {
-            if (_busy)
-            {
-                return;
-            }
+            internal string Dataset, OutPoints, OutLines;
+            internal bool Study, Points, Lines, OtherFiles;
+        }
+
+        /// <summary>What Get the data checks before it starts, or null with
+        /// what is missing said. Get the data and the Copy Python button
+        /// both begin here.</summary>
+        private Ready ReadyOrSay()
+        {
             bool study = _folder == null && _study != null;
             string dataset = _folder ?? (_study != null ? "study " + _study.Id
                 : _chosen == null ? null : (string.IsNullOrEmpty(_chosen.Doi) ? _chosen.Uuid : _chosen.Doi));
             if (string.IsNullOrEmpty(dataset))
             {
                 Say("Choose a dataset first: click one in the list on tab 1 and then Choose this dataset.");
-                return;
+                return null;
             }
             if (study && _terms != 2 && AcceptBox.IsChecked != true)
             {
@@ -564,7 +571,7 @@ namespace WildlifeTools.OnlineData.Movebank
                       + "license terms, read them, and check the box if you accept them."
                     : "Check \"I have read and accept this study's license terms\" if you accept them. Without that, "
                       + "Movebank does not hand over the study.");
-                return;
+                return null;
             }
             bool points = OutLines.IsChecked != true, lines = OutPoints.IsChecked != true;
             string outPoints = points ? PointsBox.Text.Trim().Trim('"') : "";
@@ -572,12 +579,12 @@ namespace WildlifeTools.OnlineData.Movebank
             if ((points && outPoints.Length == 0) || (lines && outLines.Length == 0))
             {
                 Say("Give the output feature class for the " + (points && outPoints.Length == 0 ? "points" : "track lines") + ".");
-                return;
+                return null;
             }
             if (points && lines && string.Equals(outPoints, outLines, StringComparison.OrdinalIgnoreCase))
             {
                 Say("The points and the track lines need different output names.");
-                return;
+                return null;
             }
             bool otherFiles = _folder == null && !study && OtherFilesBox.IsChecked == true;
             if (_folder == null && ResultsGrid.SelectedItem is PackageRow row && row.Files != null
@@ -585,8 +592,55 @@ namespace WildlifeTools.OnlineData.Movebank
             {
                 Say("This dataset has no data file in Movebank's CSV format, so it cannot be loaded here. Check \"Also fetch the "
                     + "dataset's other files\" to fetch its files all the same.");
+                return null;
+            }
+            return new Ready
+            {
+                Dataset = dataset, OutPoints = outPoints, OutLines = outLines,
+                Study = study, Points = points, Lines = lines, OtherFiles = otherFiles,
+            };
+        }
+
+        /// <summary>The eight values of the tool, read from the window as it
+        /// is now. Get the data and the Copy Python button both take them
+        /// from here.</summary>
+        private (string Dataset, string Output, string OutPoints, string OutLines, string Animals, bool Flagged,
+            bool Accept, bool Other) ToolChoices(Ready r) =>
+            (r.Dataset,
+                r.Points && r.Lines ? MovebankActions.OutBoth : r.Points ? MovebankActions.OutPoints : MovebankActions.OutLines,
+                r.OutPoints, r.OutLines, AnimalsBox.Text.Trim(), FlaggedBox.IsChecked == true,
+                r.Study && AcceptBox.IsChecked == true,
+                r.OtherFiles);
+
+        /// <summary>The Python command of the run that Get the data would
+        /// start now, for the Copy Python button, or null when a choice is
+        /// still missing (the window has then said which). Nothing is run
+        /// and nothing is asked of Movebank.</summary>
+        private Task<string> PythonCommandAsync()
+        {
+            Ready ready = _busy ? null : ReadyOrSay();
+            if (ready == null)
+            {
+                return Task.FromResult<string>(null);
+            }
+            var c = ToolChoices(ready);
+            return Task.FromResult(MovebankActions.Python(c.Dataset, c.Output, c.OutPoints, c.OutLines, c.Animals,
+                c.Flagged, c.Accept, c.Other));
+        }
+
+        private async void OnGet(object sender, RoutedEventArgs e)
+        {
+            if (_busy)
+            {
                 return;
             }
+            Ready ready = ReadyOrSay();
+            if (ready == null)
+            {
+                return;
+            }
+            bool study = ready.Study;
+            string outPoints = ready.OutPoints, outLines = ready.OutLines;
             SetStatus(null);
             SetBusy(true);
             var cts = _workCts = new CancellationTokenSource();
@@ -601,11 +655,9 @@ namespace WildlifeTools.OnlineData.Movebank
                 Step(1, "Starting the geoprocessing tool...");
                 _toolMessages = 0;
                 _toolSaidCancelled = false;
-                var result = await MovebankActions.RunToolAsync(dataset,
-                    points && lines ? MovebankActions.OutBoth : points ? MovebankActions.OutPoints : MovebankActions.OutLines,
-                    outPoints, outLines, AnimalsBox.Text.Trim(), FlaggedBox.IsChecked == true,
-                    study && AcceptBox.IsChecked == true,
-                    otherFiles,
+                var c = ToolChoices(ready);
+                var result = await MovebankActions.RunToolAsync(c.Dataset, c.Output, c.OutPoints, c.OutLines, c.Animals,
+                    c.Flagged, c.Accept, c.Other,
                     (text, severity) => Dispatcher.BeginInvoke(new Action(() => OnToolMessage(text, severity))),
                     (label, percent) => Dispatcher.BeginInvoke(new Action(() =>
                     {

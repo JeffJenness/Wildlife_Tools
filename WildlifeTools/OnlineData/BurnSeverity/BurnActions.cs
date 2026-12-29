@@ -127,12 +127,34 @@ namespace WildlifeTools.OnlineData.BurnSeverity
         }
 
         /// <summary>Runs the program's Burn Severity geoprocessing tool for
-        /// exactly the fires checked in the window. The argument order is
-        /// the tool's parameter order.</summary>
+        /// exactly the fires checked in the window.</summary>
         internal static Task<IGPResult> RunToolAsync(ToolRequest r, Action<string, int> onMessage,
             Action<string, int> onProgress, CancellationToken ct)
         {
-            IReadOnlyList<string> args = Geoprocessing.MakeValueArray(
+            IReadOnlyList<string> args = Geoprocessing.MakeValueArray(ToolValues(r, r.Email));
+            return OnlineToolRunner.RunAsync(ToolName(r.Program), args, onMessage, onProgress, ct);
+        }
+
+        /// <summary>What the copied command says where the request holds an
+        /// email address: the address is the user's own and is left out of
+        /// the command, which may be saved in a script and handed on.</summary>
+        internal const string EmailLeftOut = "The email address for the data bundles is left out of this command. To ask "
+            + "the Burn Severity Portal for the bundles from a script, put the address between the quotes of bundle_email.";
+
+        /// <summary>The Python command of the run that RunToolAsync would
+        /// start for <paramref name="r"/>, for the Copy Python button, with
+        /// the email address left out. Nothing is run.</summary>
+        internal static string Python(ToolRequest r) =>
+            OnlineToolRunner.Python(ToolName(r.Program), ToolValues(r, ""),
+                string.IsNullOrEmpty(r.Email) ? null : new[] { EmailLeftOut });
+
+        /// <summary>What the tool is given for <paramref name="r"/>: one
+        /// value for each of its parameters, in the tool's parameter order.
+        /// The run and the Copy Python button both take them from here.</summary>
+        private static object[] ToolValues(ToolRequest r, string email)
+        {
+            return new object[]
+            {
                 "",                                                     // fire name: the IDs say which fires
                 r.YearFrom.HasValue ? (object)r.YearFrom.Value : "",
                 r.YearTo.HasValue ? (object)r.YearTo.Value : "",
@@ -142,10 +164,10 @@ namespace WildlifeTools.OnlineData.BurnSeverity
                 r.Perimeters,
                 string.Join(";", r.Products.Select(p => "'" + p + "'")),
                 r.RasterWorkspace ?? "",
-                r.Email ?? "",
+                email ?? "",
                 r.Images ? "true" : "false",
-                r.Projection ?? "UTM");
-            return OnlineToolRunner.RunAsync(ToolName(r.Program), args, onMessage, onProgress, ct);
+                r.Projection ?? "UTM",
+            };
         }
 
         internal static int Severity(IGPMessage m) => OnlineToolRunner.Severity(m);

@@ -202,6 +202,8 @@
               <Button x:Name="GetButton" Content="Get the data" Height="30" Padding="18,0" Click="OnGet"
                       ToolTipService.ShowOnDisabled="True"
                       ToolTip="Writes the perimeters of the checked fires, fetches the classified rasters asked for, each with the name, area and percent of every class in its attribute table, adds them to the active map, and sends the bundle request if the box that asks for the data bundles is checked. The work is done by this program's Burn Severity geoprocessing tool, so the run is also recorded in the Geoprocessing History." />
+              <!-- copies the Python command of the run and runs nothing; greyed out whenever Get the data is -->
+              <Button x:Name="CopyPythonButton" Height="30" MinWidth="36" Padding="6,0" Margin="4,0,0,0" />
               <Button x:Name="CancelButton" Content="Cancel" Height="30" Padding="14,0" Margin="8,0,0,0"
                       Click="OnCancel" IsEnabled="False" />
               <Button x:Name="CopyReportButton" Content="Copy report" Height="30" Padding="14,0" Margin="24,0,0,0"

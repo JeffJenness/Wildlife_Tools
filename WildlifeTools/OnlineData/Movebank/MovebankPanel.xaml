@@ -245,6 +245,8 @@
             <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
               <Button x:Name="GetButton" Content="Get the data" Height="30" Padding="18,0" Click="OnGet"
                       ToolTip="Fetches the dataset's files from the Movebank Data Repository into a folder named after the output and the dataset, inside Data_Downloads in the project folder, and keeps them there: the data, the reference data about the animals and tags, and the README. A zipped data file is read inside its zip file, without being unpacked. It then reads the data and writes the points, the track lines, or both, adds them to the active map, and reports what was written, the dataset's license and how to cite it. Files that are already in the folder at their full size are not fetched again. The work is done by the Movebank Animal Tracks geoprocessing tool, so the run is also recorded in the Geoprocessing History." />
+              <!-- copies the Python command of the run and runs nothing; greyed out whenever Get the data is -->
+              <Button x:Name="CopyPythonButton" Height="30" MinWidth="36" Padding="6,0" Margin="4,0,0,0" />
               <Button x:Name="CancelButton" Content="Cancel" Height="30" Padding="14,0" Margin="8,0,0,0"
                       Click="OnCancel" IsEnabled="False" />
               <Button x:Name="CopyReportButton" Content="Copy report" Height="30" Padding="14,0" Margin="24,0,0,0"

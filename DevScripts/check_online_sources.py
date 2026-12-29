@@ -665,6 +665,16 @@ PAGES = [
     ("NAIP", "https://doi.org/10.1016/0034-4257(79)90013-0", BROWSER_ONLY),
     ("NAIP", "https://doi.org/10.1080/01431169608948714", BROWSER_ONLY),
     ("NAIP", "https://doi.org/10.1016/S0034-4257(96)00067-3", BROWSER_ONLY),
+    # The pages of the National Park Service that the help pages of Ambient Sounds and Ripples send a reader
+    # to for recordings (Jeff Jenness, 28 December 2026: "Our monthly check ... can also check these reference
+    # pages to see if they still exist."). The tools themselves ask nothing of these pages: a user opens them in
+    # a browser. Added without a run of this script: what the site answers to it is not known until the first
+    # one. The page of the Western Meadowlark is asked at www.nps.gov, the address the help page gives: at
+    # home.nps.gov the same page answered one read with HTTP 500 on 28 December 2026.
+    ("Ambient Sounds", "https://home.nps.gov/yell/learn/photosmultimedia/soundlibrary.htm", (200,)),
+    ("Ambient Sounds", "https://www.nps.gov/yell/learn/photosmultimedia/soundlibrary.htm", (200,)),
+    ("Ambient Sounds", "https://www.nps.gov/romo/learn/photosmultimedia/soundlibrary.htm", (200,)),
+    ("Ambient Sounds", "https://www.nps.gov/yell/learn/photosmultimedia/sounds-westernmeadowlark.htm", (200,)),
 ]
 
 

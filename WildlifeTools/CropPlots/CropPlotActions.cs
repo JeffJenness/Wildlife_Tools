@@ -631,20 +631,37 @@ namespace WildlifeTools.CropPlots
 
         private static string Num(double v) => v.ToString("R", CultureInfo.InvariantCulture);
 
-        /// <summary>The Plot Designer tool's argument list (window order ==
-        /// the tool's parameter order).</summary>
-        public static IReadOnlyList<string> PlotDesignerArgs(string outFc, double longEdge, double shortEdge,
+        /// <summary>The argument list of a tool for its values.</summary>
+        public static IReadOnlyList<string> ArgsOf(object[] values) => Geoprocessing.MakeValueArray(values);
+
+        /// <summary>The Python command of a run of the Plot Designer tool
+        /// with these values, for the Copy Python button. Nothing is run.</summary>
+        public static string PlotDesignerPython(object[] values) =>
+            global::WildlifeTools.PythonCommand.ForTool("PlotDesigner", values);
+
+        /// <summary>The Python command of a run of the Create Array along
+        /// Axes tool with these values, for the Copy Python button. Nothing
+        /// is run.</summary>
+        public static string CreateArrayPython(object[] values) =>
+            global::WildlifeTools.PythonCommand.ForTool("CreateArrayAlongAxes", values);
+
+        /// <summary>The Plot Designer tool's values (window order == the
+        /// tool's parameter order). ArgsOf makes them the tool's argument
+        /// list, PlotDesignerPython a Python command.</summary>
+        public static object[] PlotDesignerValues(string outFc, double longEdge, double shortEdge,
             string units, double bearing, int nLong, int nShort, string rates, int nReps, FeatureLayer fieldLayer,
             double? anchorX, double? anchorY, string anchorWkt, bool sideBySide, double gap, string outPoints,
             string outLines, int? seed)
         {
-            return Geoprocessing.MakeValueArray(
+            return new object[]
+            {
                 outFc ?? "", Num(longEdge), Num(shortEdge), units ?? "Meters", Num(bearing), nLong, nShort,
                 rates ?? "", nReps, (object)fieldLayer ?? "",
                 anchorX.HasValue ? Num(anchorX.Value) : "", anchorY.HasValue ? Num(anchorY.Value) : "",
                 anchorWkt ?? "",
                 sideBySide ? "Side by side (across the plot direction)" : "End to end (along the plot direction)",
-                Num(gap), outPoints ?? "", outLines ?? "", seed.HasValue ? seed.Value.ToString() : "");
+                Num(gap), outPoints ?? "", outLines ?? "", seed.HasValue ? seed.Value.ToString() : "",
+            };
         }
 
         public static async Task<string> RunPlotDesignerAsync(IReadOnlyList<string> args)
@@ -664,15 +681,19 @@ namespace WildlifeTools.CropPlots
             Geoprocessing.OpenToolDialog(ToolPathOrThrow("PlotDesigner"), args);
         }
 
-        /// <summary>The Create Array along Axes tool's argument list.</summary>
-        public static IReadOnlyList<string> CreateArrayArgs(FeatureLayer inFeatures, double bearing1, double gap1,
+        /// <summary>The Create Array along Axes tool's values, in the tool's
+        /// parameter order. ArgsOf makes them the tool's argument list,
+        /// CreateArrayPython a Python command.</summary>
+        public static object[] CreateArrayValues(FeatureLayer inFeatures, double bearing1, double gap1,
             string units, int nForward, int nBack, string outFc, double? bearing2, double gap2, int nRight,
             int nLeft, FeatureLayer clip, bool toGraphics, string geometryJson)
         {
-            return Geoprocessing.MakeValueArray(
+            return new object[]
+            {
                 (object)inFeatures ?? "", Num(bearing1), Num(gap1), units ?? "Meters", nForward, nBack,
                 outFc ?? "", bearing2.HasValue ? Num(bearing2.Value) : "", Num(gap2), nRight, nLeft,
-                (object)clip ?? "", toGraphics ? "true" : "false", geometryJson ?? "");
+                (object)clip ?? "", toGraphics ? "true" : "false", geometryJson ?? "",
+            };
         }
 
         public static async Task<string> RunCreateArrayAsync(IReadOnlyList<string> args, bool addOutputsToMap = true)

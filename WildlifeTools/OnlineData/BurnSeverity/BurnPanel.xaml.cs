@@ -113,6 +113,7 @@ namespace WildlifeTools.OnlineData.BurnSeverity
             _filling = false;
             SetProgram("MTBS");
             ReportCopy.Attach(CopyReportButton, LogBox);
+            global::WildlifeTools.PythonCopy.Attach(CopyPythonButton, GetButton, PythonCommandAsync, SetStatus);
             Loaded += OnLoaded;
             Unloaded += (_, _) =>
             {
@@ -576,40 +577,100 @@ namespace WildlifeTools.OnlineData.BurnSeverity
             ShowBundle();
         }
 
+        /// <summary>What Get the data checks before it starts: the checked
+        /// fires, the perimeters' feature class and the address to send
+        /// (empty when no bundles are asked for). False, with what is
+        /// missing said. Get the data and the Copy Python button both
+        /// begin here.</summary>
+        private bool ReadyOrSay(out List<FireRow> on, out string perimeters, out string email)
+        {
+            perimeters = null;
+            email = null;
+            on = CheckedFires();
+            if (on.Count == 0)
+            {
+                Say("No fire is checked. List the fires on tab 1 and check the ones you want.");
+                return false;
+            }
+            perimeters = PerimetersBox.Text.Trim().Trim('"');
+            if (perimeters.Length == 0)
+            {
+                Say("Give the output feature class for the perimeters, inside a file geodatabase.");
+                return false;
+            }
+            bool ask = AskBox.IsChecked == true;
+            email = AddressToSend(ask, EmailBox.Text);
+            if (ask && email.Length == 0)
+            {
+                Say("Give the email address for the data bundles, or uncheck the box that asks for them.");
+                return false;
+            }
+            if (email.Length > 0 && !LooksLikeEmail(email))
+            {
+                Say("That does not look like an email address. Correct it, or uncheck the box that asks for the data bundles.");
+                return false;
+            }
+            if (email.Length > 0 && on.Count > 500)
+            {
+                Say("The portal takes at most 500 fires in one bundle request, and " + N0(on.Count)
+                    + " are checked. Uncheck some fires, or uncheck the box that asks for the data bundles.");
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>The request for the tool, read from the window as it is
+        /// now. Get the data and the Copy Python button both take it from
+        /// here.</summary>
+        private BurnActions.ToolRequest MakeRequest(List<FireRow> on, string perimeters, string email)
+        {
+            return new BurnActions.ToolRequest
+            {
+                Program = Program,
+                // One entry for each checked ROW. A fire can have several assessments, each a row of its
+                // own, and the fire's identifier alone would bring them all: the map ID after the colon
+                // names the one that is checked. (The catalog gives some older fires no map ID, which
+                // is -1 here; a map ID of 0 is a map ID, and is passed as ":0".)
+                FireIds = on.Where(f => f.Id.Length > 0)
+                    .Select(f => f.Fire.MapId >= 0 ? f.Id + ":" + f.Fire.MapId.ToString(CultureInfo.InvariantCulture) : f.Id)
+                    .Distinct().ToList(),
+                YearFrom = on.Where(f => f.Year > 0).Select(f => (int?)f.Year).Min(),
+                YearTo = on.Where(f => f.Year > 0).Select(f => (int?)f.Year).Max(),
+                Perimeters = perimeters,
+                Products = _products.Where(b => b.IsChecked == true).Select(b => (string)b.Content).ToList(),
+                RasterWorkspace = RasterBox.Text.Trim().Trim('"'),
+                Email = email,
+                Images = ImagesBox.IsChecked == true,
+                Projection = ProjAlbers.IsChecked == true ? "Albers" : "UTM",
+            };
+        }
+
+        /// <summary>The Python command of the run that Get the data would
+        /// start now, for the Copy Python button, or null when a choice is
+        /// still missing (the window has then said which). Nothing is run,
+        /// nothing is asked of the portal, and the address is neither kept
+        /// nor copied.</summary>
+        private Task<string> PythonCommandAsync()
+        {
+            if (_busy)
+            {
+                return Task.FromResult<string>(null);
+            }
+            if (!ReadyOrSay(out List<FireRow> on, out string perimeters, out string email))
+            {
+                return Task.FromResult<string>(null);
+            }
+            return Task.FromResult(BurnActions.Python(MakeRequest(on, perimeters, email)));
+        }
+
         private async void OnGet(object sender, RoutedEventArgs e)
         {
             if (_busy)
             {
                 return;
             }
-            List<FireRow> on = CheckedFires();
-            if (on.Count == 0)
+            if (!ReadyOrSay(out List<FireRow> on, out string perimeters, out string email))
             {
-                Say("No fire is checked. List the fires on tab 1 and check the ones you want.");
-                return;
-            }
-            string perimeters = PerimetersBox.Text.Trim().Trim('"');
-            if (perimeters.Length == 0)
-            {
-                Say("Give the output feature class for the perimeters, inside a file geodatabase.");
-                return;
-            }
-            bool ask = AskBox.IsChecked == true;
-            string email = AddressToSend(ask, EmailBox.Text);
-            if (ask && email.Length == 0)
-            {
-                Say("Give the email address for the data bundles, or uncheck the box that asks for them.");
-                return;
-            }
-            if (email.Length > 0 && !LooksLikeEmail(email))
-            {
-                Say("That does not look like an email address. Correct it, or uncheck the box that asks for the data bundles.");
-                return;
-            }
-            if (email.Length > 0 && on.Count > 500)
-            {
-                Say("The portal takes at most 500 fires in one bundle request, and " + N0(on.Count)
-                    + " are checked. Uncheck some fires, or uncheck the box that asks for the data bundles.");
                 return;
             }
             SetStatus(null);
@@ -631,25 +692,7 @@ namespace WildlifeTools.OnlineData.BurnSeverity
                 Step(1, "Starting the geoprocessing tool...");
                 _toolMessages = 0;
                 _toolSaidCancelled = false;
-                var request = new BurnActions.ToolRequest
-                {
-                    Program = Program,
-                    // One entry for each checked ROW. A fire can have several assessments, each a row of its
-                    // own, and the fire's identifier alone would bring them all: the map ID after the colon
-                    // names the one that is checked. (The catalog gives some older fires no map ID, which
-                    // is -1 here; a map ID of 0 is a map ID, and is passed as ":0".)
-                    FireIds = on.Where(f => f.Id.Length > 0)
-                        .Select(f => f.Fire.MapId >= 0 ? f.Id + ":" + f.Fire.MapId.ToString(CultureInfo.InvariantCulture) : f.Id)
-                        .Distinct().ToList(),
-                    YearFrom = on.Where(f => f.Year > 0).Select(f => (int?)f.Year).Min(),
-                    YearTo = on.Where(f => f.Year > 0).Select(f => (int?)f.Year).Max(),
-                    Perimeters = perimeters,
-                    Products = _products.Where(b => b.IsChecked == true).Select(b => (string)b.Content).ToList(),
-                    RasterWorkspace = RasterBox.Text.Trim().Trim('"'),
-                    Email = email,
-                    Images = ImagesBox.IsChecked == true,
-                    Projection = ProjAlbers.IsChecked == true ? "Albers" : "UTM",
-                };
+                BurnActions.ToolRequest request = MakeRequest(on, perimeters, email);
                 var result = await BurnActions.RunToolAsync(request,
                     (text, severity) => Dispatcher.BeginInvoke(new Action(() => OnToolMessage(text, severity))),
                     (label, percent) => Dispatcher.BeginInvoke(new Action(() =>

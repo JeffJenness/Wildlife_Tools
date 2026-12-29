@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The Copy Python button of the add-in's windows: the Python command
+       it writes (PythonCommand.cs, PythonCommandNames.cs) and the button
+       itself (PythonCopy.cs). The three files hold no ArcGIS types and are
+       compiled in from the add-in's own source, so this runs without
+       ArcGIS Pro and without a build of the add-in. Every command is read
+       back by Python (check_commands.py, with ArcGIS Pro's own Python and
+       no arcpy): nothing is run, and the clipboard is not touched. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>disable</Nullable>
+    <RootNamespace>PythonCommandTest</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\WildlifeTools\PythonCommand.cs" Link="PythonCommand.cs" />
+    <Compile Include="..\..\WildlifeTools\PythonCommandNames.cs" Link="PythonCommandNames.cs" />
+    <Compile Include="..\..\WildlifeTools\PythonCopy.cs" Link="PythonCopy.cs" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The Copy Python button in every window of the add-in that runs a tool
+       itself, made from the BUILT add-in DLL without ArcGIS Pro. Build the
+       add-in first (Release); see the top of Program.cs. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>disable</Nullable>
+    <RootNamespace>CopyPythonButtonsTest</RootNamespace>
+  </PropertyGroup>
+</Project>

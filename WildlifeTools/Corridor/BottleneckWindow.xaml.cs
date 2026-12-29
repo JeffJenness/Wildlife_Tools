@@ -112,6 +112,8 @@ namespace WildlifeTools.Corridor
             InitializeComponent();
             WindowFit.Apply(this);     // never larger than the screen
             global::WildlifeTools.Corridor.JennessIcon.Apply(this);
+            global::WildlifeTools.PythonCopy.Attach(btnCopyPython, btnRun,
+                PythonCommandAsync, s => txtRunStatus.Text = s);
             DataContext = this;      // lets the framework's drag-drop
                                      // behavior find IDropTarget below
             // IsDropTarget alone only MARKS an element; the handler must
@@ -567,7 +569,18 @@ namespace WildlifeTools.Corridor
         // =====================================================================
         // run
         // =====================================================================
-        private async void OnRun(object sender, RoutedEventArgs e)
+        /// <summary>The corridor and the two blocks as chosen now, each with
+        /// the expression that stands for its selection.</summary>
+        private sealed class RunSources
+        {
+            public SourceChoice Cor, La, Lb;
+            public string Wc, Wa, Wb;
+        }
+
+        /// <summary>What Run Analysis checks before it starts, or null with
+        /// what is missing shown. Run Analysis and the Copy Python button
+        /// both begin here.</summary>
+        private async Task<RunSources> SourcesOrSayAsync()
         {
             var cor = cboCorridor.SelectedItem as SourceChoice;
             var la = cboLayerA.SelectedItem as SourceChoice;
@@ -576,7 +589,7 @@ namespace WildlifeTools.Corridor
             {
                 txtRunStatus.Text =
                     "Pick the corridor and both wildland blocks first.";
-                return;
+                return null;
             }
             string wc = await ResolveWhereAsync(_slots[0]);
             string wa = await ResolveWhereAsync(_slots[1]);
@@ -588,6 +601,77 @@ namespace WildlifeTools.Corridor
                 txtRunStatus.Text = "Blocks A and B resolve to the same "
                     + "polygons -- use the SQL... buttons to select a "
                     + "different single polygon for each block.";
+                return null;
+            }
+            return new RunSources
+            {
+                Cor = cor, La = la, Lb = lb, Wc = wc, Wa = wa, Wb = wb,
+            };
+        }
+
+        /// <summary>What the tool is given: one value for each of its
+        /// parameters, in the tool's parameter order. Run Analysis and the
+        /// Copy Python button both take them from here.</summary>
+        private object[] ToolValues(RunSources s, string routeFc,
+            string pointsFc, string profileJson)
+        {
+            double thr;
+            bool hasThr = double.TryParse(txtThreshold.Text,
+                NumberStyles.Float, CultureInfo.InvariantCulture,
+                out thr) && thr > 0;
+            return new object[]
+            {
+                s.Cor.GpValue, s.Wc,
+                s.La.GpValue, s.Wa,
+                s.Lb.GpValue, s.Wb,
+                hasThr ? (object)thr : "",
+                routeFc, pointsFc, "",
+                ParseIntOr(txtStations.Text, 1000),
+                ParseOrEmpty(txtBoundaryStep.Text),
+                ParseOrEmpty(txtSimplify.Text),
+                profileJson,
+            };
+        }
+
+        /// <summary>What the copied command says of the window's quick-look
+        /// outputs.</summary>
+        private const string QuickLookNote = "The window keeps the route "
+            + "and the station points in the memory workspace until you "
+            + "save them with its Save buttons, and so does this command. "
+            + "In a script, give out_route and out_points paths of your own.";
+
+        /// <summary>The Python command of the run that Run Analysis would
+        /// start now, for the Copy Python button, or null when a choice is
+        /// still missing (the window has then said which). Nothing is run.
+        /// The two outputs get the names a run would give them now; the
+        /// file the tool writes for this window's own graph is left out.</summary>
+        private async Task<string> PythonCommandAsync()
+        {
+            RunSources ready = await SourcesOrSayAsync();
+            if (ready == null)
+            {
+                return null;
+            }
+            string stampName = DateTime.Now.ToString("HHmmss");
+            var notes = new List<string>();
+            foreach (SourceChoice c in new[] { ready.Cor, ready.La, ready.Lb })
+            {
+                if (c.Layer != null)
+                {
+                    notes.Add(global::WildlifeTools.PythonCommand.LayerNote(c.GpValue));
+                }
+            }
+            notes.Add(QuickLookNote);
+            return global::WildlifeTools.PythonCommand.ForTool("BottleneckAnalysis",
+                ToolValues(ready, @"memory\Bottleneck_Route_" + stampName,
+                    @"memory\Bottleneck_Points_" + stampName, ""), notes);
+        }
+
+        private async void OnRun(object sender, RoutedEventArgs e)
+        {
+            RunSources ready = await SourcesOrSayAsync();
+            if (ready == null)
+            {
                 return;
             }
             string toolPath = ToolboxPaths.ToolPath("BottleneckAnalysis");
@@ -622,20 +706,8 @@ namespace WildlifeTools.Corridor
                 string profileJson = System.IO.Path.Combine(_scratchDir,
                     "profile_" + stampName + ".json");
 
-                double thr;
-                bool hasThr = double.TryParse(txtThreshold.Text,
-                    NumberStyles.Float, CultureInfo.InvariantCulture,
-                    out thr) && thr > 0;
                 var args = Geoprocessing.MakeValueArray(
-                    cor.GpValue, wc,
-                    la.GpValue, wa,
-                    lb.GpValue, wb,
-                    hasThr ? (object)thr : "",
-                    routeFc, pointsFc, "",
-                    ParseIntOr(txtStations.Text, 1000),
-                    ParseOrEmpty(txtBoundaryStep.Text),
-                    ParseOrEmpty(txtSimplify.Text),
-                    profileJson);
+                    ToolValues(ready, routeFc, pointsFc, profileJson));
                 IGPResult result;
                 try
                 {

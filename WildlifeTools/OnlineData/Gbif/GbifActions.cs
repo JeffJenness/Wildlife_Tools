@@ -320,6 +320,27 @@ namespace WildlifeTools.OnlineData.Gbif
         internal static async Task<IGPResult> RunToolAsync(ToolRequest q, Action<string, int> onMessage,
             Action<string, int> onProgress, CancellationToken ct)
         {
+            IReadOnlyList<string> args = Geoprocessing.MakeValueArray(await ToolValuesAsync(q));
+            return await OnlineToolRunner.RunAsync(ToolName, args, onMessage, onProgress, ct);
+        }
+
+        /// <summary>What the copied command says when it is a request for a
+        /// GBIF download: run as it is, it makes that request.</summary>
+        internal const string DownloadNote = "Run as it is, this command asks GBIF for a download on your GBIF account, "
+            + "with the sign-in that the window keeps in Windows Credential Manager.";
+
+        /// <summary>The Python command of the run that RunToolAsync would
+        /// start for <paramref name="q"/>, for the Copy Python button.
+        /// Nothing is run and nothing is asked of GBIF.</summary>
+        internal static async Task<string> PythonAsync(ToolRequest q) =>
+            OnlineToolRunner.Python(ToolName, await ToolValuesAsync(q),
+                q.Method == MethodDownload ? new[] { DownloadNote } : null);
+
+        /// <summary>What the tool is given for <paramref name="q"/>: one
+        /// value for each of its parameters, in the tool's parameter order.
+        /// The run and the Copy Python button both take them from here.</summary>
+        private static async Task<object[]> ToolValuesAsync(ToolRequest q)
+        {
             object layerArg = "";
             object extentArg = "";
             if (q.Area != null && q.Area.Kind == AreaChoice.KindLayer && q.Area.Layer is FeatureLayer fl)
@@ -332,7 +353,8 @@ namespace WildlifeTools.OnlineData.Gbif
                     ?? throw new InvalidOperationException("There is no active map view.")));
             }
             CultureInfo inv = CultureInfo.InvariantCulture;
-            IReadOnlyList<string> args = Geoprocessing.MakeValueArray(
+            return new object[]
+            {
                 string.Join("; ", q.Taxa),
                 layerArg,
                 extentArg,
@@ -353,9 +375,8 @@ namespace WildlifeTools.OnlineData.Gbif
                 q.Method,
                 q.ExistingDownload ?? "",
                 q.MaxWaitMinutes.ToString(inv),
-                q.OutputPath);
-
-            return await OnlineToolRunner.RunAsync(ToolName, args, onMessage, onProgress, ct);
+                q.OutputPath,
+            };
         }
 
         /// <summary>The sources of a written feature class (record count

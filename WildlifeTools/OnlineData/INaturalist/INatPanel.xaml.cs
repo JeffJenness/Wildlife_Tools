@@ -120,6 +120,7 @@ namespace WildlifeTools.OnlineData.INaturalist
             SpeciesGrid.ItemsSource = _species;
             ChosenList.ItemsSource = _chosen;
             ReportCopy.Attach(CopyReportButton, LogBox);
+            global::WildlifeTools.PythonCopy.Attach(CopyPythonButton, GetButton, PythonCommandAsync, SetStatus);
             Loaded += OnLoaded;
             Unloaded += (_, _) =>
             {
@@ -1018,6 +1019,53 @@ namespace WildlifeTools.OnlineData.INaturalist
         // =====================================================================
         //  getting the observations
         // =====================================================================
+        /// <summary>The output feature class as typed, or null with the
+        /// request for one said.</summary>
+        private string OutputOrSay()
+        {
+            string output = OutputBox.Text.Trim().Trim('"');
+            if (output.Length == 0)
+            {
+                Say("Give the output feature class, inside a file geodatabase.");
+                return null;
+            }
+            return output;
+        }
+
+        /// <summary>The request for the tool, read from the window as it is
+        /// now. Get the observations and the Copy Python button both take
+        /// it from here.</summary>
+        private INatActions.ToolRequest MakeRequest(INatQuery q, string output)
+        {
+            return new INatActions.ToolRequest
+            {
+                Taxa = _chosen.Select(c => c.Taxon.Entry).ToList(),
+                Area = AreaBox.SelectedItem as GbifActions.AreaChoice,
+                Place = (PlaceList.SelectedItem as INatPlace)?.Entry,
+                Query = q,
+                OutputPath = output,
+            };
+        }
+
+        /// <summary>The Python command of the run that Get the observations
+        /// would start now, for the Copy Python button, or null when a
+        /// choice is still missing (the window has then said which). Nothing
+        /// is run and nothing is asked of iNaturalist.</summary>
+        private async Task<string> PythonCommandAsync()
+        {
+            if (_busy)
+            {
+                return null;
+            }
+            INatQuery q = await BuildQueryAsync(false);
+            if (q == null)
+            {
+                return null;
+            }
+            string output = OutputOrSay();
+            return output == null ? null : await INatActions.PythonAsync(MakeRequest(q, output));
+        }
+
         private async void OnGet(object sender, RoutedEventArgs e)
         {
             if (_busy)
@@ -1036,10 +1084,9 @@ namespace WildlifeTools.OnlineData.INaturalist
                 {
                     return;
                 }
-                string output = OutputBox.Text.Trim().Trim('"');
-                if (output.Length == 0)
+                string output = OutputOrSay();
+                if (output == null)
                 {
-                    Say("Give the output feature class, inside a file geodatabase.");
                     return;
                 }
                 if (!await OnlineReplace.ConfirmAsync(INatActions.Title, output))
@@ -1052,14 +1099,7 @@ namespace WildlifeTools.OnlineData.INaturalist
                 Step(1, "Starting the geoprocessing tool...");
                 _toolMessages = 0;
                 _toolSaidCancelled = false;
-                var request = new INatActions.ToolRequest
-                {
-                    Taxa = _chosen.Select(c => c.Taxon.Entry).ToList(),
-                    Area = AreaBox.SelectedItem as GbifActions.AreaChoice,
-                    Place = (PlaceList.SelectedItem as INatPlace)?.Entry,
-                    Query = q,
-                    OutputPath = output,
-                };
+                INatActions.ToolRequest request = MakeRequest(q, output);
                 var result = await INatActions.RunToolAsync(request,
                     (text, severity) => Dispatcher.BeginInvoke(new Action(() => OnToolMessage(text, severity))),
                     (label, percent) => Dispatcher.BeginInvoke(new Action(() =>

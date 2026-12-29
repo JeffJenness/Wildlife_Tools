@@ -196,6 +196,8 @@
                         Content="Run Repeating Shapes"
                         Padding="12,3" FontWeight="SemiBold"
                         Click="OnRun"/>
+                <!-- copies the Python command of the run and runs nothing; greyed out whenever Run Repeating Shapes is -->
+                <Button x:Name="btnCopyPython" Margin="4,0,0,0" Padding="6,0" MinWidth="34"/>
                 <Button Content="Close" Margin="8,0,0,0"
                         Padding="12,3" Click="OnClose"/>
             </StackPanel>

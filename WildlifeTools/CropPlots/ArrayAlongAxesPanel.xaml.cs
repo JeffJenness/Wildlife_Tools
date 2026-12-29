@@ -67,6 +67,8 @@ namespace WildlifeTools.CropPlots
         public ArrayAlongAxesPanel()
         {
             InitializeComponent();
+            global::WildlifeTools.PythonCopy.Attach(btnCopyPython, btnCreate, PythonCommandAsync,
+                s => txtStatus.Text = s);
             foreach (string u in CropPlotActions.Units)
             {
                 cmbUnits.Items.Add(u);
@@ -608,7 +610,22 @@ namespace WildlifeTools.CropPlots
         // =====================================================================
         // run / open / browse / close
         // =====================================================================
-        private IReadOnlyList<string> Args(string outFc, bool toGraphicsInTool)
+        private IReadOnlyList<string> Args(string outFc, bool toGraphicsInTool) =>
+            CropPlotActions.ArgsOf(Values(outFc, toGraphicsInTool));
+
+        /// <summary>The Python command for the array as it is set up now, for
+        /// the Copy Python button (which is greyed out whenever Create Array
+        /// is). It has the values that Open as Geoprocessing Tool gives the
+        /// tool: with graphics only, the tool makes the graphics itself and
+        /// writes no feature class. Nothing is run.</summary>
+        private Task<string> PythonCommandAsync() =>
+            Task.FromResult(CropPlotActions.CreateArrayPython(
+                Values(SaveFc ? (txtOut.Text ?? "").Trim() : "", AsGraphics)));
+
+        /// <summary>The tool's values, read from the window as it is now.
+        /// Create Array, Open as Geoprocessing Tool and the Copy Python
+        /// button all take them from here.</summary>
+        private object[] Values(string outFc, bool toGraphicsInTool)
         {
             ReadAxes(out double b1, out _, out int fwd, out int back, out double? b2, out _, out int right, out int left);
             Num(txtGap1, out double g1);
@@ -617,7 +634,7 @@ namespace WildlifeTools.CropPlots
                 ? (cmbSourceLayer.SelectedItem as CropPlotActions.LayerChoice)?.Layer : null;
             string json = rbGraphic.IsChecked == true ? _graphic?.Json : null;
             FeatureLayer clip = (cmbClip.SelectedItem as CropPlotActions.LayerChoice)?.Layer;
-            return CropPlotActions.CreateArrayArgs(inLayer, b1, g1, cmbUnits.SelectedItem as string, fwd, back, outFc,
+            return CropPlotActions.CreateArrayValues(inLayer, b1, g1, cmbUnits.SelectedItem as string, fwd, back, outFc,
                 Axis2On ? b2 : null, Axis2On ? g2 : 0.0, Axis2On ? right : 0, Axis2On ? left : 0, clip,
                 toGraphicsInTool, json);
         }

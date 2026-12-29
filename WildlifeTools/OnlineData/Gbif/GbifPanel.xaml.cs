@@ -126,6 +126,7 @@ namespace WildlifeTools.OnlineData.Gbif
             DownloadsGrid.ItemsSource = _downloads;
             SourcesGrid.ItemsSource = _sources;
             ReportCopy.Attach(CopyReportButton, LogBox);
+            global::WildlifeTools.PythonCopy.Attach(CopyPythonButton, GetButton, PythonCommandAsync, SetStatus);
             _typing = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
             _typing.Tick += async (_, _) =>
             {
@@ -1616,6 +1617,33 @@ namespace WildlifeTools.OnlineData.Gbif
         // =====================================================================
         //  getting the records
         // =====================================================================
+        /// <summary>The Python command of the run that Get the records would
+        /// start now, for the Copy Python button, or null when a choice is
+        /// still missing (the window has then said which). It is made by the
+        /// same two steps as the run's request, BuildFilterAsync and
+        /// BuildRequest. Nothing is run, and GBIF is asked for nothing: no
+        /// count, no download, no sign-in.</summary>
+        private async Task<string> PythonCommandAsync()
+        {
+            if (_busy)
+            {
+                return null;
+            }
+            if (!SplitOutput(OutBox.Text, out string gdb, out string name, out string why))
+            {
+                Say(why);
+                return null;
+            }
+            GbifFilter f = await BuildFilterAsync();
+            if (f == null)
+            {
+                return null;
+            }
+            bool download = RouteDownload.IsChecked == true;
+            return await GbifActions.PythonAsync(
+                BuildRequest(f, download ? GbifActions.MethodDownload : GbifActions.MethodFetch, gdb, name));
+        }
+
         private async void OnGet(object sender, RoutedEventArgs e)
         {
             if (_busy)

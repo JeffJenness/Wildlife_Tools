@@ -58,6 +58,7 @@ namespace WildlifeTools.OnlineData.Stations
             InitializeComponent();
             StationGrid.ItemsSource = _rows;
             ReportCopy.Attach(CopyReportButton, LogBox);
+            global::WildlifeTools.PythonCopy.Attach(CopyPythonButton, GetButton, PythonCommandAsync, SetStatus);
             DateTime today = DateTime.Today;
             LastDay.SelectedDate = today.AddDays(-5);
             FirstDay.SelectedDate = new DateTime(today.Year - 1, 1, 1);
@@ -310,24 +311,24 @@ namespace WildlifeTools.OnlineData.Stations
             }
         }
 
-        private async void OnGet(object sender, RoutedEventArgs e)
+        /// <summary>The request for the checked stations, read from the window
+        /// as it is now, or null with what is missing said. Get the data
+        /// and the Copy Python button both take it from here. Only called
+        /// with a listing shown.</summary>
+        private StationsActions.Request RequestToGet()
         {
-            if (_busy || _listed == null)
-            {
-                return;
-            }
             List<string> ids = _rows.Where(x => x.Use).Select(x => x.Id).ToList();
             if (ids.Count == 0)
             {
                 SetStatus("Check at least one station.");
-                return;
+                return null;
             }
             if (string.IsNullOrWhiteSpace(StationsPathBox.Text) || string.IsNullOrWhiteSpace(TablePathBox.Text))
             {
                 SetStatus("Give the station feature class and the table of values.");
-                return;
+                return null;
             }
-            var r = new StationsActions.Request
+            return new StationsActions.Request
             {
                 Area = _listed.Area,
                 Ids = string.Join(", ", ids),
@@ -341,6 +342,33 @@ namespace WildlifeTools.OnlineData.Stations
                 KeepDownloads = KeepDownloadsBox.IsChecked == true,
                 KeepFlagged = KeepFlaggedBox.IsChecked == true,
             };
+        }
+
+        /// <summary>The Python command of the run that Get the data would
+        /// start now, for the Copy Python button, or null when a choice is
+        /// still missing (the window has then said which). Nothing is run
+        /// and nothing is asked of NOAA.</summary>
+        private async Task<string> PythonCommandAsync()
+        {
+            if (_busy || _listed == null)
+            {
+                return null;
+            }
+            StationsActions.Request r = RequestToGet();
+            return r == null ? null : await StationsActions.PythonAsync(r);
+        }
+
+        private async void OnGet(object sender, RoutedEventArgs e)
+        {
+            if (_busy || _listed == null)
+            {
+                return;
+            }
+            StationsActions.Request r = RequestToGet();
+            if (r == null)
+            {
+                return;
+            }
             SetBusy(true);
             try
             {

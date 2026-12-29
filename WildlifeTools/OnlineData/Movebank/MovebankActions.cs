@@ -57,6 +57,32 @@ namespace WildlifeTools.OnlineData.Movebank
             Action<string, int> onProgress, CancellationToken ct)
         {
             IReadOnlyList<string> args = Geoprocessing.MakeValueArray(
+                ToolValues(dataset, output, outPoints, outLines, animals, includeFlagged, acceptTerms, fetchOther));
+            return OnlineToolRunner.RunAsync(ToolName, args, onMessage, onProgress, ct);
+        }
+
+        /// <summary>What the copied command says when it accepts a study's
+        /// license terms: run as it is, it accepts them.</summary>
+        internal const string TermsNote = "Run as it is, this command accepts the license terms of the study on your "
+            + "Movebank account: the box that says you have read and accept them was checked in the window.";
+
+        /// <summary>The Python command of the run that RunToolAsync would
+        /// start with these values, for the Copy Python button. Nothing is
+        /// run and nothing is asked of Movebank.</summary>
+        internal static string Python(string dataset, string output, string outPoints, string outLines,
+            string animals, bool includeFlagged, bool acceptTerms, bool fetchOther) =>
+            OnlineToolRunner.Python(ToolName,
+                ToolValues(dataset, output, outPoints, outLines, animals, includeFlagged, acceptTerms, fetchOther),
+                acceptTerms ? new[] { TermsNote } : null);
+
+        /// <summary>What the tool is given: one value for each of its
+        /// parameters, in the tool's parameter order. The run and the Copy
+        /// Python button both take them from here.</summary>
+        private static object[] ToolValues(string dataset, string output, string outPoints, string outLines,
+            string animals, bool includeFlagged, bool acceptTerms, bool fetchOther)
+        {
+            return new object[]
+            {
                 dataset,
                 output,
                 outPoints ?? "",
@@ -66,8 +92,8 @@ namespace WildlifeTools.OnlineData.Movebank
                 "",                             // last date
                 includeFlagged ? "true" : "false",
                 acceptTerms ? "true" : "false",
-                fetchOther ? "true" : "false");   // the dataset's other files (the tool's last input)
-            return OnlineToolRunner.RunAsync(ToolName, args, onMessage, onProgress, ct);
+                fetchOther ? "true" : "false",  // the dataset's other files (the tool's last input)
+            };
         }
 
         /// <summary>The study areas the map offers: its extent and its polygon layers.</summary>

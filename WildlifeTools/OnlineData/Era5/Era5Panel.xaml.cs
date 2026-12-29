@@ -111,6 +111,7 @@ namespace WildlifeTools.OnlineData.Era5
         {
             InitializeComponent();
             ReportCopy.Attach(CopyReportButton, LogBox);
+            global::WildlifeTools.PythonCopy.Attach(CopyPythonButton, GetButton, PythonCommandAsync, SetStatus);
             _filling = true;
             try
             {
@@ -1051,6 +1052,25 @@ namespace WildlifeTools.OnlineData.Era5
             {
                 SetBusy(false);
             }
+        }
+
+        /// <summary>The Python command of the run that Get the data would
+        /// start now, for the Copy Python button, or null when a choice is
+        /// still missing: the window then says which, as it does for Get the
+        /// data. Nothing is run and nothing is asked of Copernicus.</summary>
+        private async Task<string> PythonCommandAsync()
+        {
+            if (_busy)
+            {
+                return null;
+            }
+            Era5Actions.Request r = BuildRequest(false, out string problem, out int tab);
+            if (r == null)
+            {
+                Refuse(problem, tab);
+                return null;
+            }
+            return await Era5Actions.PythonAsync(r);
         }
 
         private async void OnGet(object sender, RoutedEventArgs e)

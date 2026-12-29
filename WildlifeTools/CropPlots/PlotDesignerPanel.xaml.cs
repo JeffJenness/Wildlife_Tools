@@ -69,6 +69,8 @@ namespace WildlifeTools.CropPlots
         public PlotDesignerPanel()
         {
             InitializeComponent();
+            global::WildlifeTools.PythonCopy.Attach(btnCopyPython, btnCreate, PythonCommandAsync,
+                s => txtStatus.Text = s);
             foreach (string u in CropPlotActions.Units)
             {
                 cmbUnits.Items.Add(u);
@@ -783,7 +785,18 @@ namespace WildlifeTools.CropPlots
         // =====================================================================
         // run / open / browse / close
         // =====================================================================
-        private IReadOnlyList<string> Args()
+        private IReadOnlyList<string> Args() => CropPlotActions.ArgsOf(Values());
+
+        /// <summary>The Python command of the run that Create Plots would
+        /// start now, for the Copy Python button (which is greyed out
+        /// whenever Create Plots is). Nothing is run.</summary>
+        private Task<string> PythonCommandAsync() =>
+            Task.FromResult(CropPlotActions.PlotDesignerPython(Values()));
+
+        /// <summary>The tool's values, read from the window as it is now.
+        /// Create Plots, Open as Geoprocessing Tool and the Copy Python
+        /// button all take them from here.</summary>
+        private object[] Values()
         {
             Num(txtLong, out double longV);
             Num(txtShort, out double shortV);
@@ -799,7 +812,7 @@ namespace WildlifeTools.CropPlots
             string pts = chkPoints.IsChecked == true ? Sibling(outFc, "_Points") : "";
             string lines = chkLines.IsChecked == true ? Sibling(outFc, "_Lines") : "";
             string wkt = ax.HasValue && _mapSr != null ? _mapSr.Wkt : "";
-            return CropPlotActions.PlotDesignerArgs(outFc, longV, shortV, cmbUnits.SelectedItem as string, bearing,
+            return CropPlotActions.PlotDesignerValues(outFc, longV, shortV, cmbUnits.SelectedItem as string, bearing,
                 nLong, nShort, txtRates.Text, nReps, FieldChoice?.Layer, ax, ay, wkt,
                 cmbLayout.SelectedIndex != 1, gap, pts, lines, seed);
         }

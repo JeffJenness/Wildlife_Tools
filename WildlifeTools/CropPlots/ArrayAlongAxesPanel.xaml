@@ -70,6 +70,8 @@
       </Button>
       <Button x:Name="btnCreate" Content="Create Array" Padding="14,4" FontWeight="SemiBold" Click="OnCreate" IsEnabled="False"
               ToolTip="Run the Create Array along Axes tool with these settings. The run is recorded in the geoprocessing History." />
+      <!-- copies the Python command of the run and runs nothing; greyed out whenever Create Array is -->
+      <Button x:Name="btnCopyPython" Padding="6,0" MinWidth="34" Margin="4,0,0,0" />
       <Button x:Name="btnOpenTool" Content="Open as Geoprocessing Tool" Padding="12,4" Margin="8,0,0,0" Click="OnOpenTool"
               ToolTip="Open the Create Array along Axes tool in the Geoprocessing pane with these settings filled in, for ModelBuilder, batch runs or Python." />
       <TextBlock x:Name="txtStatus" VerticalAlignment="Center" Margin="14,0,0,0" TextWrapping="Wrap" />

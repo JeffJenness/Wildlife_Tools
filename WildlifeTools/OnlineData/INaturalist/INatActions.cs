@@ -200,10 +200,24 @@ namespace WildlifeTools.OnlineData.INaturalist
 
         private static string Flag(bool b) => b ? "true" : "false";
 
-        /// <summary>Runs the iNaturalist Observations geoprocessing tool.
-        /// The argument order is the tool's parameter order.</summary>
+        /// <summary>Runs the iNaturalist Observations geoprocessing tool.</summary>
         internal static async Task<IGPResult> RunToolAsync(ToolRequest r, Action<string, int> onMessage,
             Action<string, int> onProgress, CancellationToken ct)
+        {
+            IReadOnlyList<string> args = Geoprocessing.MakeValueArray(await ToolValuesAsync(r));
+            return await OnlineToolRunner.RunAsync(ToolName, args, onMessage, onProgress, ct);
+        }
+
+        /// <summary>The Python command of the run that RunToolAsync would
+        /// start for <paramref name="r"/>, for the Copy Python button.
+        /// Nothing is run and nothing is asked of iNaturalist.</summary>
+        internal static async Task<string> PythonAsync(ToolRequest r) =>
+            OnlineToolRunner.Python(ToolName, await ToolValuesAsync(r));
+
+        /// <summary>What the tool is given for <paramref name="r"/>: one
+        /// value for each of its parameters, in the tool's parameter order.
+        /// The run and the Copy Python button both take them from here.</summary>
+        private static async Task<object[]> ToolValuesAsync(ToolRequest r)
         {
             object layerArg = "";
             object extentArg = "";
@@ -222,7 +236,8 @@ namespace WildlifeTools.OnlineData.INaturalist
             if (q.Research) grades.Add("'" + GradeResearch + "'");
             if (q.NeedsId) grades.Add("'" + GradeNeedsId + "'");
             if (q.Casual) grades.Add(GradeCasual);
-            IReadOnlyList<string> args = Geoprocessing.MakeValueArray(
+            return new object[]
+            {
                 string.Join("; ", r.Taxa),
                 layerArg,
                 extentArg,
@@ -240,8 +255,8 @@ namespace WildlifeTools.OnlineData.INaturalist
                 q.Establishment ?? "Any",
                 q.Observer ?? "",
                 q.Project ?? "",
-                r.OutputPath);
-            return await OnlineToolRunner.RunAsync(ToolName, args, onMessage, onProgress, ct);
+                r.OutputPath,
+            };
         }
 
         internal static int Severity(IGPMessage m) => OnlineToolRunner.Severity(m);

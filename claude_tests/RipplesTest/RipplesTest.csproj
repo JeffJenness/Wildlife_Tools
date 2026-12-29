@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The water of the Ripples window, without ArcGIS Pro. The source
+       files of the water are compiled in directly; the window itself is made
+       from the BUILT add-in DLL when there is one. See the top of Program.cs. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>disable</Nullable>
+    <RootNamespace>RipplesTest</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\WildlifeTools\Ripples\PondShape.cs" />
+    <Compile Include="..\..\WildlifeTools\Ripples\WaveField.cs" />
+    <Compile Include="..\..\WildlifeTools\Ripples\FluidField.cs" />
+    <Compile Include="..\..\WildlifeTools\Ripples\RippleEngine.cs" />
+    <Compile Include="..\..\WildlifeTools\Ripples\RipplePainter.cs" />
+    <Compile Include="..\..\WildlifeTools\Ripples\FramePace.cs" />
+    <Compile Include="..\..\WildlifeTools\Ripples\RippleSettings.cs" />
+    <Compile Include="..\..\WildlifeTools\Ripples\RipplesStore.cs" />
+    <Compile Include="..\..\WildlifeTools\Ambient\SoundPlan.cs" />
+    <Compile Include="..\..\WildlifeTools\Ambient\AmbientPlayer.cs" />
+  </ItemGroup>
+</Project>

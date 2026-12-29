@@ -93,6 +93,19 @@ namespace WildlifeTools.OnlineData
             }
         }
 
+        /// <summary>The Python command of the run that RunAsync would start
+        /// with these values, for a window's Copy Python button: the
+        /// toolbox imported from where it is on this computer, then the
+        /// tool with the same values in the same order. Nothing is run.
+        /// <paramref name="values"/> are what the window hands
+        /// Geoprocessing.MakeValueArray. A layer of the map is given by its
+        /// name, as ArcGIS Pro's own Copy Python Command gives it, with a
+        /// note above the call that says so. <paramref name="more"/> are
+        /// notes of the window's own. (The work is PythonCommand.ForTool,
+        /// which the windows outside Online Data use as well.)</summary>
+        internal static string Python(string toolName, object[] values, IEnumerable<string> more = null) =>
+            global::WildlifeTools.PythonCommand.ForTool(toolName, values, more);
+
         /// <summary>The severity of a tool message, as RunAsync reports it.</summary>
         internal static int Severity(IGPMessage m) =>
             m.Type == GPMessageType.Error ? 2 : m.Type == GPMessageType.Warning ? 1 : 0;

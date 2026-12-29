@@ -277,6 +277,22 @@ namespace WildlifeTools.OnlineData.Stations
         internal static async Task<IGPResult> RunToolAsync(Request r, Action<string, int> onMessage,
             Action<string, int> onProgress, CancellationToken ct)
         {
+            bool listing = !string.IsNullOrEmpty(r.ListFile);
+            IReadOnlyList<string> args = Geoprocessing.MakeValueArray(await ToolValuesAsync(r));
+            return await OnlineToolRunner.RunAsync(ToolName, args, onMessage, onProgress, ct, record: !listing);
+        }
+
+        /// <summary>The Python command of the run that RunToolAsync would
+        /// start for <paramref name="r"/>, for the Copy Python button.
+        /// Nothing is run and nothing is asked of NOAA.</summary>
+        internal static async Task<string> PythonAsync(Request r) =>
+            OnlineToolRunner.Python(ToolName, await ToolValuesAsync(r));
+
+        /// <summary>What the tool is given for <paramref name="r"/>: one
+        /// value for each of its parameters, in the tool's parameter order.
+        /// The run and the Copy Python button both take them from here.</summary>
+        private static async Task<object[]> ToolValuesAsync(Request r)
+        {
             CultureInfo inv = CultureInfo.InvariantCulture;
             object layerArg = "";
             string distanceArg = "";
@@ -301,7 +317,8 @@ namespace WildlifeTools.OnlineData.Stations
                 throw new InvalidOperationException("Choose a study area, or give station IDs, on the first tab.");
             }
             bool listing = !string.IsNullOrEmpty(r.ListFile);
-            IReadOnlyList<string> args = Geoprocessing.MakeValueArray(
+            return new object[]
+            {
                 layerArg,
                 distanceArg,
                 extentArg,
@@ -316,8 +333,8 @@ namespace WildlifeTools.OnlineData.Stations
                 r.KeepDownloads ? "true" : "false",
                 r.KeepFlagged ? "true" : "false",
                 "",
-                listing ? r.ListFile : "");
-            return await OnlineToolRunner.RunAsync(ToolName, args, onMessage, onProgress, ct, record: !listing);
+                listing ? r.ListFile : "",
+            };
         }
 
         internal static int Severity(IGPMessage m) => OnlineToolRunner.Severity(m);

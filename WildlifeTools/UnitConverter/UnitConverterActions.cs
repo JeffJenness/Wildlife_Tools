@@ -119,13 +119,25 @@ namespace WildlifeTools.UnitConverter
             });
         }
 
+        /// <summary>What the Convert Field Units tool is given: one value for
+        /// each of its parameters, in the tool's parameter order. The run and
+        /// the Copy Python button both take them from here.</summary>
+        private static object[] ToolValues(TableChoice t, string field, string from, string to, string outField) =>
+            new object[] { t.Member, field, "", from, to, outField };
+
+        /// <summary>The Python command of the run that RunConvertAsync would
+        /// start with these values, for the Copy Python button. Nothing is
+        /// run.</summary>
+        public static string Python(TableChoice t, string field, string from, string to, string outField) =>
+            global::WildlifeTools.PythonCommand.ForTool("ConvertFieldUnits", ToolValues(t, field, from, to, outField));
+
         /// <summary>Runs the Convert Field Units tool, recorded in History,
         /// and returns a one-line report.</summary>
         public static async Task<string> RunConvertAsync(TableChoice t, string field, string from, string to, string outField)
         {
             string toolPath = ToolboxPaths.ToolPath("ConvertFieldUnits")
                 ?? throw new InvalidOperationException("Could not find JennessEnterprisesTools.pyt next to the add-in.");
-            IReadOnlyList<string> args = Geoprocessing.MakeValueArray(t.Member, field, "", from, to, outField);
+            IReadOnlyList<string> args = Geoprocessing.MakeValueArray(ToolValues(t, field, from, to, outField));
             IGPResult result;
             try
             {

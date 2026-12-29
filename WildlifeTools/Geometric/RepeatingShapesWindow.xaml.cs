@@ -114,6 +114,8 @@ namespace WildlifeTools.Geometric
             InitializeComponent();
             WindowFit.Apply(this);     // never larger than the screen
             global::WildlifeTools.Corridor.JennessIcon.Apply(this);
+            global::WildlifeTools.PythonCopy.Attach(btnCopyPython, btnRun,
+                PythonCommandAsync, s => txtStatus.Text = s);
             BuildTiles();
             cboAreaUnits.ItemsSource = RsMath.AreaUnits;
             cboAreaUnits.SelectedItem = "Hectares";
@@ -562,19 +564,28 @@ namespace WildlifeTools.Geometric
             return _boxes.TryGetValue(m, out var b) ? b.Text.Trim() : "";
         }
 
-        private async void OnRun(object sender, RoutedEventArgs e)
+        /// <summary>What Run has checked before it starts.</summary>
+        private sealed class RunInputs
+        {
+            public string ToolPath, OutFc;
+            public object Boundary, Extent;
+        }
+
+        /// <summary>What Run checks before it starts, or null with what is
+        /// missing shown. Run and the Copy Python button both begin here.</summary>
+        private async Task<RunInputs> InputsOrSayAsync()
         {
             string toolPath = ToolboxPaths.ToolPath("RepeatingShapes");
             if (toolPath == null)
             {
                 txtStatus.Text = "Toolbox not found next to the add-in.";
-                return;
+                return null;
             }
             string outFc = txtOutput.Text.Trim();
             if (outFc.Length == 0)
             {
                 txtStatus.Text = "Give an output feature class.";
-                return;
+                return null;
             }
             object boundaryArg = "";
             object extentArg = "";
@@ -585,7 +596,7 @@ namespace WildlifeTools.Geometric
                 {
                     txtStatus.Text = "Pick an area-of-interest layer "
                         + "(or switch to the view extent).";
-                    return;
+                    return null;
                 }
                 boundaryArg = src.GpValue;
             }
@@ -595,7 +606,7 @@ namespace WildlifeTools.Geometric
                 if (mv == null)
                 {
                     txtStatus.Text = "No active map view.";
-                    return;
+                    return null;
                 }
                 extentArg = await QueuedTask.Run(
                     () => (object)mv.Extent);
@@ -605,8 +616,72 @@ namespace WildlifeTools.Geometric
             if (!anyMeasure)
             {
                 txtStatus.Text = "Fill in at least one size box.";
+                return null;
+            }
+            return new RunInputs
+            {
+                ToolPath = toolPath, OutFc = outFc,
+                Boundary = boundaryArg, Extent = extentArg,
+            };
+        }
+
+        /// <summary>What the tool is given: one value for each of its
+        /// parameters, in the tool's parameter order. Run and the Copy
+        /// Python button both take them from here.</summary>
+        private object[] ToolValues(RunInputs i)
+        {
+            return new object[]
+            {
+                _shape,
+                i.Boundary,
+                i.Extent,
+                Val("area"),
+                cboAreaUnits.SelectedItem as string ?? "Hectares",
+                cboLinUnits.SelectedItem as string ?? "Meters",
+                Val("edge"),
+                Val("width"),
+                Val("height"),
+                Val("diameter"),
+                Val("radius"),
+                Val("circumference"),
+                Val("spacing"),
+                _txtOffset?.Text.Trim() ?? "50",
+                txtOrient.Text.Trim(),
+                cboEdgePolicy.SelectedItem as string
+                    ?? _edgePolicies[0],
+                i.OutFc,
+            };
+        }
+
+        /// <summary>The Python command of the run that Run would start now,
+        /// for the Copy Python button, or null when a choice is still
+        /// missing (the window has then said which). Nothing is run.</summary>
+        private async Task<string> PythonCommandAsync()
+        {
+            RunInputs ready = await InputsOrSayAsync();
+            if (ready == null)
+            {
+                return null;
+            }
+            var notes = new List<string>();
+            if (rbLayer.IsChecked == true
+                && (cboBoundary.SelectedItem as BoundaryChoice)?.Layer != null)
+            {
+                notes.Add(global::WildlifeTools.PythonCommand.LayerNote(
+                    ready.Boundary as string ?? ""));
+            }
+            return global::WildlifeTools.PythonCommand.ForTool("RepeatingShapes",
+                ToolValues(ready), notes);
+        }
+
+        private async void OnRun(object sender, RoutedEventArgs e)
+        {
+            RunInputs ready = await InputsOrSayAsync();
+            if (ready == null)
+            {
                 return;
             }
+            string toolPath = ready.ToolPath;
 
             btnRun.IsEnabled = false;
             prgRun.Visibility = Visibility.Visible;
@@ -616,24 +691,7 @@ namespace WildlifeTools.Geometric
             {
                 // POSITIONAL order = the GP tool's parameter order
                 var args = Geoprocessing.MakeValueArray(
-                    _shape,
-                    boundaryArg,
-                    extentArg,
-                    Val("area"),
-                    cboAreaUnits.SelectedItem as string ?? "Hectares",
-                    cboLinUnits.SelectedItem as string ?? "Meters",
-                    Val("edge"),
-                    Val("width"),
-                    Val("height"),
-                    Val("diameter"),
-                    Val("radius"),
-                    Val("circumference"),
-                    Val("spacing"),
-                    _txtOffset?.Text.Trim() ?? "50",
-                    txtOrient.Text.Trim(),
-                    cboEdgePolicy.SelectedItem as string
-                        ?? _edgePolicies[0],
-                    outFc);
+                    ToolValues(ready));
                 IGPResult result;
                 try
                 {

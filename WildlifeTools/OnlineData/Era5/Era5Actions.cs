@@ -174,11 +174,25 @@ namespace WildlifeTools.OnlineData.Era5
             return string.Join(" ", new[] { west, south, east, north }.Select(v => v.ToString("0.######", inv))) + " " + Wgs84Wkt;
         }
 
-        /// <summary>Runs the ERA5 Climate Data geoprocessing tool. The
-        /// argument order is the tool's parameter order. A run that only
-        /// reports is not put in the Geoprocessing History.</summary>
+        /// <summary>Runs the ERA5 Climate Data geoprocessing tool. A run that
+        /// only reports is not put in the Geoprocessing History.</summary>
         internal static async Task<IGPResult> RunToolAsync(Request r, Action<string, int> onMessage,
             Action<string, int> onProgress, CancellationToken ct)
+        {
+            IReadOnlyList<string> args = Geoprocessing.MakeValueArray(await ToolValuesAsync(r));
+            return await OnlineToolRunner.RunAsync(ToolName, args, onMessage, onProgress, ct, record: !r.PlanOnly);
+        }
+
+        /// <summary>The Python command of the run that RunToolAsync would
+        /// start for <paramref name="r"/>, for the Copy Python button.
+        /// Nothing is run and nothing is asked of Copernicus.</summary>
+        internal static async Task<string> PythonAsync(Request r) =>
+            OnlineToolRunner.Python(ToolName, await ToolValuesAsync(r));
+
+        /// <summary>What the tool is given for <paramref name="r"/>: one
+        /// value for each of its parameters, in the tool's parameter order.
+        /// The run and the Copy Python button both take them from here.</summary>
+        private static async Task<object[]> ToolValuesAsync(Request r)
         {
             CultureInfo inv = CultureInfo.InvariantCulture;
             object layerArg = "";
@@ -201,7 +215,8 @@ namespace WildlifeTools.OnlineData.Era5
             {
                 throw new InvalidOperationException("Choose a study area on the tab Where and when.");
             }
-            IReadOnlyList<string> args = Geoprocessing.MakeValueArray(
+            return new object[]
+            {
                 layerArg,
                 extentArg,
                 r.Dataset,
@@ -214,8 +229,8 @@ namespace WildlifeTools.OnlineData.Era5
                 r.PlanOnly ? "" : r.OutputPath ?? "",
                 r.MaxGb.ToString("0.###", inv),
                 r.MaxWaitMinutes.ToString(inv),
-                r.PlanOnly ? "true" : "false");
-            return await OnlineToolRunner.RunAsync(ToolName, args, onMessage, onProgress, ct, record: !r.PlanOnly);
+                r.PlanOnly ? "true" : "false",
+            };
         }
 
         /// <summary>The line of JSON in which the tool says what a run did

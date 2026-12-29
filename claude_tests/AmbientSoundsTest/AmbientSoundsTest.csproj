@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The Ambient Sounds window, without ArcGIS Pro. The plain source files of
+       the sounds are compiled in directly; the window itself is made from the
+       BUILT add-in DLL when there is one. EVERY PLAYER IS MUTED: nothing is
+       heard. See the top of Program.cs. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>disable</Nullable>
+    <RootNamespace>AmbientSoundsTest</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\WildlifeTools\Ambient\SoundPlan.cs" />
+    <Compile Include="..\..\WildlifeTools\Ambient\AmbientPlayer.cs" />
+    <Compile Include="..\..\WildlifeTools\Ambient\SoundFolder.cs" />
+    <Compile Include="..\..\WildlifeTools\Ambient\SoundSetup.cs" />
+    <Compile Include="..\..\WildlifeTools\Ambient\SetupPlayer.cs" />
+    <Compile Include="..\..\WildlifeTools\Ambient\SoundRow.cs" />
+  </ItemGroup>
+</Project>

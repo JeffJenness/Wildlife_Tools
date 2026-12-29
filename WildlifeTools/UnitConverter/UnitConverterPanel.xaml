@@ -291,6 +291,8 @@
           <WrapPanel Grid.Row="4" Margin="0,10,0,0">
             <Button x:Name="btnConvertField" Content="Convert Field" Padding="14,4" FontWeight="SemiBold" Click="OnConvertField" IsEnabled="False"
                     ToolTip="Run the Convert Field Units tool with these settings. The run is recorded in the geoprocessing History, so it can be repeated or copied as Python." />
+            <!-- copies the Python command of the run and runs nothing; greyed out whenever Convert Field is -->
+            <Button x:Name="btnCopyPython" Padding="6,0" MinWidth="34" Margin="4,0,0,0" />
             <Button x:Name="btnOpenTool" Content="Open as Geoprocessing Tool" Padding="12,4" Margin="8,0,0,0" Click="OnOpenTool"
                     ToolTip="Open the Convert Field Units tool in the Geoprocessing pane with these settings filled in, for ModelBuilder, batch runs or Python." />
           </WrapPanel>
