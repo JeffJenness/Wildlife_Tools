@@ -475,8 +475,9 @@
           <Grid.ColumnDefinitions>
             <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="Auto" />
-            <ColumnDefinition Width="170" />
+            <ColumnDefinition x:Name="colAll" Width="170" />
             <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="Auto" />
           </Grid.ColumnDefinitions>
@@ -489,17 +490,35 @@
               <TextBlock x:Name="playWord" Text="Play" FontSize="15" />
             </StackPanel>
           </Button>
-          <TextBlock Grid.Column="1" Style="{StaticResource Words}" Text="All sounds" Margin="22,0,6,0" />
+          <TextBlock x:Name="lblAll" Grid.Column="1" Style="{StaticResource Words}" Text="All sounds" Margin="22,0,6,0" />
           <Slider x:Name="slAll" Grid.Column="2" Style="{StaticResource ParchSlider}" Value="1" ValueChanged="OnAllVolume"
                   ToolTip="How loud all the sounds are together. Each sound also has a slider of its own in the list." />
           <Button x:Name="btnNone" Grid.Column="4" Style="{StaticResource LinkButton}" Content="Uncheck all" Margin="0,0,10,0" Click="OnNone"
                   ToolTip="Unchecks every sound in the list. What is set for each sound stays as it is." />
           <Button x:Name="btnExample" Grid.Column="5" Style="{StaticResource ParchButton}" Content="Example: Nature sounds of Ripples" Click="OnExample"
                   ToolTip="Sets the list to the arrangement that makes the Nature sounds of the Ripples tool: the lake at night over and over, the coyotes now and then with 5 to 10 minutes of silence, and each of the six birds now and then with a silence of 3 to 5 times its own length. The rain with thunder and any sounds of your own are unchecked. Change it from there as you like." />
+          <!-- The small window and back (Jeff Jenness, 28 December 2026: "an option to minimize that Ambient
+               Sounds window to something small so the user can leave it open and running but without it
+               dominating their screen"). The arrow points the way the window will go: up to roll it up,
+               down to let it down again. -->
+          <Button x:Name="btnSmall" Grid.Column="6" Style="{StaticResource LinkButton}" Margin="10,0,0,0" Click="OnSmall">
+            <StackPanel Orientation="Horizontal">
+              <Path x:Name="smallArrow" Data="M0,6.5 L4.5,0 L9,6.5 Z" Fill="{StaticResource LeafBrush}" VerticalAlignment="Center"
+                    Margin="0,1,6,0" RenderTransformOrigin="0.5,0.5" />
+              <TextBlock x:Name="smallWord" Text="Small window" />
+            </StackPanel>
+          </Button>
         </Grid>
 
+        <!-- The small window has these two lines in place of the list: what is playing, and what comes next. -->
+        <StackPanel x:Name="smallLines" DockPanel.Dock="Top" Margin="2,8,0,0" Visibility="Collapsed">
+          <TextBlock x:Name="txtHearing" Style="{StaticResource Words}" Height="20" TextTrimming="CharacterEllipsis" />
+          <TextBlock x:Name="txtNext" Style="{StaticResource Words}" Height="20" FontStyle="Italic" FontSize="13.5"
+                     TextTrimming="CharacterEllipsis" />
+        </StackPanel>
+
         <!-- Under the list: the folder, and a line that says what has happened. -->
-        <Grid DockPanel.Dock="Bottom" Margin="0,8,0,0">
+        <Grid x:Name="bottomBar" DockPanel.Dock="Bottom" Margin="0,8,0,0">
           <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
@@ -531,7 +550,7 @@
         </Grid>
 
         <!-- The list of the sound files. -->
-        <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource RuleBrush}" BorderThickness="1" CornerRadius="5"
+        <Border x:Name="listBox" Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource RuleBrush}" BorderThickness="1" CornerRadius="5"
                 Margin="0,9,0,0">
           <DockPanel>
             <Border x:Name="headRow" DockPanel.Dock="Top" BorderBrush="{StaticResource RuleBrush}" BorderThickness="0,0,0,1" Padding="10,5,6,4">

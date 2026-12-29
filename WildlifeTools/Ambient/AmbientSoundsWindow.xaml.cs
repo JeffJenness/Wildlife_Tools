@@ -22,8 +22,11 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Media;
 
 namespace WildlifeTools.Ambient
 {
@@ -45,7 +48,19 @@ namespace WildlifeTools.Ambient
     /// into the folder is there when the user comes back from it. What is
     /// chosen for each file is kept from one use to the next (SoundSetup).
     /// The window always opens silent, and the sounds stop when it is
-    /// closed; they go on while it is minimized.
+    /// closed. (The title bar that ArcGIS Pro gives a window of this kind
+    /// has no minimize button: the small window, below, is the way to keep
+    /// the sounds on with the window out of the way.)
+    ///
+    /// The small window (Jeff Jenness, 28 December 2026: "Let's add an
+    /// option to minimize that Ambient Sounds window to something small so
+    /// the user can leave it open and running but without it dominating
+    /// their screen."). "Small window" at the top right leaves Play, the
+    /// loudness of all the sounds and two lines that say what is playing
+    /// and what comes next; "Full window" brings the list back, at the size
+    /// and place it had. The window always OPENS full: it is made full
+    /// again before it closes, because ArcGIS Pro remembers the size and
+    /// place a window had when it closed.
     ///
     /// Nothing in the map or the project is read or changed.
     /// </summary>
@@ -88,6 +103,7 @@ namespace WildlifeTools.Ambient
             SoundFolder.PutOriginals(_setup.OriginalsPut);
             Relist();
             Say(null);
+            ArrangeFor(false);
 
             Activated += (_, __) => Relist();       // a file put into the folder meanwhile is listed
             scroll.ScrollChanged += (_, __) => AlignHead();
@@ -105,6 +121,12 @@ namespace WildlifeTools.Ambient
         internal string Note => txtNote.Text;
 
         internal void PressPlay() => OnPlay(this, null);
+
+        internal bool IsSmall => _small;
+
+        internal string SmallPlaying => txtHearing.Text;
+
+        internal string SmallNext => txtNext.Text;
 
         // ---- the list ---------------------------------------------------------
 
@@ -172,6 +194,7 @@ namespace WildlifeTools.Ambient
             btnPlay.ToolTip = running
                 ? "Stops every sound. A sound that is played over and over goes on from where it stopped when you press Play again."
                 : "Starts the sounds that are checked. One of the sounds that are heard now and then is heard at once, so that you know the sounds are on; the others begin after a wait.";
+            if (_small) ShowSmallLines();
         }
 
         /// <summary>The heading of the columns stays over the columns when
@@ -347,6 +370,208 @@ namespace WildlifeTools.Ambient
         private bool AskInBox(string question) =>
             ArcGIS.Desktop.Framework.Dialogs.MessageBox.Show(question, Caption, MessageBoxButton.YesNo, MessageBoxImage.Question)
             == MessageBoxResult.Yes;
+
+        // ---- the small window -------------------------------------------------
+
+        /// <summary>The width of the small window, in WPF units. Its height
+        /// is that of what is in it.</summary>
+        internal const double SmallWidth = 470.0;
+
+        private bool _small;
+        // the full window as it was when it was made small
+        private double _fullLeft = double.NaN, _fullTop = double.NaN, _fullWidth, _fullHeight;
+        private double _fullMinWidth, _fullMinHeight, _fullMaxHeight = double.PositiveInfinity;
+        private WindowState _fullState = WindowState.Normal;
+        // where the small window was put, and where the user moved it to (kept while the window is open)
+        private double _putLeft = double.NaN, _putTop = double.NaN, _smallLeft = double.NaN, _smallTop = double.NaN;
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hwnd, int how);
+
+        private void OnSmall(object sender, RoutedEventArgs e) => SetSmall(!_small, false);
+
+        /// <summary>Makes the window small, or full again. The sounds are
+        /// not touched. <paramref name="closing"/>: the window is on its
+        /// way out, and only its size and place are put back.</summary>
+        internal void SetSmall(bool small, bool closing)
+        {
+            if (small == _small || (_closed && !closing)) return;
+            try
+            {
+                if (small)
+                {
+                    // the full window's size and place, to come back to
+                    _fullState = WindowState;
+                    Rect was = WindowState == WindowState.Maximized ? RestoreBounds : Rect.Empty;
+                    if (WindowState == WindowState.Maximized) WindowState = WindowState.Normal;
+                    _fullLeft = was.IsEmpty ? Left : was.Left;
+                    _fullTop = was.IsEmpty ? Top : was.Top;
+                    _fullWidth = !was.IsEmpty ? was.Width : double.IsNaN(Width) ? ActualWidth : Width;
+                    _fullHeight = !was.IsEmpty ? was.Height : double.IsNaN(Height) ? ActualHeight : Height;
+                    _fullMinWidth = MinWidth;
+                    _fullMinHeight = MinHeight;
+                    _fullMaxHeight = MaxHeight;
+
+                    _small = true;
+                    Say(null);
+                    ArrangeFor(true);
+                    MinWidth = 0.0;
+                    MinHeight = 0.0;
+                    ResizeMode = ResizeMode.CanMinimize;        // one size: no border to drag, and the maximize box greyed out
+                    Width = SmallWidth;
+                    SizeToContent = SizeToContent.Height;
+                    if (!double.IsNaN(_fullLeft) && !double.IsNaN(_fullTop))
+                    {
+                        // Where the user last moved the small window to; the first time, the full window's top
+                        // right corner, so that "Full window" is under the pointer that pressed "Small window".
+                        Left = double.IsNaN(_smallLeft) ? _fullLeft + _fullWidth - SmallWidth : _smallLeft;
+                        Top = double.IsNaN(_smallTop) ? _fullTop : _smallTop;
+                    }
+                    WindowFit.Refit(this);
+                    _putLeft = Left;
+                    _putTop = Top;
+                }
+                else
+                {
+                    // a small window that the user has moved comes back to where it was moved to
+                    if (!closing && !double.IsNaN(Left) && !double.IsNaN(Top) && !double.IsNaN(_putLeft)
+                        && (Math.Abs(Left - _putLeft) > 1.0 || Math.Abs(Top - _putTop) > 1.0))
+                    {
+                        _smallLeft = Left;
+                        _smallTop = Top;
+                    }
+                    _small = false;
+                    SizeToContent = SizeToContent.Manual;
+                    ArrangeFor(false);
+                    ResizeMode = ResizeMode.CanResizeWithGrip;
+                    MaxHeight = _fullMaxHeight;
+                    MinWidth = _fullMinWidth;
+                    MinHeight = _fullMinHeight;
+                    Width = _fullWidth;
+                    Height = _fullHeight;
+                    if (!double.IsNaN(_fullLeft) && !double.IsNaN(_fullTop))
+                    {
+                        Left = _fullLeft;
+                        Top = _fullTop;
+                    }
+                    if (!closing)
+                    {
+                        if (_fullState == WindowState.Maximized) WindowState = WindowState.Maximized;
+                        WindowFit.Refit(this);
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                // the window as far as it got: every part of it still works
+            }
+            if (!closing) ShowStatus();
+        }
+
+        /// <summary>Which parts of the window show: all of it, or the small
+        /// window's few.</summary>
+        private void ArrangeFor(bool small)
+        {
+            Visibility full = small ? Visibility.Collapsed : Visibility.Visible;
+            listBox.Visibility = full;
+            bottomBar.Visibility = full;
+            btnNone.Visibility = full;
+            btnExample.Visibility = full;
+            smallLines.Visibility = small ? Visibility.Visible : Visibility.Collapsed;
+            colAll.Width = new GridLength(small ? 130.0 : 170.0);
+            lblAll.Margin = new Thickness(small ? 14.0 : 22.0, 0.0, 6.0, 0.0);
+            smallWord.Text = small ? "Full window" : "Small window";
+            smallArrow.RenderTransform = small ? new ScaleTransform(1.0, -1.0) : null;     // it points the way the window will go
+            btnSmall.ToolTip = small
+                ? "Shows the whole window again, with the list of the sounds, at the size and place it had."
+                : "Makes the window small: only Play, the loudness of all the sounds, and two lines that say what is playing and what comes next. The sounds go on as they are. Use it to leave the sounds on without the window in your way.";
+        }
+
+        /// <summary>The two lines of the small window: what is playing, and
+        /// which sound comes next and when.</summary>
+        private void ShowSmallLines()
+        {
+            var playing = new List<string>();
+            string nextTitle = null;
+            double nextIn = double.PositiveInfinity;
+            foreach (SoundRow row in _rows)
+            {
+                SetupPlayer.Status status = _player.StatusOf(row.FileName);
+                if (status.State == SetupPlayer.State.Playing)
+                {
+                    playing.Add(row.Title);
+                }
+                else if (status.State == SetupPlayer.State.Waiting && status.NextIn < nextIn)
+                {
+                    nextIn = status.NextIn;
+                    nextTitle = row.Title;
+                }
+            }
+            string first, second;
+            if (_player.Running || playing.Count > 0)
+            {
+                first = playing.Count > 0 ? "Playing: " + string.Join(", ", playing) : "Quiet for the moment.";
+                second = nextTitle == null ? "" : "Next: " + nextTitle + " in " + SoundRow.Clock(Math.Ceiling(nextIn));
+            }
+            else
+            {
+                int on = _rows.Count(r => r.On);
+                first = "The sounds are off.";
+                second = _rows.Count == 0 ? "There are no sound files in the folder."
+                    : on == 0 ? "No sound is checked. Open the full window to choose."
+                    : txtNote.Text != UsualNote ? txtNote.Text
+                    : Count(on, "sound is checked.", "sounds are checked.") + " Press Play to hear " + (on == 1 ? "it." : "them.");
+            }
+            if (txtHearing.Text != first)
+            {
+                txtHearing.Text = first;
+                txtHearing.ToolTip = first;
+            }
+            if (txtNext.Text != second)
+            {
+                txtNext.Text = second;
+                txtNext.ToolTip = second.Length > 0 ? second : null;
+            }
+        }
+
+        /// <summary>A small window is made full again before it closes.
+        /// ArcGIS Pro remembers the size and place a window had when it
+        /// closed and gives them back when it next opens, and the window
+        /// always opens full: the small window's size must not be what is
+        /// remembered. This runs before ArcGIS Pro's own part of the
+        /// closing. The window is taken off the screen first, so that it is
+        /// not seen to grow in the moment before it goes.</summary>
+        protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+        {
+            IntPtr hidden = IntPtr.Zero;
+            if (_small && !e.Cancel)
+            {
+                try
+                {
+                    IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                    if (hwnd != IntPtr.Zero && ShowWindow(hwnd, 0 /* hide */)) hidden = hwnd;
+                }
+                catch (Exception)
+                {
+                    // then it is seen to grow for a moment
+                }
+                SetSmall(false, true);
+            }
+            base.OnClosing(e);
+            if (e.Cancel && hidden != IntPtr.Zero)
+            {
+                // the closing was called off: the window is back, full
+                try
+                {
+                    ShowWindow(hidden, 8 /* show, not activated */);
+                    ShowStatus();
+                }
+                catch (Exception)
+                {
+                    // nothing more can be done for it
+                }
+            }
+        }
 
         // ---- kept, and the end ------------------------------------------------
 

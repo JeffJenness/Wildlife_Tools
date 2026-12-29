@@ -769,6 +769,51 @@ internal static class Program
             && ((System.Windows.Controls.TextBlock)window.FindName("playWord")).Text == "Stop",
             states);
 
+        // the small window
+        var parts = new[] { "listBox", "bottomBar", "btnNone", "btnExample", "smallLines" };
+        Func<string> shown = () => string.Join(" ", parts.Select(n => n + "=" + (((FrameworkElement)window.FindName(n)).Visibility == Visibility.Visible ? "shown" : "hidden")));
+        Func<string, string> word = n => ((System.Windows.Controls.TextBlock)window.FindName(n)).Text;
+        double fullW = window.Width, fullH = window.Height, fullMinW = window.MinWidth, fullMinH = window.MinHeight;
+        window.Left = 100;
+        window.Top = 50;
+        call(window, "SetSmall", new object[] { true, false });
+        Pump();
+        string smallShown = shown();
+        string line1 = (string)get(window, "SmallPlaying"), line2 = (string)get(window, "SmallNext");
+        bool smallForm = (bool)get(window, "IsSmall") && window.Width == 470.0 && window.SizeToContent == SizeToContent.Height
+            && window.ResizeMode == ResizeMode.CanMinimize && window.MinWidth == 0.0 && window.MinHeight == 0.0
+            && window.Left == 100 + fullW - 470.0 && window.Top == 50;
+        Shot(window, "window_small");
+        bool smallGoesOn = (bool)get(player, "Running") && allMuted() && word("playWord") == "Stop" && word("smallWord") == "Full window";
+        // Stop and Play from the small window
+        call(window, "PressPlay", new object[0]);
+        string off1 = (string)get(window, "SmallPlaying"), off2 = (string)get(window, "SmallNext");
+        bool stopped = !(bool)get(player, "Running");
+        Shot(window, "window_small_off");
+        call(window, "PressPlay", new object[0]);
+        Wait(10.0, () => ((string)get(window, "SmallPlaying")).StartsWith("Playing: ") && ((string)get(window, "SmallNext")).StartsWith("Next: "));
+        string on1 = (string)get(window, "SmallPlaying"), on2 = (string)get(window, "SmallNext");
+        bool mutedAfter = allMuted();
+        // the user moves the small window, then asks for the full one
+        window.Left = 900;
+        window.Top = 700;
+        call(window, "SetSmall", new object[] { false, false });
+        Pump();
+        string fullShown = shown();
+        bool fullForm = !(bool)get(window, "IsSmall") && window.Width == fullW && window.Height == fullH && window.MinWidth == fullMinW && window.MinHeight == fullMinH
+            && window.SizeToContent == SizeToContent.Manual && window.ResizeMode == ResizeMode.CanResizeWithGrip && window.Left == 100 && window.Top == 50
+            && word("smallWord") == "Small window" && double.IsPositiveInfinity(window.MaxHeight);
+        call(window, "SetSmall", new object[] { true, false });
+        bool smallAgain = window.Left == 900 && window.Top == 700;
+        call(window, "SetSmall", new object[] { false, false });
+        Check("Window: Small window leaves Play, the loudness of all the sounds and two lines that say what is playing and what comes next, at the full window's top right corner, and the sounds go on; Stop and Play work from it; Full window brings the list back at the size and place it had; a small window the user has moved comes back where it was moved to",
+            smallForm && smallShown == "listBox=hidden bottomBar=hidden btnNone=hidden btnExample=hidden smallLines=shown"
+            && line1.StartsWith("Playing: ") && line1.Contains("Lake at night") && System.Text.RegularExpressions.Regex.IsMatch(line2, @"^Next: .+ in \d+:\d\d$")
+            && smallGoesOn && stopped && off1 == "The sounds are off." && off2 == "8 sounds are checked. Press Play to hear them."
+            && on1.StartsWith("Playing: ") && on1.Contains("Lake at night") && on2.StartsWith("Next: ") && mutedAfter
+            && fullForm && fullShown == "listBox=shown bottomBar=shown btnNone=shown btnExample=shown smallLines=hidden" && smallAgain,
+            line1 + " | " + line2 + " | " + off1 + " " + off2 + " | " + on1 + " | " + on2 + " | small " + smallForm + " (" + smallShown + ") full " + fullForm + " (" + fullShown + ") again " + smallAgain);
+
         // a file of the user's own
         string own = Path.Combine(Fresh("window_elsewhere"), "Western_Meadowlark.wav");
         File.Copy(RepoFolder("WildlifeTools", "Sounds", "Splashes", "splash_03.wav"), own);
@@ -788,8 +833,15 @@ internal static class Program
             && addNote.StartsWith("1 file was added to the folder.") && addNote.Contains("readme.txt (not an MP3 or WAV file)") && askedOnce && stillPlaying,
             withOwn.Count + " rows; " + addNote);
 
+        // closed while it is small: made full first, so that the small size is not the one ArcGIS Pro remembers
+        call(window, "SetSmall", new object[] { true, false });
+        bool smallAtClose = (bool)get(window, "IsSmall") && window.Width == 470.0;
         // closed: kept, and silent
         window.Close();
+        Check("Window: closed while it is small, it is made full again first (ArcGIS Pro remembers the size a window had when it closed, and the window always opens full)",
+            smallAtClose && !(bool)get(window, "IsSmall") && window.Width == fullW && window.Height == fullH && window.MinWidth == fullMinW && window.MinHeight == fullMinH
+            && window.SizeToContent == SizeToContent.Manual && window.Left == 100 && window.Top == 50,
+            "small " + smallAtClose + "; after: " + window.Width + " by " + window.Height + ", least " + window.MinWidth + " by " + window.MinHeight + ", " + window.SizeToContent);
         // A window that was never shown may not say that it has closed: then the window's own answer to that is called.
         MethodInfo onClosed = windowType.GetMethod("OnClosed", BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly, null,
             new[] { typeof(object), typeof(EventArgs) }, null);
@@ -809,6 +861,11 @@ internal static class Program
         {
             var content = (FrameworkElement)window.Content;
             double w = double.IsNaN(window.Width) ? 1030 : window.Width - 16, h = double.IsNaN(window.Height) ? 560 : window.Height - 39;
+            if (window.SizeToContent == SizeToContent.Height)
+            {
+                content.Measure(new Size(w, double.PositiveInfinity));
+                h = Math.Ceiling(content.DesiredSize.Height);
+            }
             content.Measure(new Size(w, h));
             content.Arrange(new Rect(0, 0, w, h));
             content.UpdateLayout();
