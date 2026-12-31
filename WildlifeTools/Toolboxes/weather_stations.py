@@ -132,6 +132,12 @@ CATALOG_DAYS = 7.0                   # a kept station list older than this is ch
 CHECK_AFTER_HOURS = 20.0             # a kept data file younger than this is not checked again
 SAME_ID_KM = 5.0                     # NOAA's two lists must place one ID within this for its hours to continue its days
 DEFAULT_MAX_GB = 2.0
+# The window has no box for the largest download. It asks before it starts a run whose download may be more than
+# this, or whose pauses between requests alone take longer than this (Jeff, 29 December 2026: "If the estimated
+# download size exceeds 500MB (or 10 minutes, if you can estimate that), let's ask for a confirmation before
+# proceeding"). How long the files themselves take depends on the connection, which the tool cannot know.
+ASK_ABOVE_BYTES = 500 * 1000 * 1000
+ASK_ABOVE_SECONDS = 600.0
 # A row (day) of a GHCN-Daily file is about this long, plus this much for each element the station has: fitted to
 # 28 files of 2 to 58 elements, 114 to 371 bytes a row (15 December 2026).
 BYTES_PER_DAY = 110
@@ -1609,29 +1615,51 @@ class Plan(object):
         no kept file was counted, although NOAA gives every daily file a new date with each update, so that all of
         them are fetched again (Jeff's run of that day: 18 of 18)."""
         new_files = new_bytes = kept_files = kept_bytes = 0
+        for _owner, is_new, size in self._may_download(folder):
+            if is_new:
+                new_files += 1
+                new_bytes += size
+            else:
+                kept_files += 1
+                kept_bytes += size
+        return DownloadSizes(new_files, int(new_bytes), kept_files, int(kept_bytes))
+
+    def sizes_by_station(self, folder=None):
+        """{station ID: (files, bytes)}: what the run may download for each of its stations, counted as
+        ``download_sizes`` counts it. The hourly files of a daily station's own ID belong to that station. The
+        window adds up the stations the user left checked, so that it can ask before a large download."""
+        out = {}
+        for owner, _is_new, size in self._may_download(folder):
+            files, total = out.get(owner, (0, 0))
+            out[owner] = (files + 1, total + size)
+        return {k: (n, int(b)) for k, (n, b) in out.items()}
+
+    def _may_download(self, folder=None):
+        """(station ID, not in the folder yet, bytes) for every file the run may download: a file that is not
+        in the folder (its size estimated), or a kept file old enough to be compared with NOAA's copy (its size as
+        kept). A kept file checked a short time ago is not among them."""
         now = time.time()
         wanted = []
         for st in self.daily:
             a, b = st.years
             row = BYTES_PER_DAY + BYTES_PER_ELEMENT * len(st.elements)
-            wanted.append((daily_path(folder, st.id) if folder else None,
+            wanted.append((st.id, daily_path(folder, st.id) if folder else None,
                            (b - a + 1) * 365 * row if a is not None else 0))
         for st, years in self.hourly_years():
             for y in years:
-                wanted.append((hourly_path(folder, st.id, y) if folder else None,
+                wanted.append((st.id, hourly_path(folder, st.id, y) if folder else None,
                                BYTES_PER_RECORD * self._records(st, y)))
-        for path, size in wanted:
+        out = []
+        for owner, path, size in wanted:
             try:
                 kept = os.stat(path) if path else None
             except OSError:
                 kept = None
             if kept is None:
-                new_files += 1
-                new_bytes += size
+                out.append((owner, True, size))
             elif now - kept.st_mtime >= CHECK_AFTER_HOURS * 3600.0:
-                kept_files += 1
-                kept_bytes += kept.st_size
-        return DownloadSizes(new_files, int(new_bytes), kept_files, int(kept_bytes))
+                out.append((owner, False, kept.st_size))
+        return out
 
     def _records(self, st, year):
         counts = st.months.get(year)
@@ -1784,6 +1812,7 @@ def plan_listing(p, cat):
     each record the nearest other record within NEAR_KM (near_id, near_name, near_km), so that the user can
     uncheck one of two records of one place."""
     near = plan_neighbors(p)
+    sizes = p.sizes_by_station(cat.folder)
 
     def listed(st):
         r = st.as_dict()
@@ -1791,6 +1820,8 @@ def plan_listing(p, cat):
         r["near_id"] = other.id if other is not None else None
         r["near_name"] = other.name if other is not None else None
         r["near_km"] = round(km, 2) if other is not None else None
+        # what a run may download for this station (the window adds up the stations left checked)
+        r["download_files"], r["download_bytes"] = sizes.get(st.id, (0, 0))
         return r
     rows = []
     for d in p.daily:
@@ -1810,7 +1841,9 @@ def plan_listing(p, cat):
             "near_count": sum(1 for r in rows if r["near_id"]),
             "left_out": [dict(h.as_dict(), why=why) for h, why in p.left_out],
             "estimate_bytes": p.estimate_bytes(cat.folder),
-            "download_words": download_words(p.download_sizes(cat.folder))}
+            "download_words": download_words(p.download_sizes(cat.folder)),
+            # the window asks before a run that may download more, or whose pauses alone last longer
+            "ask_above_bytes": ASK_ABOVE_BYTES, "ask_above_seconds": ASK_ABOVE_SECONDS, "pause_seconds": PAUSE}
 
 
 # ---------------------------------------------------------------------------
@@ -2747,6 +2780,10 @@ class Used(object):
         # a GHCN-Daily station whose days go on in the hourly reports NOAA files under the same ID:
         self.hours_end = None            # the newest day of those reports
         self.hours_from = None           # the first of its days that was built from them
+        # days of its GHCN-Daily file, after the file's last core element, that a built day took the place of,
+        # and the elements those days held in the file (they are not in the output)
+        self.replaced_days = 0
+        self.replaced_codes = collections.Counter()
         self.hourly_km = None            # the distance between the places NOAA's two lists give for the ID
         self.prcp_end = None
         self.near_id = None              # the nearest other record of the run within NEAR_KM
@@ -3047,6 +3084,11 @@ def _collect(result, folder, service, say, progress, cancelled, version, downloa
                 daily_end = daily_day_end(last_day, offset_for(d.lon), before.prcp_obs)
             for r in _hours_days(service, folder, same.hourly, start, p.d1, result, clock, cancelled, same_id=same,
                                  daily_end=daily_end):
+                old = mine.get(r.day)
+                if old is not None:
+                    # a day after the file's last core element, on which the file still holds other elements
+                    u.replaced_days += 1
+                    u.replaced_codes.update(set(old.values) | set(old.failed))
                 mine[r.day] = r
                 if u.hours_from is None or r.day < u.hours_from:
                     u.hours_from = r.day
@@ -3179,6 +3221,44 @@ def seam_note(result, most=8):
                        "the hours shared; at the monthly time step this tool leaves such a day out of the "
                        "month's total when more than half of its 24 hours are shared.")
     return " ".join(out)
+
+
+def switch_note(result, most=20):
+    """Jeff, 29 December 2026: "Can the messages state the day on which the variable shifted from daily records to
+    built days for each variable?" A station goes over on ONE day for every variable (the first day built from
+    hourly reports, ``Used.hours_from``), so the run names that day for each station, and says which values of
+    the GHCN-Daily file the built days took the place of. None when no station goes over."""
+    used = sorted((u for u in result.used.values() if u.hours_from is not None and u.station.kind == KIND_DAILY),
+                  key=lambda u: u.station.id)
+    if not used:
+        return None
+
+    def some(items):
+        return "; ".join(items[:most]) + (" ..." if len(items) > most else "")
+
+    one = len(used) == 1
+    out = ["At {} station{} the GHCN-Daily record stops before the last date of the run, and the later days were "
+           "built from the hourly reports NOAA files under the same ID. A station goes over on one day for every "
+           "variable at once. The first built day: {}. The Hours_From field of the station feature class holds "
+           "{}.".format(n0(len(used)), "" if one else "s",
+                        some(["{} {}".format(u.station.id, u.hours_from.isoformat()) for u in used]),
+                        "it" if one else "it for every station")]
+    lost = [u for u in used if getattr(u, "replaced_days", 0)]
+    if lost:
+        out.append("A GHCN-Daily record counts as stopped after the last day on which it holds a core element ({}). "
+                   "At {} of these stations the file goes on after that day with other elements only, and a built "
+                   "day takes the place of the whole day, so those values are NOT in the output: {}.".format(
+                       ", ".join(_CORE), n0(len(lost)),
+                       some(["{} ({} day{}: {})".format(
+                           u.station.id, n0(u.replaced_days), "" if u.replaced_days == 1 else "s",
+                           ", ".join("{} {}".format(c, n0(n)) for c, n in sorted(u.replaced_codes.items())))
+                           for u in lost])))
+    return " ".join(out)
+
+
+def switch_lost(result):
+    """True when built days took the place of days that the GHCN-Daily file still held values for."""
+    return any(getattr(u, "replaced_days", 0) for u in result.used.values())
 
 
 def not_totals_note(result):
@@ -3649,6 +3729,9 @@ def report_lines(result):
     note = precipitation_note(result)
     if note:
         out.append((note, False))
+    note = switch_note(result)
+    if note:
+        out.append((note, switch_lost(result)))
     note = seam_note(result)
     if note:
         out.append((note, any(x[2] == SEAM_TOTAL for x in result.seams)))

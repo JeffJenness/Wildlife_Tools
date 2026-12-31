@@ -75,6 +75,7 @@ _HELP_PAGES = {
     "FindRasterExtremeValues": "topographic-analysis/find-raster-extreme-values.html",
     "FractalDimension": "topographic-analysis/fractal-dimension.html",
     "GeneralRasterClassification": "topographic-analysis/general-raster-classification.html",
+    "GriddedWindData": "data-tools/gridded-wind-data.html",
     "HabitatPatches": "corridor-designer-tools/create-habitat-patches.html",
     "HabitatSuitabilityModel": "corridor-designer-tools/create-habitat-suitability-model.html",
     "IdentifyTerminiPolygons": "corridor-designer-tools/identify-termini-polygons.html",
@@ -256,6 +257,7 @@ import era5_climate  # noqa: E402
 import era5_summary  # noqa: E402
 import weather_stations  # noqa: E402
 import weather_station_summary  # noqa: E402
+import gridded_wind  # noqa: E402
 import tool_metadata  # noqa: E402
 import error_report   # noqa: E402
 
@@ -870,6 +872,129 @@ def _check_output_places(cls):
     return cls
 
 
+# ---------------------------------------------------------------------------
+# A parameter for Python scripts: skip the "Large Raster" question
+# ---------------------------------------------------------------------------
+# A raster of more than 2,000,000,000 cells brings a Yes/No question before
+# the work begins (hillshade._confirm_large). In a script the question
+# appears too, and a script left to run on its own would wait at it until
+# someone answered. Jeff, 30 December 2026: a last, optional parameter that
+# declares whether the warning is skipped, "so that large rasters could run
+# unattended ... It could only be set in a Python script." So the parameter
+# is never enabled, which in ArcGIS Pro's Geoprocessing pane means it is
+# not shown at all, and a script gives it by name:
+#     arcpy.jenness.TRI(..., skip_large_raster_warning=True)
+# Measured outside Pro (30 December 2026): a parameter that is never enabled
+# still takes a value given by name, and an older script that does not give
+# it runs as before, with False.
+_SKIP_LARGE = "skip_large_raster_warning"
+
+# The tools that can ask the question: each opens a raster through
+# hillshade._open_source, raster_strips.Source or tpi_tools._Source with the
+# size check on, or calls hillshade.check_window_size / check_extent_window.
+# claude_tests/skip_large_raster_test.py traces the code and fails when this
+# list and the code disagree, so a new tool that can ask is not left out.
+_LARGE_RASTER_TOOLS = (
+    "EnhancedHillshade", "MDOWHillshade", "MultiSunHillshade",
+    "BlurredHillshade", "SurfaceAreaRatio", "VRM", "ArcChordRatio", "TRI",
+    "AspectFocalStatistics", "AspectTransformation",
+    "ExtractAspectValuesToPoints", "AspectZonalStatisticsAsTable",
+    "SlopeZonalStatisticsAsTable", "ExtractSlopeValuesToPoints",
+    "FractalDimension", "TopographicWetnessIndex", "SimpleTPI",
+    "SlopePositionClassification", "LandformClassification",
+    "GeneralRasterClassification", "LSRIOnDEM", "DiversityIndices",
+    "LandFacetDensity", "IdentifyTerminiPolygons", "LeastCostCorridor",
+    "FindRasterExtremeValues", "InvertRaster", "HabitatSuitabilityModel",
+    "CombineHabitatFactors", "NormalizeExistingHSM",
+    "ReclassifyFeaturesInHSM", "CriticalHabitatFeature", "HabitatPatches",
+    "CumulativeSurface",
+)
+
+
+def _skip_large_parameter():
+    """The parameter itself: a check box that no dialog shows."""
+    p = arcpy.Parameter(
+        displayName="Skip the large raster warning (Python scripts only)",
+        name=_SKIP_LARGE, datatype="GPBoolean",
+        parameterType="Optional", direction="Input")
+    p.value = False
+    p.enabled = False
+    return p
+
+
+def _script_can_skip_large_raster(cls):
+    """Marks a tool: it takes skip_large_raster_warning as its LAST
+    parameter, and a run that is given True is not asked the Large Raster
+    question.
+
+    The tool's own functions are handed the parameters they have always
+    been handed, without the new one, so nothing in a tool changes. The
+    mark that hillshade._confirm_large reads is set for the length of the
+    run and put back when the run ends, however it ends, so one run never
+    answers for the next."""
+    if cls.__dict__.get("skips_large_question"):
+        return cls
+    import functools as _functools
+    own_info = cls.getParameterInfo
+    own_update = getattr(cls, "updateParameters", None)
+    own_messages = getattr(cls, "updateMessages", None)
+    own_execute = cls.execute
+    own_post = getattr(cls, "postExecute", None)
+
+    def split(parameters):
+        """(the tool's own parameters, the new one or None)"""
+        parameters = list(parameters or [])
+        if parameters and getattr(parameters[-1], "name", None) == _SKIP_LARGE:
+            return parameters[:-1], parameters[-1]
+        return parameters, None
+
+    def getParameterInfo(self):
+        params = list(own_info(self) or [])
+        params.append(_skip_large_parameter())
+        return params
+
+    def updateParameters(self, parameters):
+        own, skip = split(parameters)
+        got = own_update(self, own) if own_update else None
+        if skip is not None:
+            skip.enabled = False             # never shown in the dialog
+        return got
+
+    def updateMessages(self, parameters):
+        own, _skip = split(parameters)
+        return own_messages(self, own) if own_messages else None
+
+    def execute(self, parameters, messages):
+        own, skip = split(parameters)
+        if skip is None:
+            return own_execute(self, own, messages)
+        try:
+            wanted = str(skip.valueAsText or "").strip().lower() == "true"
+        except Exception:
+            wanted = False
+        before = hillshade.skip_large_question(wanted)
+        try:
+            return own_execute(self, own, messages)
+        finally:
+            # hillshade is read again here: a tool may have reloaded it
+            hillshade.skip_large_question(before)
+
+    def postExecute(self, parameters):
+        own, _skip = split(parameters)
+        return own_post(self, own)
+
+    cls.getParameterInfo = _functools.wraps(own_info)(getParameterInfo)
+    cls.updateParameters = (_functools.wraps(own_update)(updateParameters)
+                            if own_update else updateParameters)
+    cls.updateMessages = (_functools.wraps(own_messages)(updateMessages)
+                          if own_messages else updateMessages)
+    cls.execute = _functools.wraps(own_execute)(execute)
+    if own_post is not None:
+        cls.postExecute = _functools.wraps(own_post)(postExecute)
+    cls.skips_large_question = True
+    return cls
+
+
 def _add_missing_tables_to_map(parameters, names):
     """For a tool's postExecute: puts further table outputs in the active
     map. Pro's GP pane adds only the FIRST output table of a run to the map
@@ -1293,7 +1418,8 @@ class Toolbox(object):
                       LoadBurnSeverityBundle, PRISMClimateData,
                       SummarizePRISMData, NAIPImagery,
                       ERA5ClimateData, SummarizeERA5Data,
-                      WeatherStationData, SummarizeWeatherStationData]
+                      WeatherStationData, SummarizeWeatherStationData,
+                      GriddedWindData]
         # every tool refuses an output named as another dataset in its folder
         for _tool in self.tools:
             _guard_output_names(_tool)
@@ -20243,6 +20369,40 @@ def _own_netcdf_layers(path, names=None):
     return list(_OWN_NETCDF_LAYERS.get(key, []))
 
 
+def _netcdf_layers_group(params, items, name, messages, file_name, prefix):
+    """In ArcGIS Pro, the layers of a run of more than two go to the map as
+    ONE group layer named by the source and the dates, its top layer open
+    so that the legend shows and the others closed (Jeff, 30 December
+    2026, of Gridded Wind Data; "Yes, change PRISM Climate Data and ERA5
+    Climate Data the same way."). This makes the group's layer file
+    (prism_climate.layers_as_group), gives it to the derived output
+    out_group, which ArcGIS adds to the map in one step, and says so.
+
+    ``items``: the layers from the top down, each (netCDF file, variable,
+    layer name). Returns what layers_as_group gives, or None where the
+    layers are to be made singly, as before: outside ArcGIS Pro, with two
+    layers or fewer, and whenever anything goes wrong on the way."""
+    try:
+        if not prism_climate.in_pro():
+            return None
+        group = prism_climate.layers_as_group(
+            items, name, file_name=file_name, prefix=prefix)
+        if not group:
+            return None
+        params["out_group"].value = group["file"]
+    except Exception:
+        return None
+    try:
+        messages.addMessage(
+            "For the map: one group layer, {}, with the run's {} layers. {} "
+            "is at the top with its legend open; the layers below it are "
+            "closed.".format(group["name"], len(group["layers"]),
+                             group["layers"][0]))
+    except Exception:
+        pass
+    return group
+
+
 def _output_file_messages(outp, check):
     """The messages of an "Output netCDF file" box (PRISM Climate Data and
     ERA5 Climate Data).
@@ -20426,9 +20586,17 @@ class PRISMClimateData(object):
         layers = arcpy.Parameter(
             displayName="Layers", name="out_layers", datatype="GPRasterLayer",
             parameterType="Derived", direction="Output", multiValue=True)
+        # In ArcGIS Pro, more than two layers of a run go to the map as ONE
+        # group layer (Jeff, 30 December 2026): this is its layer file,
+        # and out_layers is then left empty. See _netcdf_layers_group.
+        group = arcpy.Parameter(
+            displayName="Group layer", name="out_group",
+            datatype="GPGroupLayer", parameterType="Derived",
+            direction="Output")
         return [study_area, extent, variables, time_step, year_from, year_to,
                 date_from, date_to, months, resolution, dataset, out_nc,
-                folder, margin, keep, max_gb, out_file, written, layers]
+                folder, margin, keep, max_gb, out_file, written, layers,
+                group]
 
     def isLicensed(self):
         return True
@@ -20706,15 +20874,29 @@ class PRISMClimateData(object):
             # file, which holds every time step, not only the first.
             names = []
             stem = os.path.splitext(os.path.basename(out["path"]))[0]
-            for code in out.get("variables") or []:
-                try:
-                    name = "{}_{}".format(stem, code)
-                    arcpy.md.MakeMultidimensionalRasterLayer(
-                        out["path"], name, [code])
-                    names.append(name)
-                except Exception:
-                    pass
-            _own_netcdf_layers(out["path"], names)
+            codes = list(out.get("variables") or [])
+            # In ArcGIS Pro, more than two layers go to the map as ONE
+            # group layer, in the order of the tool's list of variables.
+            group = _netcdf_layers_group(
+                P, [(out["path"], code, "{}_{}".format(stem, code))
+                    for code in codes],
+                C.group_name(C.GROUP_SOURCE, out.get("first"),
+                             out.get("last")),
+                messages, C.GROUP_FILE, "prism_layers_")
+            if group:
+                # the group's layers will be the map's own; the layers
+                # of this session that they were saved from are gone
+                _own_netcdf_layers(out["path"], [])
+            else:
+                for code in codes:
+                    try:
+                        name = "{}_{}".format(stem, code)
+                        arcpy.md.MakeMultidimensionalRasterLayer(
+                            out["path"], name, [code])
+                        names.append(name)
+                    except Exception:
+                        pass
+                _own_netcdf_layers(out["path"], names)
             if names:
                 try:
                     P["out_layers"].values = names
@@ -21951,9 +22133,16 @@ class ERA5ClimateData(object):
             displayName="The ocean waves' netCDF file",
             name="out_waves_netcdf", datatype="DEFile",
             parameterType="Derived", direction="Output")
+        # In ArcGIS Pro, more than two layers of a run go to the map as ONE
+        # group layer (Jeff, 30 December 2026): this is its layer file,
+        # and out_layers is then left empty. See _netcdf_layers_group.
+        group = arcpy.Parameter(
+            displayName="Group layer", name="out_group",
+            datatype="GPGroupLayer", parameterType="Derived",
+            direction="Output")
         return [study_area, extent, dataset, variables, time_step, date_from,
                 date_to, offset, units, out_nc, max_gb, max_wait, plan_only,
-                out_file, written, summary, layers, waves]
+                out_file, written, summary, layers, waves, group]
 
     def isLicensed(self):
         return True
@@ -22245,25 +22434,47 @@ class ERA5ClimateData(object):
             # Jeff, 5 December 2026: a layer for EVERY variable that
             # was asked for, however many (a cap of 12 was taken out).
             names, left = [], []
-            for f in files:
-                stem = os.path.splitext(os.path.basename(f["path"]))[0]
-                mine = []
-                for code in f.get("variables") or []:
-                    try:
-                        name = "{}_{}".format(stem, code)
-                        arcpy.md.MakeMultidimensionalRasterLayer(
-                            f["path"], name, [code])
-                        mine.append(name)
-                    except Exception:
-                        left.append(code)
-                names += mine
-                _own_netcdf_layers(f["path"], mine)
+            # In ArcGIS Pro, more than two layers go to the map as ONE
+            # group layer, in the order of the tool's list of variables
+            # (the ocean waves' file, where there is one, after the
+            # first file).
+            group = _netcdf_layers_group(
+                P, [(f["path"], code, "{}_{}".format(
+                    os.path.splitext(os.path.basename(f["path"]))[0], code))
+                    for f in files for code in f.get("variables") or []],
+                prism_climate.group_name(
+                    out.get("dataset") or C.SET_ERA5, out.get("first"),
+                    out.get("last")),
+                messages, "ERA5_layers.lyrx", "era5_layers_")
+            if group:
+                group_names = list(group["layers"])
+                left = [code for _path, code, _name in group["left"]]
+                # the group's layers will be the map's own; the layers
+                # of this session that they were saved from are gone
+                for f in files:
+                    _own_netcdf_layers(f["path"], [])
+            else:
+                group_names = []
+                for f in files:
+                    stem = os.path.splitext(os.path.basename(f["path"]))[0]
+                    mine = []
+                    for code in f.get("variables") or []:
+                        try:
+                            name = "{}_{}".format(stem, code)
+                            arcpy.md.MakeMultidimensionalRasterLayer(
+                                f["path"], name, [code])
+                            mine.append(name)
+                        except Exception:
+                            left.append(code)
+                    names += mine
+                    _own_netcdf_layers(f["path"], mine)
             if left:
                 messages.addMessage(
                     "A layer could not be made for {} of the {} variables "
                     "({}). Their values are in the {} all the same: add "
                     "them to a map with Add Multidimensional Raster Layer."
-                    .format(len(left), len(left) + len(names),
+                    .format(len(left),
+                            len(left) + len(names) + len(group_names),
                             ", ".join(left),
                             "file" if len(files) == 1 else "files"))
             if names:
@@ -23962,6 +24173,484 @@ class SummarizeWeatherStationData(object):
             pass
         return
 
+
+class GriddedWindData(object):
+    """Gridded Wind Data -- the wind at 10 m above the surface for a study
+    area, from one of six free sources that need no account (NASA POWER,
+    gridMET, NOAA's Blended Sea Winds, and the winds that the satellites
+    ASCAT Metop-C, ASCAT Metop-A and QuikSCAT measured over the oceans), as
+    one netCDF file with a time dimension. See ``gridded_wind.run``.
+
+    The ribbon's button opens the add-in's own Gridded Wind Data window,
+    which shows what each source is and runs THIS tool."""
+
+    _MONTHS = ("January", "February", "March", "April", "May", "June",
+               "July", "August", "September", "October", "November",
+               "December")
+
+    def __init__(self):
+        self.label = "Gridded Wind Data"
+        self.description = (
+            "Gets the wind at 10 m above the surface for a study area from "
+            "one of six free sources, and writes it to one netCDF file with "
+            "a time dimension, by the day or by the month (and, for the "
+            "three satellites, by NOAA's 3-day composites). The sources: "
+            "NASA POWER (the whole globe, from 1981; a reanalysis), gridMET "
+            "(the conterminous United States, from 1979), NOAA's Blended "
+            "Sea Winds (the oceans, from 1987), and the wind that three "
+            "satellites measured over the oceans: ASCAT Metop-C (2021 to "
+            "now), ASCAT Metop-A (2009 to 2021, historic) and QuikSCAT "
+            "(1999 to 2009, historic). Every file holds the eastward and "
+            "the northward wind, the wind speed and the wind direction of "
+            "every time step, on the source's own cells, which are never "
+            "resampled. The direction is always the direction the wind "
+            "comes FROM, in degrees clockwise from true north, and it is "
+            "always worked out from the eastward and northward wind. A "
+            "steadiness of the wind is written where the source gives both "
+            "a mean speed and a mean vector. gridMET gives a speed and a "
+            "direction for each day and no components, so its eastward and "
+            "northward wind are worked out from those two, and the file "
+            "says so. No account and no key are needed. The tool says how "
+            "many requests a run takes before it makes them, and stops at "
+            "a limit: gridMET's and NOAA's servers are asked one request "
+            "at a time, and NASA POWER is read from its own data store, "
+            "four objects at a time. Works at every license level.")
+        self.category = "Data Tools"
+        self.canRunInBackground = False
+
+    @classmethod
+    def _long_date(cls, d):
+        return "{} {} {}".format(d.day, cls._MONTHS[d.month - 1], d.year)
+
+    def getParameterInfo(self):
+        C = gridded_wind
+        study_area = arcpy.Parameter(
+            displayName="Study area features (points, polylines or polygons; "
+                        "selection honored)",
+            name="study_area", datatype=["GPFeatureLayer", "DEFeatureClass"],
+            parameterType="Optional", direction="Input")
+        extent = arcpy.Parameter(
+            displayName="Or a rectangle as the study area",
+            name="extent", datatype="GPExtent", parameterType="Optional",
+            direction="Input")
+        source = arcpy.Parameter(
+            displayName="Source of the wind", name="source",
+            datatype="GPString", parameterType="Required", direction="Input")
+        source.filter.type = "ValueList"
+        source.filter.list = list(C.LABELS)
+        source.value = C.DEFAULT_SOURCE
+        time_step = arcpy.Parameter(
+            displayName="Time step", name="time_step", datatype="GPString",
+            parameterType="Required", direction="Input")
+        time_step.filter.type = "ValueList"
+        time_step.filter.list = list(C.source_from(C.DEFAULT_SOURCE).steps)
+        time_step.value = C.STEP_DAILY
+        date_from = arcpy.Parameter(
+            displayName="First day", name="date_from", datatype="GPDate",
+            parameterType="Optional", direction="Input")
+        date_to = arcpy.Parameter(
+            displayName="Last day", name="date_to", datatype="GPDate",
+            parameterType="Optional", direction="Input")
+        # An INPUT, though it names the file to write: ArcGIS deletes the
+        # dataset an OUTPUT parameter names before the tool's code runs,
+        # so a run that then failed or was cancelled would have destroyed
+        # the earlier run's file. The tool replaces the file itself, and
+        # only when the new one is whole (see _output_file_messages, and
+        # ERA5 Climate Data, whose box this is). The file written is the
+        # derived output out_file.
+        out_nc = arcpy.Parameter(
+            displayName="Output netCDF file", name="out_netcdf",
+            datatype="DEFile", parameterType="Optional", direction="Input")
+        try:
+            out_nc.filter.list = ["nc"]
+        except Exception:
+            pass
+        max_gb = arcpy.Parameter(
+            displayName="Largest output file allowed (GB, before "
+                        "compression)",
+            name="max_output_gb", datatype="GPDouble",
+            parameterType="Optional", direction="Input")
+        max_gb.value = C.DEFAULT_MAX_GB
+        max_requests = arcpy.Parameter(
+            displayName="Most requests to the provider's server in one run",
+            name="max_requests", datatype="GPLong",
+            parameterType="Optional", direction="Input")
+        # No value here: the limit is the SOURCE's own (120 of gridMET's
+        # and NOAA's servers, 2,500 of NASA POWER's store; Jeff, 30
+        # December 2026), which updateParameters puts in the box and
+        # execute reads an empty box as.
+        plan_only = arcpy.Parameter(
+            displayName="Only report what would be asked of the provider "
+                        "(nothing is downloaded)",
+            name="plan_only", datatype="GPBoolean",
+            parameterType="Optional", direction="Input")
+        plan_only.value = False
+        for p in (max_gb, max_requests, plan_only):
+            p.category = "Limits, and a look before the run"
+        # the first of the outputs, so that result.getOutput(0) is the
+        # netCDF file
+        out_file = arcpy.Parameter(
+            displayName="The netCDF file written", name="out_file",
+            datatype="DEFile", parameterType="Derived", direction="Output")
+        written = arcpy.Parameter(
+            displayName="Time steps written", name="time_steps_written",
+            datatype="GPLong", parameterType="Derived", direction="Output")
+        summary = arcpy.Parameter(
+            displayName="Run summary", name="run_summary",
+            datatype="GPString", parameterType="Derived", direction="Output")
+        layers = arcpy.Parameter(
+            displayName="Layers", name="out_layers", datatype="GPRasterLayer",
+            parameterType="Derived", direction="Output", multiValue=True)
+        # In ArcGIS Pro, more than two layers of a run go to the map as ONE
+        # group layer (Jeff, 30 December 2026): this is its layer file,
+        # and out_layers is then left empty. See gridded_wind
+        # .layers_as_group.
+        group = arcpy.Parameter(
+            displayName="Group layer", name="out_group",
+            datatype="GPGroupLayer", parameterType="Derived",
+            direction="Output")
+        return [study_area, extent, source, time_step, date_from, date_to,
+                out_nc, max_gb, max_requests, plan_only,
+                out_file, written, summary, layers, group]
+
+    def isLicensed(self):
+        return True
+
+    @staticmethod
+    def _source(P):
+        """The source that is chosen, or None when the box holds something
+        that is not one."""
+        C = gridded_wind
+        try:
+            return C.source_from(P["source"].valueAsText)
+        except C.WindError:
+            return None
+
+    def updateParameters(self, parameters):
+        C = gridded_wind
+        P = {p.name: p for p in parameters}
+        # The time steps of the source that is chosen. The 3-day step is
+        # NOAA's own composite of a satellite's passes, so only the three
+        # satellites have it. A time step that was GIVEN is never changed
+        # here: one the source does not have is an error in its box, with
+        # the reason (updateMessages).
+        src = self._source(P)
+        P["time_step"].filter.list = list(
+            src.steps if src is not None else C.TIME_STEPS)
+        # The limit on the requests is the source's own until a number
+        # is GIVEN, and a given number is never changed here. A box
+        # that is emptied gets the source's number again.
+        most = P["max_requests"]
+        if not most.altered:
+            most.value = (src or C.source_from(
+                C.DEFAULT_SOURCE)).max_requests
+        plan = bool(P["plan_only"].value)
+        outp = P["out_netcdf"]
+        outp.enabled = not plan
+        if plan:
+            # a look writes no file, and a hidden parameter keeps its
+            # value: so it is emptied, always.
+            if outp.valueAsText:
+                outp.value = None
+        elif not outp.altered and not outp.valueAsText:
+            try:
+                where = _file_output_folder()
+                if where:
+                    name, i = "Gridded_wind.nc", 2
+                    while os.path.exists(os.path.join(where, name)):
+                        name = "Gridded_wind_{}.nc".format(i)
+                        i += 1
+                    outp.value = os.path.join(where, name)
+            except Exception:
+                pass
+        return
+
+    def updateMessages(self, parameters):
+        C = gridded_wind
+        P = {p.name: p for p in parameters}
+        import datetime as _dt
+        today = _dt.date.today()
+        if P["study_area"].valueAsText and P["extent"].valueAsText:
+            P["extent"].setErrorMessage(
+                "Give a study area layer or a rectangle, not both.")
+        elif not P["study_area"].valueAsText and not P["extent"].valueAsText:
+            P["study_area"].setErrorMessage(
+                "Give a study area: a layer of points, polylines or polygons, or "
+                "a rectangle. The tool asks for the cells of the source "
+                "that hold it, and one more cell all round.")
+        src = self._source(P)
+        if src is None and P["source"].valueAsText:
+            P["source"].setErrorMessage(
+                "Choose one of the sources of the list.")
+        step = P["time_step"].valueAsText or C.STEP_DAILY
+        if src is not None and step in C.TIME_STEPS and src.reason(step):
+            # (in place of ArcGIS's own "not a member of" message)
+            P["time_step"].setErrorMessage(src.reason(step))
+        d0 = d1 = None
+        try:
+            if P["date_from"].value is not None:
+                d0 = C.as_date(P["date_from"].value)
+        except C.WindError:
+            d0 = None
+        try:
+            if P["date_to"].value is not None:
+                d1 = C.as_date(P["date_to"].value)
+        except C.WindError:
+            d1 = None
+        monthly = step == C.STEP_MONTHLY
+        if d0 is None:
+            P["date_from"].setErrorMessage(
+                "Give the first day{}.{}".format(
+                    " (with the monthly time step, any day of the first "
+                    "month)" if monthly else "",
+                    "" if src is None else " {} begins on {}.".format(
+                        src.name, self._long_date(src.first))))
+        if d1 is None:
+            P["date_to"].setErrorMessage(
+                "Give the last day{}.{}".format(
+                    " (with the monthly time step, any day of the last "
+                    "month)" if monthly else "",
+                    "" if src is None or src.last is None
+                    else " {} ends on {}.".format(
+                        src.name, self._long_date(src.last))))
+        if d0 is not None and d1 is not None:
+            if d0 > d1:
+                P["date_to"].setErrorMessage(
+                    "The first day is later than the last day.")
+            elif d1 > today:
+                P["date_to"].setErrorMessage("The last day is after today.")
+            elif src is not None:
+                begins = src.first.replace(day=1) if monthly else src.first
+                ends = src.last
+                if ends is not None and monthly:
+                    ends = C._month_after(ends) - _dt.timedelta(days=1)
+                if d0 < begins:
+                    P["date_from"].setErrorMessage(
+                        "{} begins on {}: give a first day no earlier than "
+                        "that.".format(src.name, self._long_date(src.first)))
+                elif ends is not None and d1 > ends:
+                    P["date_to"].setErrorMessage(
+                        "{} ends on {}: give a last day no later than that. "
+                        "It is a historic source, and no newer values will "
+                        "come.".format(src.name, self._long_date(src.last)))
+                elif step == C.STEP_3DAY and (d1 - d0).days < 2:
+                    P["date_to"].setErrorMessage(
+                        "A 3-day time step is three whole days, counted "
+                        "from the first day: give at least three days.")
+                elif src.last is None:
+                    self._newest_warning(P["date_to"], src, step, d1, today)
+        outp = P["out_netcdf"]
+        if not bool(P["plan_only"].value):
+            if not outp.valueAsText:
+                outp.setErrorMessage(
+                    "Give the netCDF file to write: a name that ends in .nc, "
+                    "in a folder.")
+            else:
+                # an existing file is replaced only when the new one is
+                # whole; the box says so, and says what holds the file
+                # open (the same box as ERA5 Climate Data's)
+                _output_file_messages(outp, C.P.check_output)
+        g = P["max_output_gb"].value
+        if g is not None and float(g) <= 0:
+            P["max_output_gb"].setErrorMessage(
+                "Give a number of gigabytes greater than zero.")
+        r = P["max_requests"].value
+        if r is not None and not 1 <= int(r) <= C.MOST_REQUESTS:
+            P["max_requests"].setErrorMessage(
+                "Give a number of requests from 1 to {:,}. {}".format(
+                    C.MOST_REQUESTS, C.MOST_WORDS))
+        return
+
+    @staticmethod
+    def _newest_warning(param, src, step, last, today):
+        """A warning on the last day when it is among the newest days,
+        which a source may not hold yet. What then happens differs by
+        source, and the warning says which."""
+        import datetime as _dt
+        C = gridded_wind
+        if step == C.STEP_MONTHLY:
+            newest = (last.year, last.month) >= (today.year, today.month)
+            if src.key == "blended":
+                # (its science-quality series ends about a month back)
+                before = today.replace(day=1) - _dt.timedelta(days=1)
+                newest = (last.year, last.month) >= (before.year,
+                                                     before.month)
+        else:
+            newest = last >= today - _dt.timedelta(
+                days=45 if src.key == "blended" else 7)
+        if not newest:
+            return
+        if src.family == "erddap":
+            param.setWarningMessage(
+                "{} may not hold the newest of these dates yet ({}). The "
+                "run first asks NOAA's server which dates the dataset holds "
+                "today; if these dates go past them, it stops there, says "
+                "the dates there are, and writes nothing.".format(
+                    src.name, src.period))
+        else:
+            param.setWarningMessage(
+                "{} may not hold the newest of these dates yet ({}). Time "
+                "steps it does not hold yet are written without values, and "
+                "the run says which.".format(src.name, src.period))
+
+    @staticmethod
+    def _summary(out):
+        """What a run did, or would do, as a line of JSON for the add-in's
+        window (the derived parameter run_summary)."""
+        import json as _json
+        keep = ("source", "source_name", "source_key", "time_step", "cols",
+                "rows", "periods", "first", "last", "requests",
+                "requests_planned", "variables", "path", "bytes",
+                "bytes_before_compression", "downloaded_bytes", "waited",
+                "expected_seconds", "west", "east", "south", "north",
+                # how the requests go, in the engine's own words: of NASA
+                # POWER's data store "at the most", and what is downloaded
+                "requests_at_most", "download_bytes", "pace", "asked_of",
+                "fewer", "download_why",
+                # whether the window asks before it starts the run
+                # (gridded_wind.asks_first), and the limit in force
+                "ask_first", "max_requests")
+        got = {k: out[k] for k in keep if k in out}
+        got["planned_only"] = bool(out.get("planned_only"))
+        got["missing"] = len(out.get("missing") or [])
+        return _json.dumps(got, sort_keys=True)
+
+    def execute(self, parameters, messages):
+        P = {p.name: p for p in parameters}
+        plan = bool(P["plan_only"].value)
+        try:
+            _scripting_hint(messages, type(self).__name__)
+            importlib.reload(gbif_occurrences)
+            importlib.reload(prism_climate)
+            importlib.reload(era5_climate)
+            importlib.reload(gridded_wind)
+            C = gridded_wind
+            layer = None
+            area_words = None
+            sa = P["study_area"]
+            if sa.valueAsText:
+                layer = sa.value or sa.valueAsText
+                area_words = "the features of " + os.path.basename(
+                    str(sa.valueAsText))
+            ext = None
+            if P["extent"].valueAsText:
+                ext = _extent_arg(P["extent"])
+                if not isinstance(ext, arcpy.Extent):
+                    raise C.WindError("The rectangle could not be read.")
+                area_words = "a rectangle"
+            if layer is not None and ext is not None:
+                raise C.WindError(
+                    "Give a study area layer or a rectangle, not both.")
+            g, r = P["max_output_gb"].value, P["max_requests"].value
+            out = C.run(
+                None if plan else P["out_netcdf"].valueAsText,
+                study_area=layer, extent=ext,
+                source=P["source"].valueAsText or C.DEFAULT_SOURCE,
+                time_step=P["time_step"].valueAsText or C.STEP_DAILY,
+                date_from=P["date_from"].value, date_to=P["date_to"].value,
+                max_gb=C.DEFAULT_MAX_GB if g is None else float(g),
+                # (an empty box: the source's own limit)
+                max_requests=None if r is None else int(r),
+                plan_only=plan, messages=messages, area_words=area_words,
+                # the layers this session's earlier runs made from a
+                # file: in a script they hold the file open
+                own_layers=_own_netcdf_layers)
+            try:
+                P["run_summary"].value = self._summary(out)
+            except Exception:
+                pass
+            if out.get("planned_only"):
+                P["time_steps_written"].value = 0
+                return
+            P["time_steps_written"].value = int(out.get("periods") or 0)
+            try:
+                # the file written: the one that was named, unless an
+                # earlier file of that name could not be replaced
+                P["out_file"].value = out["path"]
+            except Exception:
+                pass
+            # one layer for each variable, for the map (a courtesy: the
+            # file is the result). Pro takes each layer's stretch from
+            # the statistics file the engine wrote beside the netCDF
+            # file, which holds every time step, not only the first.
+            names, left = [], []
+            stem = os.path.splitext(os.path.basename(out["path"]))[0]
+            codes = list(out.get("variables") or [])
+            # In ArcGIS Pro, more than two layers go to the map as ONE
+            # group layer named by the source and the dates, the top
+            # layer open so that its legend shows and the others closed
+            # (Jeff, 30 December 2026). Anything that goes wrong on the
+            # way leaves the layers to be made singly, as before.
+            group = None
+            try:
+                if C.in_pro():
+                    group = C.layers_as_group(
+                        out["path"], codes, stem, C.group_name(
+                            out["source_name"], out["time_step"],
+                            out["first"], out["last"]))
+                    if group:
+                        P["out_group"].value = group["file"]
+            except Exception:
+                group = None
+            if group:
+                names, left = list(group["layers"]), list(group["left"])
+                # the group's layers will be the map's own; the layers
+                # of this session that they were saved from are gone
+                _own_netcdf_layers(out["path"], [])
+                messages.addMessage(
+                    "For the map: one group layer, {}, with the run's {} "
+                    "layers. {} is at the top with its legend open; the "
+                    "layers below it are closed.".format(
+                        group["name"], len(names), names[0]))
+            else:
+                for code in codes:
+                    try:
+                        name = "{}_{}".format(stem, code)
+                        arcpy.md.MakeMultidimensionalRasterLayer(
+                            out["path"], name, [code])
+                        names.append(name)
+                    except Exception:
+                        left.append(code)
+                _own_netcdf_layers(out["path"], names)
+            if left:
+                messages.addMessage(
+                    "A layer could not be made for {} of the {} variables "
+                    "({}). Their values are in the file all the same: add "
+                    "them to a map with Add Multidimensional Raster Layer."
+                    .format(len(left), len(left) + len(names),
+                            ", ".join(left)))
+            if names and not group:
+                try:
+                    P["out_layers"].values = names
+                except Exception:
+                    pass
+        except gridded_wind.Cancelled:
+            kept = ""
+            try:
+                if not plan and os.path.isfile(
+                        P["out_netcdf"].valueAsText or ""):
+                    kept = " The earlier file of that name is as it was."
+            except Exception:
+                pass
+            messages.addWarningMessage(
+                "Cancelled. No netCDF file was written." + kept)
+        except gridded_wind.WindError as e:
+            # a failure the user can act on: an error message and a clean
+            # return fail the tool without a traceback
+            messages.addErrorMessage(str(e))
+        except arcpy.ExecuteError as e:
+            messages.addErrorMessage(str(e) or arcpy.GetMessages(2))
+        except Exception:
+            importlib.reload(error_report)
+            error_report.report(messages, self.label, parameters)
+
+
+# The tools that can ask the Large Raster question take the parameter that
+# lets a Python script pass it by (_script_can_skip_large_raster). This is
+# put on BEFORE the check of the output places below, so that check is
+# handed every parameter and the tool's own code only its own.
+for _tool_name in _LARGE_RASTER_TOOLS:
+    _script_can_skip_large_raster(globals()[_tool_name])
 
 # Every tool of the toolbox checks where it is asked to write
 # (_check_output_places), taken from the toolbox's own list.

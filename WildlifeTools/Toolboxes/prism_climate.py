@@ -89,6 +89,8 @@ import json
 import math
 import os
 import re
+import shutil
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -1267,19 +1269,41 @@ def layer_words(pairs):
     return out
 
 
-def remove_layers(pairs):
-    """Takes layers and tables out of their maps; returns the words for the ones that went. Never raises."""
+def remove_layers(pairs, empty_groups=False):
+    """Takes layers and tables out of their maps; returns the words for the ones that went. Never raises.
+
+    ``empty_groups``: a group layer that is left with nothing in it once those layers are out goes too (for
+    a tool that puts a run's layers in a group of their own, Gridded Wind Data). A group that still holds
+    anything stays, and so does every group no layer was taken from."""
     import gc
 
-    gone = []
+    gone, parents = [], []
     for (m, item), words in zip(pairs, layer_words(pairs)):
+        parent = None
+        if empty_groups:
+            try:
+                name, long_name = item.name, item.longName
+                if long_name != name and long_name.endswith("\\" + name):
+                    parent = long_name[:-(len(name) + 1)]
+            except Exception:                                    # noqa: BLE001
+                parent = None
         for remover in ("removeLayer", "removeTable"):
             try:
                 getattr(m, remover)(item)
                 gone.append(words)
+                if parent and not any(mm is m and pp == parent for mm, pp in parents):
+                    parents.append((m, parent))
                 break
             except Exception:                                    # noqa: BLE001
                 continue
+    for m, parent in parents:
+        try:
+            for group in m.listLayers():
+                if group.isGroupLayer and group.longName == parent and not group.listLayers():
+                    m.removeLayer(group)
+                    break
+        except Exception:                                        # noqa: BLE001
+            pass
     del pairs
     gc.collect()                                 # anything of the layers still held here would hold the file
     return gone
@@ -2216,10 +2240,11 @@ def replaced_notes(out):
     return said, warned
 
 
-def layer_callers(out_nc, maps=None, own_layers=None):
+def layer_callers(out_nc, maps=None, own_layers=None, empty_groups=False):
     """(holders, release) for ``build``: what names the layers that show ``out_nc`` now, and what removes
     them. Inside ArcGIS Pro they are the layers of the project's maps. In a script they are the layers of
-    the Python session that the tool made itself in earlier runs (``own_layers``, their names)."""
+    the Python session that the tool made itself in earlier runs (``own_layers``, their names).
+    ``empty_groups``: see ``remove_layers``."""
     in_pro = maps is not None or bool(project_maps())
 
     def holders():
@@ -2229,7 +2254,7 @@ def layer_callers(out_nc, maps=None, own_layers=None):
 
     def release():
         if in_pro:
-            return remove_layers(layers_showing(out_nc, maps))
+            return remove_layers(layers_showing(out_nc, maps), empty_groups)
         return delete_session_layers(own_layers)
 
     return holders, (release if RELEASE_LAYERS else None)
@@ -2264,7 +2289,8 @@ def _run(out_nc, study_area=None, extent=None, messages=None, area_words=None, m
     if why:
         raise PrismError(why)
     box = study_area_box(study_area, extent)
-    holders, release = layer_callers(out_nc, maps, own_layers)
+    # (the group of an earlier run's layers goes with them when it is left empty: layers_as_group)
+    holders, release = layer_callers(out_nc, maps, own_layers, empty_groups=True)
     choices.setdefault("holders", holders)
     choices.setdefault("release", release)
     out = build(out_nc, box, say=say, warn=warn, step=step, cancelled=cancelled, area_words=area_words,
@@ -2479,3 +2505,183 @@ def stamp_metadata(out, messages=None):
                 messages.addWarningMessage("Could not write the output's metadata: {}".format(e))
             except Exception:                                    # noqa: BLE001
                 pass
+
+
+# ---------------------------------------------------------------------------
+#  the layers of a run, for the map: one group layer
+# ---------------------------------------------------------------------------
+# Jeff, 30 December 2026, of Gridded Wind Data: "When more than 2 layers are added to the map in a single run
+# of the tool, put them in a group layer named according to the data source and date range. Expand the top
+# layer so you see the legend, but the layers after that should be minimized." Later that day, when he had seen
+# it in ArcGIS Pro ("The layer grouping looks great"): "Yes, change PRISM Climate Data and ERA5 Climate Data
+# the same way." The work is here because gridded_wind and era5_climate both import this module.
+#
+# How it is done. In ArcGIS Pro the run makes a layer of each variable, saves each to a layer file (so that
+# every definition is the one ArcGIS itself writes, with the stretch it took from the statistics beside the
+# file), puts the definitions together as ONE layer file whose top is a group layer, and hands that file to
+# ArcGIS as an output of the tool: ArcGIS adds the group to the map in one step. Simple Hypsometric Shading
+# hands its group to ArcGIS in the same way. The layers made on the way are layers of the Python session,
+# under names no layer of a map has, and they are removed again by NAME, which leaves the netCDF file alone
+# and lets go of it (session_layers; measured again for this on 30 December 2026: removing by the layer OBJECT
+# removes nothing). In a script outside ArcGIS Pro there is no map, and none of this is done: the run gives
+# back the names of its layers, as it did before.
+#
+# Measured on that day, in a script, on a file of Gridded Wind Data's test stand-in: a layer file made this way
+# names the netCDF file by its whole path and the variable (and no temporary file), keeps the stretch with its
+# lowest and highest value and the layer's time, and arcpy.mp reads the group with every layer sound.
+GROUP_LAYERS_OVER = 2          # more layers than this in one run: one group layer for them
+MONTH_WORDS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+GROUP_FILE = "PRISM_layers.lyrx"
+GROUP_SOURCE = "PRISM"         # what begins the name of this tool's group
+
+
+def in_pro():
+    """True inside ArcGIS Pro with a project open that has a map: where a run's layers go to a map."""
+    return bool(project_maps())
+
+
+def date_words(label):
+    """The label of a time step, as a run gives it back, in words for a layer's name: '2020' as it is,
+    '2020-01' as 'Jan 2020', '2020-01-15' as '15 Jan 2020', and an hour, '2020-01-15 06:00', as '15 Jan 2020
+    06:00'. A label that is none of those is given as it is. The months are in English whatever the language
+    of the computer, as in the groups of the fire tools."""
+    text = str(label).strip()
+    try:
+        if len(text) == 4 and text.isdigit():
+            return text
+        if len(text) == 7 and text[4] == "-" and (text[:4] + text[5:]).isdigit() and 1 <= int(text[5:]) <= 12:
+            return "{} {}".format(MONTH_WORDS[int(text[5:]) - 1], int(text[:4]))
+        if len(text) in (10, 16):
+            day = datetime.date.fromisoformat(text[:10])
+            words = "{} {} {}".format(day.day, MONTH_WORDS[day.month - 1], day.year)
+            if len(text) == 10:
+                return words
+            if text[10] == " " and re.match(r"^[0-2][0-9]:[0-5][0-9]$", text[11:]):
+                return "{} {}".format(words, text[11:])
+    except (TypeError, ValueError, IndexError):
+        pass
+    return text
+
+
+def group_name(source_name, first, last):
+    """The name of a run's group layer: the source and the dates its file holds, 'PRISM, Jan 2020 to Dec
+    2024'; of days, 'ERA5-Land, 1 Jun 2020 to 30 Jun 2020'; of years, 'PRISM, 2015 to 2020'; of hours, 'ERA5,
+    1 Jun 2020 00:00 to 2 Jun 2020 23:00'. ``first`` and ``last`` are the labels of the first and the last
+    time step as a run gives them back. A file of one time step is named by that step alone."""
+    a, b = date_words(first), date_words(last)
+    return "{}, {}".format(source_name, a if a == b else "{} to {}".format(a, b))
+
+
+def free_name(name, taken):
+    """``name``, or ``name (2)``, ``name (3)`` where a layer of the map has the name already (a second run
+    for the same source and dates, of another study area)."""
+    label, k = name, 1
+    while label in taken:
+        k += 1
+        label = "{} ({})".format(name, k)
+    return label
+
+
+def map_layer_names():
+    """The names of the layers of the active map of the project open in ArcGIS Pro (of its first map where
+    no map is active). An empty set outside ArcGIS Pro. Never raises."""
+    try:
+        maps = project_maps()
+        return set(lyr.name for lyr in maps[0].listLayers()) if maps else set()
+    except Exception:                                            # noqa: BLE001
+        return set()
+
+
+def group_document(name, definitions, head=None, token="run", place="layers"):
+    """The layer file of a run's group, as a dict to be written as JSON. ``definitions``: the layers'
+    definitions, top to bottom, each as ArcGIS itself writes one to a layer file. The group is open. The
+    layer at its top is open, so that its legend shows; every layer below it is closed. ``head``: the
+    version and build of the layer files the definitions are from. ``place`` and ``token`` make the addresses
+    the layers have within the file. The group is as ArcGIS Pro 3.8 saves one (burn_severity
+    ._group_definition, its twin)."""
+    kids = []
+    for i, d in enumerate(definitions):
+        d = json.loads(json.dumps(d))                # the caller's own definition is not changed
+        d["uRI"] = "CIMPATH={}/{}_{}.json".format(place, token, i + 1)
+        d["expanded"] = i == 0
+        kids.append(d)
+    group = {"type": "CIMGroupLayer", "name": name,
+             "uRI": "CIMPATH={}/{}_group.json".format(place, token),
+             "sourceModifiedTime": {"type": "TimeInstant"}, "useSourceMetadata": True, "expanded": True,
+             "layerType": "Operational", "showLegends": True, "visibility": True,
+             "displayCacheType": "Permanent", "maxDisplayCacheAge": 5, "showPopups": True, "serviceLayerID": -1,
+             "refreshRate": -1, "refreshRateUnit": "esriTimeUnitsSeconds", "blendingMode": "Alpha",
+             "allowDrapingOnIntegratedMesh": True, "sublayerVisibilityMode": "Independent",
+             "layers": [d["uRI"] for d in kids]}
+    doc = dict(head or {})
+    doc.update({"type": "CIMLayerDocument", "layers": [group["uRI"]], "layerDefinitions": [group] + kids})
+    return doc
+
+
+def layers_as_group(items, name, folder=None, taken=None, file_name=GROUP_FILE, prefix="prism_layers_"):
+    """The group layer file of a run: ``{"file": the layer file, "name": the group's name, "layers": the
+    names of its layers from the top, "left": the items no layer could be made of}``, or None where the run
+    has too few layers for a group (GROUP_LAYERS_OVER or fewer), in which case nothing is left behind.
+
+    ``items``: the layers of the group from its top down, each ``(the netCDF file, the variable, the name of
+    the layer)``; they may be of more than one file (ERA5 Climate Data writes the ocean waves to a file of
+    their own). ``name`` the group's name (``group_name``). ``folder``: where the layer file goes; a new
+    folder of the temporary folder when not given, its name beginning with ``prefix`` (inside ArcGIS Pro
+    that is ArcGIS Pro's own temporary folder, which it empties when it closes). ``taken``: the names the
+    map's layers have (``map_layer_names`` when not given). ``file_name``: the layer file's name. The layers
+    of the Python session that are made on the way are removed again."""
+    import arcpy
+
+    items = [tuple(item) for item in (items or [])]
+    if len(items) <= GROUP_LAYERS_OVER:
+        return None
+    token = uuid.uuid4().hex[:8]
+    own_folder = folder is None
+    if own_folder:
+        folder = tempfile.mkdtemp(prefix=prefix)
+    definitions, names, left, head = [], [], [], {}
+    try:
+        adds = arcpy.env.addOutputsToMap
+    except Exception:                                            # noqa: BLE001
+        adds = None
+    try:
+        if adds is not None:
+            arcpy.env.addOutputsToMap = False                    # the layers made on the way are never for a map
+        for n, item in enumerate(items):
+            path, code, layer_name = item
+            session_name = "jl_{}_{}".format(token, n + 1)
+            one = os.path.join(folder, "{}_{}.lyrx".format(token, n + 1))
+            try:
+                arcpy.md.MakeMultidimensionalRasterLayer(path, session_name, [code])
+                try:
+                    arcpy.management.SaveToLayerFile(session_name, one, "ABSOLUTE")
+                    with open(one, encoding="utf-8") as fh:
+                        saved = json.load(fh)
+                finally:
+                    delete_session_layers([session_name])        # by name, and only what is a layer
+                    try:
+                        os.remove(one)
+                    except OSError:
+                        pass
+                d = saved["layerDefinitions"][0]
+                d["name"] = layer_name
+                head = head or dict((k, saved[k]) for k in ("version", "build") if k in saved)
+                definitions.append(d)
+                names.append(layer_name)
+            except Exception:                                    # noqa: BLE001
+                left.append(item)
+    finally:
+        if adds is not None:
+            try:
+                arcpy.env.addOutputsToMap = adds
+            except Exception:                                    # noqa: BLE001
+                pass
+    if len(definitions) <= GROUP_LAYERS_OVER:
+        if own_folder:
+            shutil.rmtree(folder, ignore_errors=True)
+        return None
+    label = free_name(name, map_layer_names() if taken is None else taken)
+    lyrx = os.path.join(folder, file_name)
+    with open(lyrx, "w", encoding="utf-8") as fh:
+        json.dump(group_document(label, definitions, head, token, prefix.rstrip("_") or "layers"), fh)
+    return {"file": lyrx, "name": label, "layers": names, "left": left}

@@ -458,16 +458,16 @@ def _contour_segments_from_band(gdal, ogr, band, proj_wkt, nodata,
            ogr_ds, layer)
 
 
-def _contour_pieces_in_band(ogr, ogr_layer, gt, width, y0, y1, first):
-    """Clip the contour lines of a halo block to the band of rows y0..y1-1
-    (map y between the bottom edge of row y1-1 and the top edge of row y0)
-    and return [(points, contour value)]. The block's own edge rows carry
-    GDAL's half-cell stubs, which lie outside the band; the whole-raster
-    lines are cut at the row boundaries, so the pieces of adjacent strips
-    join with no overlap. A piece lying exactly along the band's top
-    boundary belongs to the strip above (``first`` keeps it)."""
-    x0, x1 = gt[0], gt[0] + gt[1] * width
-    ytop, ybot = gt[3] + y0 * gt[5], gt[3] + y1 * gt[5]
+def _contour_pieces_in_band(ogr, ogr_layer, x0, x1, ytop, ybot, first):
+    """Clip the contour lines of a halo block to the rectangle x0..x1 by
+    ytop..ybot (map coordinates: the rows a strip owns, across the DEM or
+    across the processing extent) and return [(points, contour value)].
+    The block's own edge rows carry GDAL's half-cell stubs, which lie
+    outside the band; the whole-raster lines are cut at the row
+    boundaries, so the pieces of adjacent strips join with no overlap. A
+    piece lying exactly along the band's top boundary belongs to the strip
+    above (``first`` keeps it)."""
+    x0, x1 = min(x0, x1), max(x0, x1)
     ylo, yhi = min(ytop, ybot), max(ytop, ybot)
     ring = ogr.Geometry(ogr.wkbLinearRing)
     for px, py in ((x0, ylo), (x1, ylo), (x1, yhi), (x0, yhi), (x0, ylo)):
@@ -766,6 +766,106 @@ def _lsri_halo_rows(gt, height, ground, radius_m, radius_map, cellh_m, ecef):
     return int(math.ceil(radius_m / max(0.95 * ch, 1e-9))) + 2
 
 
+def _lsri_halo_cols(gt, width, height, ground, radius_m, radius_map, cellw_m, ecef,
+                    geographic, semi_major, semi_minor):
+    """DEM columns of context a block needs on each side when only a part of
+    the DEM's width is read (a processing extent): the radius over the
+    smallest east-west ground cell size in the raster (with a 5% margin),
+    plus two columns, as ``_lsri_halo_rows`` gives the rows. Never more than
+    the DEM is wide."""
+    if not ecef:
+        return min(int(width), int(math.ceil(radius_map / max(abs(gt[1]), 1e-12))) + 2)
+    cw = float(cellw_m)
+    try:
+        if ground is not None and ground.mode == "geodesic":
+            # every cell of the sampled rows, not the center column alone: a
+            # projection's scale also changes from west to east
+            step = max(1, int(height) // 64)
+            for r in list(range(0, int(height), step)) + [int(height) - 1]:
+                h = np.asarray(ground.rows(r, r + 1)["h"], dtype=np.float64)
+                h = h[np.isfinite(h)]
+                if h.size:
+                    cw = min(cw, float(h.min()))
+        elif geographic:
+            # a cell is narrowest on the ground in the row nearest a pole
+            for r in (0, int(height) - 1):
+                lat = gt[3] + (r + 0.5) * gt[5]
+                cw = min(cw, _cell_size_meters(gt[0] + 0.5 * gt[1], lat, gt[1], abs(gt[5]),
+                                               semi_major, semi_minor)[0])
+    except Exception:
+        return int(width)
+    if not (cw > 0.0):
+        return int(width)
+    return min(int(width), int(math.ceil(radius_m / max(0.95 * cw, 1e-9))) + 2)
+
+
+def _read_block(src, ca, cb, top, bot):
+    """(values as float64, valid mask) of DEM columns ca..cb-1 and rows
+    top..bot-1, read as ``raster_strips.Source.read`` reads whole rows: the
+    band's NoData value and its mask band applied."""
+    ca, cb, top, bot = int(ca), int(cb), int(top), int(bot)
+    if ca == 0 and cb == src.width:
+        return src.read(top, bot)
+    arr = src.band.ReadAsArray(ca, top, cb - ca, bot - top).astype(np.float64)
+    valid = np.isfinite(arr)
+    if src.nodata is not None:
+        valid &= (arr != src.nodata)
+    valid = _mh.mask_band_valid(src.band, valid, ca, top)
+    return arr, valid
+
+
+def _extent_window(out_gt, out_width, out_height, sr):
+    """The Extent environment as a window of the output grid: (x0, y0, x1,
+    y1) in output cells, the extent widened to whole cells and cut to the
+    grid. None when no extent is set, or when it holds the whole grid. An
+    extent in another coordinate system is projected to the DEM's (its sides
+    given vertices first, since a straight side bends when it is projected)
+    and its bounding rectangle is used. An extent that does not touch the
+    grid stops the run."""
+    env_ext = arcpy.env.extent
+    if env_ext is None or isinstance(env_ext, str):
+        return None
+    try:
+        box = [float(env_ext.XMin), float(env_ext.YMin), float(env_ext.XMax), float(env_ext.YMax)]
+    except Exception:
+        return None
+    if not all(math.isfinite(v) for v in box):
+        return None
+    esr = getattr(env_ext, "spatialReference", None)
+    try:
+        named = esr is not None and esr.name not in (None, "", "Unknown")
+    except Exception:
+        named = False
+    if named:
+        import clip_tools as _ct
+        import voronoi_tools as _vt
+        if not _vt._same_cs(esr, sr):
+            rect = arcpy.Polygon(arcpy.Array(
+                [arcpy.Point(box[0], box[1]), arcpy.Point(box[0], box[3]), arcpy.Point(box[2], box[3]),
+                 arcpy.Point(box[2], box[1]), arcpy.Point(box[0], box[1])]), esr)
+            e = _ct.project_geometry(_ct.with_side_vertices(rect), sr).extent
+            box = [float(e.XMin), float(e.YMin), float(e.XMax), float(e.YMax)]
+            if not all(math.isfinite(v) for v in box):
+                raise arcpy.ExecuteError(
+                    "The Extent environment could not be brought into the coordinate system of the DEM. "
+                    "Clear the extent, or give one in the DEM's coordinate system.")
+    cw, ch = abs(out_gt[1]), abs(out_gt[5])
+    # an extent that lies on the cells' edges takes those cells and no more (the small number absorbs the
+    # rounding of the division)
+    x0 = int(math.floor((box[0] - out_gt[0]) / cw + 1e-9))
+    x1 = int(math.ceil((box[2] - out_gt[0]) / cw - 1e-9))
+    y0 = int(math.floor((out_gt[3] - box[3]) / ch + 1e-9))
+    y1 = int(math.ceil((out_gt[3] - box[1]) / ch - 1e-9))
+    x0, y0, x1, y1 = max(0, x0), max(0, y0), min(int(out_width), x1), min(int(out_height), y1)
+    if x1 <= x0 or y1 <= y0:
+        raise arcpy.ExecuteError(
+            "The Extent environment ({:g}, {:g} to {:g}, {:g}, in the DEM's coordinates) does not touch the DEM. "
+            "Clear the extent, or choose one that lies on the DEM.".format(box[0], box[1], box[2], box[3]))
+    if (x0, y0, x1, y1) == (0, 0, int(out_width), int(out_height)):
+        return None
+    return x0, y0, x1, y1
+
+
 def _lsri_query_strip(engine, mult, out_valid, out_gt, oy0, oy1, width, writer,
                       messages, to_ecef, strip_no, n_strips, prog=None):
     """Query the per-strip length engine at the output cells of rows
@@ -868,8 +968,10 @@ def run_lsri_on_dem(in_raster, out_raster, contour_interval, base_contour=0.0,
     accuracy (contours are always traced at the DEM's native resolution;
     only the output query grid changes), a real lever for cutting run time
     on a large, fine-resolution DEM: the query grid is what scales with the
-    number of output cells, not the contour tracing itself. Returns the
-    output raster's default-symbology .lyrx path (or None)."""
+    number of output cells, not the contour tracing itself. The Extent
+    environment, when one is set, limits the output to the cells it touches
+    (``_extent_window``); no other grid environment moves the output.
+    Returns the output raster's default-symbology .lyrx path (or None)."""
     gdal = _mh._gdal()
     from osgeo import ogr
 
@@ -949,23 +1051,47 @@ def run_lsri_on_dem(in_raster, out_raster, contour_interval, base_contour=0.0,
             out_gt = (gt[0], out_cell_size, 0.0, gt[3], 0.0, -out_cell_size)
             out_width = max(1, int(math.ceil(width / scale_x)))
             out_height = max(1, int(math.ceil(height / scale_y)))
-            _check_output_size(out_width, out_height)
-            # Sample the native valid-mask at the native cell CONTAINING each
-            # output cell's CENTER (+0.5) -- the same location the length
-            # engine is queried at -- so the NoData flag and the queried
-            # point always agree along NoData boundaries.
-            col_src = np.clip(((np.arange(out_width) + 0.5) * scale_x).astype(np.int64),
-                              0, width - 1)
             _hs._msg(messages, "Output raster cell size: {:g} (input DEM: "
                                "{:g} x {:g}) -- {:,} output cells instead of "
                                "{:,}.".format(out_cell_size, native_cw, native_ch,
                                               out_width * out_height, width * height))
         else:
             out_gt, out_width, out_height = gt, width, height
-            scale_y, col_src = 1.0, None
+            scale_x = scale_y = 1.0
+
+        # The Extent environment (Jeff, 29 December 2026). Only the output
+        # cells the extent touches are computed. The grid stays the DEM's
+        # (or the output cell size's, counted from the DEM's corner), and the
+        # DEM is read a neighborhood radius beyond the extent, so a cell at
+        # the extent's edge has its whole neighborhood: its value is the one
+        # a run on the whole DEM gives it. (A DEM clipped to the same
+        # rectangle cannot give that: its edge cells see no contours beyond
+        # the clip.)
+        wx0 = wy0 = 0
+        window = _extent_window(out_gt, out_width, out_height, sr)
+        if window is not None:
+            wx0, wy0, wx1, wy1 = window
+            _hs._msg(messages, "Honoring the Extent environment: {:,} x {:,} of the {:,} x {:,} output cells "
+                               "are computed. The DEM is read up to the neighborhood radius beyond the "
+                               "extent, so the cells at the extent's edge have their whole "
+                               "neighborhood.".format(wx1 - wx0, wy1 - wy0, out_width, out_height))
+            out_gt = (out_gt[0] + wx0 * out_gt[1], out_gt[1], out_gt[2],
+                      out_gt[3] + wy0 * out_gt[5], out_gt[4], out_gt[5])
+            out_width, out_height = wx1 - wx0, wy1 - wy0
+        if out_cell_size:
+            _check_output_size(out_width, out_height)
+        # Sample the native valid-mask at the native cell CONTAINING each
+        # output cell's CENTER (+0.5) -- the same location the length
+        # engine is queried at -- so the NoData flag and the queried
+        # point always agree along NoData boundaries.
+        if out_cell_size or window is not None:
+            col_src = np.clip(((np.arange(out_width) + wx0 + 0.5) * scale_x).astype(np.int64),
+                              0, width - 1)
+        else:
+            col_src = None
 
         def dem_row(oy):
-            return int(min(max(int((oy + 0.5) * scale_y), 0), height - 1))
+            return int(min(max(int((oy + wy0 + 0.5) * scale_y), 0), height - 1))
 
         # Row strips. Contour segments are local (each comes from one 2 x 2
         # block of cells), so a strip contoured with a halo of the search
@@ -975,7 +1101,27 @@ def run_lsri_on_dem(in_raster, out_raster, contour_interval, base_contour=0.0,
         # output rows.
         halo_dem = _lsri_halo_rows(gt, height, ground, radius_m, radius_map,
                                    cellh_m, to_ecef is not None)
-        rows_dem, _blocks = _rs.plan(height, width, halo_dem, _LSRI_BYTES_PER_CELL, messages)
+        # The DEM columns read (all of them, or the extent's with the halo),
+        # and the DEM rows whose contours the output owns: all of them, or
+        # those the extent touches. The saved contours are cut to the same
+        # rectangle in map coordinates (x_a..x_b, y_a..y_b).
+        ca, cb = 0, width
+        row_a, row_b = 0, height
+        x_a, x_b = gt[0], gt[0] + gt[1] * width
+        y_a, y_b = gt[3], gt[3] + gt[5] * height
+        if window is not None:
+            halo_cols = _lsri_halo_cols(gt, width, height, ground, radius_m, radius_map, cellw_m,
+                                        to_ecef is not None, geographic, semi_major, semi_minor)
+            ca = max(0, int(col_src[0]) - halo_cols)
+            cb = min(width, int(col_src[-1]) + halo_cols + 1)
+            row_a = int(min(max(int(math.floor(wy0 * scale_y + 1e-9)), 0), height - 1))
+            row_b = int(min(max(int(math.ceil((wy0 + out_height) * scale_y - 1e-9)), row_a + 1), height))
+            x_a = max(x_a, out_gt[0]) if gt[1] > 0 else min(x_a, out_gt[0])
+            x_edge = out_gt[0] + out_gt[1] * out_width
+            x_b = min(x_b, x_edge) if gt[1] > 0 else max(x_b, x_edge)
+            y_a = out_gt[3]
+            y_b = max(y_b, out_gt[3] + out_gt[5] * out_height)
+        rows_dem, _blocks = _rs.plan(row_b - row_a, cb - ca, halo_dem, _LSRI_BYTES_PER_CELL, messages)
         out_rows = max(1, int(rows_dem / scale_y))
         out_strips = _rs.strip_ranges(out_height, out_rows)
         n_strips = len(out_strips)
@@ -997,12 +1143,28 @@ def run_lsri_on_dem(in_raster, out_raster, contour_interval, base_contour=0.0,
             for si, (oy0, oy1) in enumerate(out_strips):
                 top = max(0, dem_row(oy0) - halo_dem)
                 bot = min(height, dem_row(oy1 - 1) + halo_dem + 1)
+                # The DEM rows whose contours this strip saves: from the row
+                # its first output row samples to the row before the next
+                # strip's; the first strip from the top of the DEM (or of
+                # the extent) and the last to the bottom. With a coarser
+                # output cell size those rows can lie beyond the halo, so a
+                # run that saves its contours reads them too, and two rows
+                # more: a block's outermost half row holds GDAL's stubs and
+                # not the contours. (Before 29 December 2026 the first strip
+                # began at the row its first output row samples, which lost
+                # the DEM's top rows from the saved contours, and rows beyond
+                # the halo were not read.)
+                own_a = row_a if si == 0 else dem_row(oy0)
+                own_b = row_b if si == n_strips - 1 else dem_row(oy1)
+                if out_contours:
+                    top = min(top, max(0, own_a - 2))
+                    bot = max(bot, min(height, own_b + 2))
                 prog.update(si, 0.0, label="Generating contours")
-                z, valid = src.read(top, bot)
+                z, valid = _read_block(src, ca, cb, top, bot)
                 scaled = np.where(valid, z * z_factor, NODATA_OUT)
                 del z
-                z_ds = mem_drv.Create("", width, bot - top, 1, gdal.GDT_Float64)
-                z_ds.SetGeoTransform((gt[0], gt[1], gt[2], gt[3] + top * gt[5], gt[4], gt[5]))
+                z_ds = mem_drv.Create("", cb - ca, bot - top, 1, gdal.GDT_Float64)
+                z_ds.SetGeoTransform((gt[0] + ca * gt[1], gt[1], gt[2], gt[3] + top * gt[5], gt[4], gt[5]))
                 try:
                     z_ds.SetProjection(proj_wkt)
                 except Exception:
@@ -1020,16 +1182,13 @@ def run_lsri_on_dem(in_raster, out_raster, contour_interval, base_contour=0.0,
                 n_segments += len(p0s)
                 if out_contours:
                     prog.update(si, 0.25, label="Saving the contour feature class")
-                    if n_strips == 1:
+                    if n_strips == 1 and window is None:
                         _save_contours(out_contours, ogr_layer, sr, messages)
                     else:
-                        # the DEM rows this strip owns, in the output grid's
-                        # terms: from the first row sampled by its first
-                        # output row to the row before the next strip's
-                        r_first = dem_row(oy0)
-                        r_next = dem_row(oy1) if oy1 < out_height else height
                         pieces = _contour_pieces_in_band(
-                            ogr, ogr_layer, gt, width, r_first, r_next, si == 0)
+                            ogr, ogr_layer, x_a, x_b,
+                            y_a if si == 0 else gt[3] + own_a * gt[5],
+                            y_b if si == n_strips - 1 else gt[3] + own_b * gt[5], si == 0)
                         _save_contours(out_contours, None, sr, messages, append=(si > 0),
                                        final=(si == n_strips - 1), pieces=pieces)
                         del pieces
@@ -1050,9 +1209,9 @@ def run_lsri_on_dem(in_raster, out_raster, contour_interval, base_contour=0.0,
                 if col_src is None:
                     out_valid = valid[oy0 - top:oy1 - top]
                 else:
-                    rows_src = np.clip(((np.arange(oy0, oy1) + 0.5) * scale_y).astype(np.int64),
+                    rows_src = np.clip(((np.arange(oy0, oy1) + wy0 + 0.5) * scale_y).astype(np.int64),
                                        0, height - 1) - top
-                    out_valid = valid[rows_src][:, col_src]
+                    out_valid = valid[rows_src][:, col_src - ca]
                 _lsri_query_strip(engine, mult, out_valid, out_gt, oy0, oy1, out_width,
                                   writer, messages, to_ecef, si + 1, n_strips, prog=prog)
                 del engine, valid, out_valid
@@ -1073,6 +1232,8 @@ def run_lsri_on_dem(in_raster, out_raster, contour_interval, base_contour=0.0,
         if out_contours and n_strips > 1:
             _hs._msg(messages, "The contour polylines were saved in {} strips of rows and are "
                                "cut at the strip edges.".format(n_strips))
+        if out_contours and window is not None:
+            _hs._msg(messages, "The contour polylines saved are those inside the extent, cut at its edge.")
     finally:
         src.close()
 
@@ -1086,7 +1247,10 @@ def run_lsri_on_dem(in_raster, out_raster, contour_interval, base_contour=0.0,
                      zf=z_factor, r=radius, ru=radius_units.lower(), lu=length_units.lower(),
                      cs=(", output cell size {:g} (input DEM cell size {:g} x "
                          "{:g})".format(out_cell_size, abs(gt[1]), abs(gt[5]))
-                         if out_cell_size else "")),
+                         if out_cell_size else "")
+                     + (", for the part of the DEM inside the Extent environment ({:,} x {:,} cells; the DEM "
+                        "was read up to the neighborhood radius beyond it)".format(out_width, out_height)
+                        if window is not None else "")),
         tags="land surface ruggedness index, LSRI, contour density, terrain ruggedness, "
              "Jenness Enterprises")
     _mh.end_phases()

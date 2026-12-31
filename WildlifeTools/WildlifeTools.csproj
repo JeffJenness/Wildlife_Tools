@@ -285,6 +285,10 @@
     <Content Include="Images\ERA5ClimateData_32.png" />
     <Content Include="DarkImages\ERA5ClimateData_16.png" />
     <Content Include="DarkImages\ERA5ClimateData_32.png" />
+    <Content Include="Images\GriddedWindData_16.png" />
+    <Content Include="Images\GriddedWindData_32.png" />
+    <Content Include="DarkImages\GriddedWindData_16.png" />
+    <Content Include="DarkImages\GriddedWindData_32.png" />
     <Content Include="Images\SummarizeERA5Data_16.png" />
     <Content Include="Images\SummarizeERA5Data_32.png" />
     <Content Include="DarkImages\SummarizeERA5Data_16.png" />

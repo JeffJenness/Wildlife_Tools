@@ -35,7 +35,7 @@
 			<param name="start_angle" displayname="Start angle (deg, CCW from east)" type="Optional" direction="Input" datatype="Double" expression="start_angle"><dialogReference><para>The wedge's starting angle in degrees, measured <i>counter-clockwise from east</i> (Wedge neighborhood). The wedge spans counter-clockwise from the start angle to the end angle.</para></dialogReference></param>
 			<param name="end_angle" displayname="End angle (deg, CCW from east)" type="Optional" direction="Input" datatype="Double" expression="end_angle"><dialogReference><para>The wedge's ending angle in degrees, measured counter-clockwise from east (Wedge neighborhood).</para></dialogReference></param>
 			<param name="kernel_file" displayname="Kernel file" type="Optional" direction="Input" datatype="File" expression="kernel_file"><dialogReference><para>An ASCII kernel file for the Irregular or Weight neighborhood: the first line is "ncols nrows", followed by the matrix. <b>Irregular</b> files use 0 (excluded) and 1 (included); <b>Weight</b> files hold weights, where 0 excludes a cell. The kernel is centered on each cell and is defined in cells.</para></dialogReference></param>
-			<param name="denominator" displayname="Denominator" type="Optional" direction="Input" datatype="String" expression="denominator"><dialogReference><para>What the facet count is divided by. The default, <b>Every neighborhood cell inside the raster</b>, reproduces the original ArcMap tool: <b>NoData</b> cells inside the raster stay in the divisor and dilute the proportion, while cells beyond the raster edge are excluded from both sides so edge neighborhoods are renormalized. This is the rule to use, and it is the <i>only</i> one whose values are comparable between analyses and against results from the original tool. The alternative, <b>Only neighborhood cells that hold data</b>, ignores NoData entirely; because that makes the proportion depend on how much of the raster happens to be populated, the same landscape yields different values on a single-facet raster than on a combined one. The tool warns when it is selected.</para></dialogReference></param>
+			<param name="denominator" displayname="Denominator" type="Optional" direction="Input" datatype="String" expression="denominator"><dialogReference><para>What the facet count is divided by. The default, <b>Every neighborhood cell inside the raster</b>, reproduces the original ArcMap tool: <b>NoData</b> cells inside the raster stay in the divisor and dilute the proportion, while cells beyond the raster edge are excluded from both sides so edge neighborhoods are renormalized. This is the rule to use, and it is the <i>only</i> one whose values are comparable between analyses and against results from the original tool. The alternative, <b>Only neighborhood cells that hold data</b>, ignores NoData entirely; because that makes the proportion depend on how much of the raster happens to be populated, the same landscape yields different values on a single-facet raster than on a combined one. The tool warns when it is selected.</para></dialogReference></param><param name="skip_large_raster_warning" displayname="Skip the large raster warning (Python scripts only)" type="Optional" direction="Input" datatype="Boolean" expression="{skip_large_raster_warning}"><dialogReference><para>For Python scripts only: this parameter is hidden in the dialog. Before it works on a raster of more than 2,000,000,000 cells, the tool stops and asks whether to continue, because such a run may take a long time and use a large amount of memory. A Python script is asked too, in a box on the screen, and waits there until someone answers, so a script left to run unattended would not finish. <b>True</b>: the tool does not ask; it notes the number of cells in its messages and goes on. <b>False</b> (the default), or left out: the tool asks, as it does in the dialog.</para></dialogReference></param>
 		</parameters>
 		<scriptExamples><scriptExample><title>Land Facet Density example (stand-alone script)</title><para>A density raster over a 3-cell circle for every facet, then a 100 m circle matching the published method, then a run restricted to two facets. neighborhood: "Rectangle", "Circle", "Annulus", "Wedge", "Irregular", "Weight". nbr_units: "Cells", "Meters", "Kilometers", "Feet", "Miles". Unused neighborhood arguments may be left as-is; only the ones for the chosen shape are read. Remember that the output holds integers scaled by 10000, so divide by 10000 to get the 0 to 1 proportion.</para><code>import arcpy
 arcpy.ImportToolbox(r"C:\path\to\JennessEnterprisesTools.pyt")  # your installed path is shown in this tool's run messages
@@ -43,17 +43,22 @@ arcpy.ImportToolbox(r"C:\path\to\JennessEnterprisesTools.pyt")  # your installed
 # One band per land facet, over a 3-cell-radius circle
 arcpy.jenness.LandFacetDensity(
     "landfacets.tif", "landfacets_Density.tif", None,
-    "Circle", "Cells", 3)
+    "Circle", "Cells", 3,
+    # Optional, for scripts that run unattended: True skips the question
+    # the tool asks before it works on a very large raster.
+    skip_large_raster_warning=False)
 
 # A 100 m radius circle, the neighborhood used by Brost and Beier
 arcpy.jenness.LandFacetDensity(
     "landfacets.tif", "landfacets_Density_100m.tif", None,
-    "Circle", "Meters", 100)
+    "Circle", "Meters", 100,
+    skip_large_raster_warning=False)
 
 # Only facets 3 and 7, to keep the output small while testing
 arcpy.jenness.LandFacetDensity(
     "landfacets.tif", "landfacets_Density_subset.tif", "3;7",
-    "Circle", "Cells", 3)
+    "Circle", "Cells", 3,
+    skip_large_raster_warning=False)
 </code></scriptExample></scriptExamples>
 	</tool>
 	<dataIdInfo><searchKeys><keyword>land facet</keyword><keyword>density</keyword><keyword>neighborhood</keyword><keyword>focal statistics</keyword><keyword>proportion</keyword><keyword>multi-band</keyword><keyword>corridor</keyword><keyword>connectivity</keyword><keyword>climate change</keyword><keyword>terrain</keyword><keyword>wildland block</keyword><keyword>CorridorDesigner</keyword></searchKeys><idCredit>Jeff Jenness, Brian Brost and Paul Beier, from the Land Facet Corridor Tools (corridordesign.org). A modernized port of the Land Facet Corridor Designer's Calculate Density Surface tool (Jenness, Brost and Beier 2013); land facet method after Beier and Brost (2010), Conservation Biology 24:701-710, and Brost and Beier (2012), Ecological Applications 22:87-103.</idCredit></dataIdInfo>

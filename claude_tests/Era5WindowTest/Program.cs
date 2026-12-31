@@ -1030,6 +1030,57 @@ internal static class Program
             asked.Count == 5 && waitText.Text == Era5Plan.NoWaitBecause("There is no active map view.") && !Running()
             && Named<Button>("CheckButton").IsEnabled, waitText.Text);
         panelType.GetProperty("LookStandIn", Members).SetValue(panel, null);
+        // ---- a study area layer that is no longer in the active map is NAMED (the independent review's fault 102)
+        {
+            Type choiceType = asm.GetType("WildlifeTools.OnlineData.Gbif.GbifActions+AreaChoice", true);
+            Func<int, string, object, object> choice = (kind, label, layer) =>
+            {
+                object c = Activator.CreateInstance(choiceType, true);
+                choiceType.GetProperty("Kind").SetValue(c, kind);
+                choiceType.GetProperty("Label").SetValue(c, label);
+                choiceType.GetProperty("Note").SetValue(c, "note of " + label);
+                choiceType.GetProperty("Layer").SetValue(c, layer);
+                return c;
+            };
+            Func<object[], object> listOf = items =>
+            {
+                var list = (System.Collections.IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(choiceType));
+                foreach (object item in items)
+                {
+                    list.Add(item);
+                }
+                return list;
+            };
+            MethodInfo fillAreas = panelType.GetMethod("FillAreas", Members);
+            var areaBox = Named<ComboBox>("AreaBox");
+            var areaNote = Named<TextBlock>("AreaNote");
+            object parks = new object(), roads = new object();
+            const int extentKind = 1, layerKind = 2;
+            fillAreas.Invoke(panel, new object[] { listOf(new[] { choice(extentKind, "The current map extent", null),
+                choice(layerKind, "Parks", parks), choice(layerKind, "Roads", roads) }) });
+            areaBox.SelectedIndex = 1;
+            Check("study area: a layer the user chose is the study area", (areaBox.SelectedItem?.ToString() ?? "") == "Parks"
+                && areaNote.Text == "note of Parks", areaNote.Text);
+            fillAreas.Invoke(panel, new object[] { listOf(new[] { choice(extentKind, "The current map extent", null),
+                choice(layerKind, "Roads", roads), choice(layerKind, "Parks", parks) }) });
+            Check("... and stays so while the layer is in the active map, with no note about it",
+                (areaBox.SelectedItem?.ToString() ?? "") == "Parks" && areaNote.Text == "note of Parks", areaNote.Text);
+            fillAreas.Invoke(panel, new object[] { listOf(new[] { choice(extentKind, "The current map extent", null),
+                choice(layerKind, "Rivers", new object()) }) });
+            Check("... a layer that is no longer in the active map is named, with the study area that took its place",
+                areaNote.Text == "The study area \"Parks\" is not in the map that is active now, so the study area is now "
+                + "\"The current map extent\". note of The current map extent", areaNote.Text);
+            fillAreas.Invoke(panel, new object[] { listOf(new[] { choice(extentKind, "The current map extent", null),
+                choice(layerKind, "Rivers", new object()) }) });
+            Check("... and the note stays until the user chooses a study area",
+                areaNote.Text.StartsWith("The study area \"Parks\" is not in the map that is active now", StringComparison.Ordinal),
+                areaNote.Text);
+            areaBox.SelectedIndex = 1;
+            Check("... which ends it", (areaBox.SelectedItem?.ToString() ?? "") == "Rivers" && areaNote.Text == "note of Rivers",
+                areaNote.Text);
+            areaBox.SelectedIndex = areaBox.Items.Count - 1;      // the typed rectangle again, for what follows
+        }
+
         extremesBox.IsChecked = false;
         clockBox.SelectedIndex = 0;
         foreach (string box in new[] { "WestBox", "SouthBox", "EastBox", "NorthBox" })

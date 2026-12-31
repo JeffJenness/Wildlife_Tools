@@ -1,0 +1,512 @@
+{
+ "about": "What Gridded Wind Data offers. Written by gridded_wind.write_catalog from the engine's own lists and read by the add-in's window: do not edit it by hand.",
+ "ask_above_bytes": 500000000,
+ "ask_above_requests": 30,
+ "ask_above_seconds": 600.0,
+ "default_max_gb": 2.0,
+ "default_max_requests": 120,
+ "default_source": "NASA POWER (global, 1981 to now)",
+ "default_time_step": "Daily",
+ "most_requests": 2500,
+ "pause_seconds": 2.0,
+ "sources": [
+  {
+   "asked": "Read from NASA POWER's own data store in Amazon S3, which NASA's pages recommend for reading its data directly, and not asked of its web service. The store is in objects: each holds one of three variables (eastward wind, northward wind, speed) for a block of 15 by 15 cells and about 16 years of days, or for 30 by 30 cells and every month (as the store was arranged in December 2026). A run reads the objects that hold the study area, four at a time, and takes its dates from them. Where the dates are no more than half of the days (or months) an object holds, it fetches only the parts of the object that hold them, in two requests for each object: an object of days is packed in parts of about 146 days, and its first bytes say where each part is. Otherwise it fetches the whole object in one request (an object of days is about 1.5 MB). Either way it downloads more than it writes, and the number of requests follows from the size of the study area far more than from the dates.",
+   "cells": "0.5 degree of latitude by 0.625 degree of longitude (roughly 50 km).",
+   "citation": "NASA Prediction of Worldwide Energy Resources (POWER) Project, P. Stackhouse Jr. and F. Patadia. 2025. NASA POWER Data v10 (version 10.0.0). NASA Langley Research Center. https://power.larc.nasa.gov/ (Wind at 10 m: its parameters U10M, V10M and WS10M.)",
+   "coverage": "The whole globe, land and ocean.",
+   "days": "Days of local solar time as NASA POWER defines it (its LST time standard, the default of its daily service, and the one of the data this tool reads): by bands of longitude 15 degrees wide, with solar noon at the middle of each band.",
+   "direction": "NASA POWER gives the eastward and the northward wind themselves; this tool works the direction out from them.",
+   "fewer": "A smaller study area would take fewer requests. The dates matter little: one object holds many years, and takes two requests where it is read in part and one where it is read whole.",
+   "first_day": "1981-01-01",
+   "historic": false,
+   "key": "power",
+   "kind": "A reanalysis (NASA's MERRA-2): a weather model's reconstruction of the past, steered by observations. Its values are not measurements. The newest days, which NASA POWER does not have from MERRA-2 yet (about the last month), are from another model of NASA's, GEOS-IT: the file says which days those are.",
+   "label": "NASA POWER (global, 1981 to now)",
+   "last_day": "",
+   "links": [
+    {
+     "label": "NASA POWER",
+     "url": "https://power.larc.nasa.gov/"
+    },
+    {
+     "label": "What its days are (the page of its daily service)",
+     "url": "https://power.larc.nasa.gov/docs/services/api/temporal/daily/"
+    },
+    {
+     "label": "Its data in Amazon Web Services",
+     "url": "https://power.larc.nasa.gov/docs/services/aws/"
+    }
+   ],
+   "max_requests": 2500,
+   "name": "NASA POWER",
+   "not_offered": {
+    "3-day": "NASA POWER has no 3-day time step: that step is NOAA's own 3-day composite of a satellite's passes, which only the three satellites have."
+   },
+   "pace": "four at a time",
+   "period": "1 January 1981 to a few days before today (three days, when it was looked at in December 2026).",
+   "provider": "NASA Langley Research Center, the POWER project",
+   "steadiness": "Written, by the day and by the month: NASA POWER gives both the mean speed and the mean eastward and northward wind.",
+   "terms": "NASA POWER's data store carries the Creative Commons Attribution 4.0 International licence (CC BY 4.0) as its licence file, and a citation file that asks for the data to be cited as NASA POWER Data v10 (both read 29 December 2026). See NASA POWER's site for how it asks to be acknowledged.",
+   "time_notes": {
+    "Daily": "Each time step is one day, named by its date. Days of local solar time as NASA POWER defines it (its LST time standard, the default of its daily service, and the one of the data this tool reads): by bands of longitude 15 degrees wide, with solar noon at the middle of each band. The variable time_bnds holds the span of each step.",
+    "Monthly": "Each time step is one calendar month, named by its first day: NASA POWER's own monthly mean. The months are months of local solar time, as NASA POWER's days are: of its two sets of monthly values, this tool reads the one for local solar time, not the one for UTC. The variable time_bnds holds the span of each step."
+   },
+   "time_steps": [
+    "Daily",
+    "Monthly"
+   ],
+   "variable_notes": {
+    "Daily": {
+     "steady10": "The length of the mean eastward and northward wind divided by the mean wind speed: 1 where the wind came from one direction throughout, near 0 where it came from all directions alike. From NASA POWER's own mean vector and mean speed of the day.",
+     "u10": "Positive where the air moves toward the east. NASA POWER's own mean of the day (its parameter U10M).",
+     "v10": "Positive where the air moves toward the north. NASA POWER's own mean of the day (its parameter V10M).",
+     "wd10": "The direction of NASA POWER's mean eastward and northward wind of the day, worked out by this tool. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "ws10": "NASA POWER's own mean wind speed of the day (its parameter WS10M)."
+    },
+    "Monthly": {
+     "steady10": "The length of the mean eastward and northward wind divided by the mean wind speed: 1 where the wind came from one direction throughout, near 0 where it came from all directions alike. From NASA POWER's own mean vector and mean speed of the month.",
+     "u10": "Positive where the air moves toward the east. NASA POWER's own mean of the month (its parameter U10M).",
+     "v10": "Positive where the air moves toward the north. NASA POWER's own mean of the month (its parameter V10M).",
+     "wd10": "The direction of NASA POWER's mean eastward and northward wind of the month, worked out by this tool. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "ws10": "NASA POWER's own mean wind speed of the month (its parameter WS10M)."
+    }
+   },
+   "variables": {
+    "Daily": [
+     "u10",
+     "v10",
+     "ws10",
+     "wd10",
+     "steady10"
+    ],
+    "Monthly": [
+     "u10",
+     "v10",
+     "ws10",
+     "wd10",
+     "steady10"
+    ]
+   }
+  },
+  {
+   "asked": "Two requests (speed, direction) for each span of days; a long span of a large area is asked for in several parts.",
+   "cells": "1/24 degree (about 4 km).",
+   "citation": "Abatzoglou, J. T. 2013. Development of gridded surface meteorological data for ecological applications and modelling. International Journal of Climatology 33: 121-131. https://doi.org/10.1002/joc.3413",
+   "coverage": "The conterminous United States (the lower 48 states), land only.",
+   "days": "gridMET's own days, which end at about midnight Mountain Standard Time (0700 UTC of the next calendar day) over all of its area.",
+   "direction": "gridMET gives one mean speed and one mean direction for a day, and no components. This tool works the eastward and northward wind out from the two (u = -speed x sin(direction), v = -speed x cos(direction)), and says so in the file. gridMET's file calls the direction degrees clockwise from north without saying whether the wind comes from it or goes toward it; this tool reads it as the direction the wind comes FROM.",
+   "fewer": "A shorter span of dates, the monthly time step or a smaller study area would take fewer requests.",
+   "first_day": "1979-01-01",
+   "historic": false,
+   "key": "gridmet",
+   "kind": "Not measurements: gridMET's own page says its wind is interpolated from a weather model with cells of 32 km (NARR/NLDAS-2), which is too coarse to capture the influence of terrain on the wind at finer scales. The cells are finer than what the wind in them knows.",
+   "label": "gridMET (conterminous US, 1979 to now)",
+   "last_day": "",
+   "links": [
+    {
+     "label": "gridMET",
+     "url": "https://www.climatologylab.org/gridmet.html"
+    }
+   ],
+   "max_requests": 120,
+   "name": "gridMET",
+   "not_offered": {
+    "3-day": "gridMET has no 3-day time step: that step is NOAA's own 3-day composite of a satellite's passes, which only the three satellites have."
+   },
+   "pace": "one request at a time",
+   "period": "1 January 1979 to about two days before today. The newest values are provisional.",
+   "provider": "the Climatology Lab (climatologylab.org)",
+   "steadiness": "Not written by the day: a day has one speed and one direction. Written by the month, where it measures how the direction changed from day to day only.",
+   "terms": "gridMET's own page carries a CC0 public domain dedication: it says that its author has waived all copyright and related rights to gridMET, to the extent possible under law (read 29 December 2026). gridMET's files give the citation of Abatzoglou (2013).",
+   "time_notes": {
+    "Daily": "Each time step is one day, named by its date. gridMET's own days, which end at about midnight Mountain Standard Time (0700 UTC of the next calendar day) over all of its area. The variable time_bnds holds the span of each step.",
+    "Monthly": "Each time step is one calendar month, named by its first day, worked out by this tool from gridMET's days. gridMET's own days, which end at about midnight Mountain Standard Time (0700 UTC of the next calendar day) over all of its area. The variable time_bnds holds the span of each step."
+   },
+   "time_steps": [
+    "Daily",
+    "Monthly"
+   ],
+   "variable_notes": {
+    "Daily": {
+     "u10": "Positive where the air moves toward the east. Worked out by this tool from gridMET's mean wind speed and mean wind direction of the day (u = -speed x sin(direction), v = -speed x cos(direction)): gridMET itself holds no components. The vector therefore has the length of the day's mean SPEED. The mean of the wind's own components over a day is shorter than that wherever the wind turned during the day, and gridMET does not hold it.",
+     "v10": "Positive where the air moves toward the north. Worked out by this tool from gridMET's mean wind speed and mean wind direction of the day (u = -speed x sin(direction), v = -speed x cos(direction)): gridMET itself holds no components. The vector therefore has the length of the day's mean SPEED. The mean of the wind's own components over a day is shorter than that wherever the wind turned during the day, and gridMET does not hold it.",
+     "wd10": "gridMET's own mean wind direction of the day. gridMET's file gives the direction as degrees clockwise from north and does not say whether the wind comes from it or goes toward it. This tool reads it as the direction the wind comes FROM, the convention of meteorology; at one place in Kansas over 31 days it lay a median of 17 degrees from NASA POWER's direction the wind comes from (4 December 2026). The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "ws10": "gridMET's own mean wind speed of the day."
+    },
+    "Monthly": {
+     "steady10": "The length of the mean eastward and northward wind divided by the mean wind speed: 1 where the wind came from one direction throughout, near 0 where it came from all directions alike. Here it measures how the wind changed FROM DAY TO DAY only: gridMET holds one speed and one direction for a day, so the turning of the wind within a day is not in it, and the number is higher than a steadiness worked out from hourly winds would be.",
+     "u10": "Positive where the air moves toward the east. The mean, over the days of the month, of the component this tool worked out for each day from gridMET's mean wind speed and mean wind direction of that day (u = -speed x sin(direction), v = -speed x cos(direction)): gridMET itself holds no components. A month has a value only where every one of its days has.",
+     "v10": "Positive where the air moves toward the north. The mean, over the days of the month, of the component this tool worked out for each day from gridMET's mean wind speed and mean wind direction of that day (u = -speed x sin(direction), v = -speed x cos(direction)): gridMET itself holds no components. A month has a value only where every one of its days has.",
+     "wd10": "The direction of the month's mean eastward and northward wind (see u10 and v10). gridMET's file gives the direction as degrees clockwise from north and does not say whether the wind comes from it or goes toward it. This tool reads it as the direction the wind comes FROM, the convention of meteorology; at one place in Kansas over 31 days it lay a median of 17 degrees from NASA POWER's direction the wind comes from (4 December 2026). The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "ws10": "The mean of gridMET's mean wind speeds of the days of the month, worked out by this tool. A month has a value only where every one of its days has."
+    }
+   },
+   "variables": {
+    "Daily": [
+     "u10",
+     "v10",
+     "ws10",
+     "wd10"
+    ],
+    "Monthly": [
+     "u10",
+     "v10",
+     "ws10",
+     "wd10",
+     "steady10"
+    ]
+   }
+  },
+  {
+   "asked": "One request for each span of time steps; a long span of a large area is asked for in several parts, and a study area that lies across the Greenwich meridian in two.",
+   "cells": "0.25 degree.",
+   "citation": "NOAA NCEI Blended Sea Winds, version 2 (science quality), from NOAA CoastWatch, https://coastwatch.noaa.gov/cwn/products/noaa-ncei-experimental-blended-seawinds-nbs-v2.html",
+   "coverage": "The oceans of the whole globe. No values on land.",
+   "days": "NOAA's own daily mean, which NOAA stamps at 00:00 UTC of the date.",
+   "direction": "NOAA's file says the DIRECTION is from the ERA5 reanalysis, a weather model, not from the satellites: only the speed is measured. This tool works the direction out from NOAA's eastward and northward wind.",
+   "fewer": "A shorter span of dates, the monthly time step or a smaller study area would take fewer requests.",
+   "first_day": "1987-07-09",
+   "historic": false,
+   "key": "blended",
+   "kind": "A blend: NOAA makes the grid from the wind speeds that many satellites measured, by objective analysis (NOAA's words), so a cell has a value also where no satellite passed that day. In the days looked at for this tool, every cell at sea had a value every day.",
+   "label": "NOAA Blended Sea Winds (ocean, 1987 to now)",
+   "last_day": "",
+   "links": [
+    {
+     "label": "NOAA's page for the Blended Sea Winds",
+     "url": "https://coastwatch.noaa.gov/cwn/products/noaa-ncei-experimental-blended-seawinds-nbs-v2.html"
+    }
+   ],
+   "max_requests": 120,
+   "name": "NOAA Blended Sea Winds",
+   "not_offered": {
+    "3-day": "NOAA Blended Sea Winds has no 3-day time step: that step is NOAA's own 3-day composite of a satellite's passes, which only the three satellites have."
+   },
+   "pace": "one request at a time",
+   "period": "9 July 1987 to about a month before today (NOAA's science-quality series, version 2).",
+   "provider": "NOAA National Centers for Environmental Information, through NOAA CoastWatch",
+   "steadiness": "Not written: the speed is from satellites and the direction from a weather model, and the two do not agree cell by cell (the mean speed of a day was seen below the length of the day's mean vector).",
+   "terms": "NOAA's own words in the dataset: the data are publicly available for use with citation of the data source.",
+   "time_notes": {
+    "Daily": "Each time step is one day, named by its date. NOAA's own daily mean, which NOAA stamps at 00:00 UTC of the date. The variable time_bnds holds the span of each step.",
+    "Monthly": "Each time step is one calendar month, named by its first day: NOAA's own monthly mean. The variable time_bnds holds the span of each step."
+   },
+   "time_steps": [
+    "Daily",
+    "Monthly"
+   ],
+   "variable_notes": {
+    "Daily": {
+     "u10": "Positive where the air moves toward the east. NOAA's own mean of the day. NOAA's file says the direction of the wind is from the ERA5 reanalysis (a weather model), and the speed from satellites.",
+     "v10": "Positive where the air moves toward the north. NOAA's own mean of the day. NOAA's file says the direction of the wind is from the ERA5 reanalysis (a weather model), and the speed from satellites.",
+     "wd10": "The direction of NOAA's mean eastward and northward wind of the day, worked out by this tool. That wind's direction is from the ERA5 reanalysis, not from the satellites. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "ws10": "NOAA's own mean wind speed of the day, blended from the speeds that satellites measured."
+    },
+    "Monthly": {
+     "u10": "Positive where the air moves toward the east. NOAA's own mean of the month. NOAA's file says the direction of the wind is from the ERA5 reanalysis (a weather model), and the speed from satellites.",
+     "v10": "Positive where the air moves toward the north. NOAA's own mean of the month. NOAA's file says the direction of the wind is from the ERA5 reanalysis (a weather model), and the speed from satellites.",
+     "wd10": "The direction of NOAA's mean eastward and northward wind of the month, worked out by this tool. That wind's direction is from the ERA5 reanalysis, not from the satellites. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "ws10": "NOAA's own mean wind speed of the month, blended from the speeds that satellites measured."
+    }
+   },
+   "variables": {
+    "Daily": [
+     "u10",
+     "v10",
+     "ws10",
+     "wd10"
+    ],
+    "Monthly": [
+     "u10",
+     "v10",
+     "ws10",
+     "wd10"
+    ]
+   }
+  },
+  {
+   "asked": "One request for each span of time steps; a study area that lies across the 180th meridian is asked for in two.",
+   "cells": "One third of a degree. (NOAA's title for the dataset says 0.25 degree; the cells of its files are a third of a degree.)",
+   "citation": "ASCAT Metop-C wind composites, NOAA CoastWatch West Coast Node, https://coastwatch.noaa.gov/cwn/products/vector-winds-ascat-metop-abc.html",
+   "coverage": "The oceans of the whole globe. No values on land.",
+   "days": "Days of UTC: NOAA's composite of the satellite's passes in a day, which NOAA stamps at 12:00 UTC of the date.",
+   "direction": "NOAA gives the eastward and the northward wind as the satellite measured them; this tool works the direction out from them.",
+   "fewer": "A shorter span of dates, the monthly time step or a smaller study area would take fewer requests.",
+   "first_day": "2021-09-03",
+   "historic": false,
+   "key": "metop-c",
+   "kind": "Measurements by a microwave scatterometer, a radar on a satellite that is designed to measure the wind at the surface of the ocean (NOAA's description). A satellite passes over a place once or twice in a day at the most, and not every place every day: a cell it did not measure in a time step has no value. The radar is the ASCAT instrument on EUMETSAT's satellite Metop-C.",
+   "label": "ASCAT Metop-C (ocean, 2021 to now)",
+   "last_day": "",
+   "links": [
+    {
+     "label": "NOAA's page for the ASCAT winds",
+     "url": "https://coastwatch.noaa.gov/cwn/products/vector-winds-ascat-metop-abc.html"
+    }
+   ],
+   "max_requests": 120,
+   "name": "ASCAT Metop-C",
+   "not_offered": {},
+   "pace": "one request at a time",
+   "period": "3 September 2021 to about a day before today (one day, when it was looked at in December 2026).",
+   "provider": "NOAA CoastWatch, West Coast Node",
+   "steadiness": "Written, from NOAA's mean of the measured speeds and its mean vector. A day holds one or two passes of a place, so a day's steadiness is near 1 almost everywhere and says little; a month's says more.",
+   "terms": "NOAA's own words in each dataset: the data may be used and redistributed for free, and they are not intended for legal use, since they may contain inaccuracies.",
+   "time_notes": {
+    "3-day": "Each time step is three days of UTC, named by its first day: NOAA's own composite of the satellite's passes in those three days, which NOAA stamps at 12:00 UTC of the middle day. NOAA makes such a composite for every day; this file holds every third, so that no pass is in two time steps. The variable time_bnds holds the span of each step.",
+    "Daily": "Each time step is one day, named by its date. Days of UTC: NOAA's composite of the satellite's passes in a day, which NOAA stamps at 12:00 UTC of the date. The variable time_bnds holds the span of each step.",
+    "Monthly": "Each time step is one calendar month, named by its first day: NOAA's own monthly composite of the satellite's passes. The variable time_bnds holds the span of each step."
+   },
+   "time_steps": [
+    "Daily",
+    "3-day",
+    "Monthly"
+   ],
+   "variable_notes": {
+    "3-day": {
+     "steady10": "The length of the mean eastward and northward wind divided by the mean wind speed: 1 where the wind came from one direction throughout, near 0 where it came from all directions alike. Among the satellite's passes in the three days.",
+     "u10": "Positive where the air moves toward the east. NOAA's composite (the mean) of what the satellite measured in the three days.",
+     "v10": "Positive where the air moves toward the north. NOAA's composite (the mean) of what the satellite measured in the three days.",
+     "wd10": "The direction of NOAA's mean eastward and northward wind of the three days, worked out by this tool. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "ws10": "NOAA's mean of the wind speeds the satellite measured in the three days (NOAA calls it the modulus)."
+    },
+    "Daily": {
+     "steady10": "The length of the mean eastward and northward wind divided by the mean wind speed: 1 where the wind came from one direction throughout, near 0 where it came from all directions alike. Among the satellite's passes in the day: a day holds one or two passes of a place, so the number is near 1 almost everywhere and says little.",
+     "u10": "Positive where the air moves toward the east. NOAA's composite (the mean) of what the satellite measured in the day.",
+     "v10": "Positive where the air moves toward the north. NOAA's composite (the mean) of what the satellite measured in the day.",
+     "wd10": "The direction of NOAA's mean eastward and northward wind of the day, worked out by this tool. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "ws10": "NOAA's mean of the wind speeds the satellite measured in the day (NOAA calls it the modulus)."
+    },
+    "Monthly": {
+     "steady10": "The length of the mean eastward and northward wind divided by the mean wind speed: 1 where the wind came from one direction throughout, near 0 where it came from all directions alike. Among the satellite's passes in the month.",
+     "u10": "Positive where the air moves toward the east. NOAA's composite (the mean) of what the satellite measured in the month.",
+     "v10": "Positive where the air moves toward the north. NOAA's composite (the mean) of what the satellite measured in the month.",
+     "wd10": "The direction of NOAA's mean eastward and northward wind of the month, worked out by this tool. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "ws10": "NOAA's mean of the wind speeds the satellite measured in the month (NOAA calls it the modulus)."
+    }
+   },
+   "variables": {
+    "3-day": [
+     "u10",
+     "v10",
+     "ws10",
+     "wd10",
+     "steady10"
+    ],
+    "Daily": [
+     "u10",
+     "v10",
+     "ws10",
+     "wd10",
+     "steady10"
+    ],
+    "Monthly": [
+     "u10",
+     "v10",
+     "ws10",
+     "wd10",
+     "steady10"
+    ]
+   }
+  },
+  {
+   "asked": "Two requests (the wind, and its mean speed) for each span of time steps; a study area that lies across the Greenwich meridian is asked for in two parts.",
+   "cells": "0.25 degree.",
+   "citation": "ASCAT Metop-A wind composites, NOAA CoastWatch West Coast Node, https://coastwatch.noaa.gov/cwn/products/vector-winds-ascat-metop-abc.html",
+   "coverage": "The oceans from 75 degrees south to 75 degrees north. No values on land.",
+   "days": "Days of UTC: NOAA's composite of the satellite's passes in a day, which NOAA stamps at 12:00 UTC of the date.",
+   "direction": "NOAA gives the eastward and the northward wind as the satellite measured them; this tool works the direction out from them.",
+   "fewer": "A shorter span of dates, the monthly time step or a smaller study area would take fewer requests.",
+   "first_day": "2009-10-03",
+   "historic": true,
+   "key": "metop-a",
+   "kind": "Measurements by a microwave scatterometer, a radar on a satellite that is designed to measure the wind at the surface of the ocean (NOAA's description). A satellite passes over a place once or twice in a day at the most, and not every place every day: a cell it did not measure in a time step has no value. The radar is the ASCAT instrument on EUMETSAT's satellite Metop-A.",
+   "label": "ASCAT Metop-A (ocean, 2009 to 2021, historic)",
+   "last_day": "2022-10-24",
+   "links": [
+    {
+     "label": "NOAA's page for the ASCAT winds",
+     "url": "https://coastwatch.noaa.gov/cwn/products/vector-winds-ascat-metop-abc.html"
+    }
+   ],
+   "max_requests": 120,
+   "name": "ASCAT Metop-A",
+   "not_offered": {},
+   "pace": "one request at a time",
+   "period": "3 October 2009 to November 2021, when the satellite was taken out of service (NOAA's page). HISTORIC: no newer values will come. NOAA's server lists the dataset to October 2022.",
+   "provider": "NOAA CoastWatch, West Coast Node",
+   "steadiness": "Written, from NOAA's mean of the measured speeds and its mean vector. A day holds one or two passes of a place, so a day's steadiness is near 1 almost everywhere and says little; a month's says more.",
+   "terms": "NOAA's own words in each dataset: the data may be used and redistributed for free, and they are not intended for legal use, since they may contain inaccuracies.",
+   "time_notes": {
+    "3-day": "Each time step is three days of UTC, named by its first day: NOAA's own composite of the satellite's passes in those three days, which NOAA stamps at 12:00 UTC of the middle day. NOAA makes such a composite for every day; this file holds every third, so that no pass is in two time steps. The variable time_bnds holds the span of each step.",
+    "Daily": "Each time step is one day, named by its date. Days of UTC: NOAA's composite of the satellite's passes in a day, which NOAA stamps at 12:00 UTC of the date. The variable time_bnds holds the span of each step.",
+    "Monthly": "Each time step is one calendar month, named by its first day: NOAA's own monthly composite of the satellite's passes. The variable time_bnds holds the span of each step."
+   },
+   "time_steps": [
+    "Daily",
+    "3-day",
+    "Monthly"
+   ],
+   "variable_notes": {
+    "3-day": {
+     "steady10": "The length of the mean eastward and northward wind divided by the mean wind speed: 1 where the wind came from one direction throughout, near 0 where it came from all directions alike. Among the satellite's passes in the three days.",
+     "u10": "Positive where the air moves toward the east. NOAA's composite (the mean) of what the satellite measured in the three days.",
+     "v10": "Positive where the air moves toward the north. NOAA's composite (the mean) of what the satellite measured in the three days.",
+     "wd10": "The direction of NOAA's mean eastward and northward wind of the three days, worked out by this tool. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "ws10": "NOAA's mean of the wind speeds the satellite measured in the three days (NOAA calls it the modulus)."
+    },
+    "Daily": {
+     "steady10": "The length of the mean eastward and northward wind divided by the mean wind speed: 1 where the wind came from one direction throughout, near 0 where it came from all directions alike. Among the satellite's passes in the day: a day holds one or two passes of a place, so the number is near 1 almost everywhere and says little.",
+     "u10": "Positive where the air moves toward the east. NOAA's composite (the mean) of what the satellite measured in the day.",
+     "v10": "Positive where the air moves toward the north. NOAA's composite (the mean) of what the satellite measured in the day.",
+     "wd10": "The direction of NOAA's mean eastward and northward wind of the day, worked out by this tool. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "ws10": "NOAA's mean of the wind speeds the satellite measured in the day (NOAA calls it the modulus)."
+    },
+    "Monthly": {
+     "steady10": "The length of the mean eastward and northward wind divided by the mean wind speed: 1 where the wind came from one direction throughout, near 0 where it came from all directions alike. Among the satellite's passes in the month.",
+     "u10": "Positive where the air moves toward the east. NOAA's composite (the mean) of what the satellite measured in the month.",
+     "v10": "Positive where the air moves toward the north. NOAA's composite (the mean) of what the satellite measured in the month.",
+     "wd10": "The direction of NOAA's mean eastward and northward wind of the month, worked out by this tool. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "ws10": "NOAA's mean of the wind speeds the satellite measured in the month (NOAA calls it the modulus)."
+    }
+   },
+   "variables": {
+    "3-day": [
+     "u10",
+     "v10",
+     "ws10",
+     "wd10",
+     "steady10"
+    ],
+    "Daily": [
+     "u10",
+     "v10",
+     "ws10",
+     "wd10",
+     "steady10"
+    ],
+    "Monthly": [
+     "u10",
+     "v10",
+     "ws10",
+     "wd10",
+     "steady10"
+    ]
+   }
+  },
+  {
+   "asked": "Two requests (the wind, and its mean speed) for each span of time steps; a study area that lies across the Greenwich meridian is asked for in two parts.",
+   "cells": "0.125 degree.",
+   "citation": "Wind, QuikSCAT SeaWinds, 0.125 degree, Global, Science Quality, 1999-2009 (NOAA's title for the dataset), NOAA NMFS SWFSC ERD and NOAA CoastWatch: the datasets erdQSwind and erdQSdivmod of the ERDDAP server at coastwatch.pfeg.noaa.gov",
+   "coverage": "The oceans from 75 degrees south to 75 degrees north. No values on land.",
+   "days": "Days of UTC: NOAA's composite of the satellite's passes in a day, which NOAA stamps at 12:00 UTC of the date.",
+   "direction": "NOAA gives the eastward and the northward wind as the satellite measured them; this tool works the direction out from them.",
+   "fewer": "A shorter span of dates, the monthly time step or a smaller study area would take fewer requests.",
+   "first_day": "1999-07-21",
+   "historic": true,
+   "key": "quikscat",
+   "kind": "Measurements by a microwave scatterometer, a radar on a satellite that is designed to measure the wind at the surface of the ocean (NOAA's description). A satellite passes over a place once or twice in a day at the most, and not every place every day: a cell it did not measure in a time step has no value. The radar is the SeaWinds instrument on NASA's satellite QuikSCAT.",
+   "label": "QuikSCAT (ocean, 1999 to 2009, historic)",
+   "last_day": "2009-11-21",
+   "links": [],
+   "max_requests": 120,
+   "name": "QuikSCAT",
+   "not_offered": {},
+   "pace": "one request at a time",
+   "period": "21 July 1999 to 21 November 2009, the whole of NOAA's dataset. HISTORIC: the dataset is closed, and no newer values will come.",
+   "provider": "NOAA CoastWatch, West Coast Node",
+   "steadiness": "Written, from NOAA's mean of the measured speeds and its mean vector. A day holds one or two passes of a place, so a day's steadiness is near 1 almost everywhere and says little; a month's says more.",
+   "terms": "NOAA's own words in each dataset: the data may be used and redistributed for free, and they are not intended for legal use, since they may contain inaccuracies.",
+   "time_notes": {
+    "3-day": "Each time step is three days of UTC, named by its first day: NOAA's own composite of the satellite's passes in those three days, which NOAA stamps at 12:00 UTC of the middle day. NOAA makes such a composite for every day; this file holds every third, so that no pass is in two time steps. The variable time_bnds holds the span of each step.",
+    "Daily": "Each time step is one day, named by its date. Days of UTC: NOAA's composite of the satellite's passes in a day, which NOAA stamps at 12:00 UTC of the date. The variable time_bnds holds the span of each step.",
+    "Monthly": "Each time step is one calendar month, named by its first day: NOAA's own monthly composite of the satellite's passes. The variable time_bnds holds the span of each step."
+   },
+   "time_steps": [
+    "Daily",
+    "3-day",
+    "Monthly"
+   ],
+   "variable_notes": {
+    "3-day": {
+     "steady10": "The length of the mean eastward and northward wind divided by the mean wind speed: 1 where the wind came from one direction throughout, near 0 where it came from all directions alike. Among the satellite's passes in the three days.",
+     "u10": "Positive where the air moves toward the east. NOAA's composite (the mean) of what the satellite measured in the three days.",
+     "v10": "Positive where the air moves toward the north. NOAA's composite (the mean) of what the satellite measured in the three days.",
+     "wd10": "The direction of NOAA's mean eastward and northward wind of the three days, worked out by this tool. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "ws10": "NOAA's mean of the wind speeds the satellite measured in the three days (NOAA calls it the modulus)."
+    },
+    "Daily": {
+     "steady10": "The length of the mean eastward and northward wind divided by the mean wind speed: 1 where the wind came from one direction throughout, near 0 where it came from all directions alike. Among the satellite's passes in the day: a day holds one or two passes of a place, so the number is near 1 almost everywhere and says little.",
+     "u10": "Positive where the air moves toward the east. NOAA's composite (the mean) of what the satellite measured in the day.",
+     "v10": "Positive where the air moves toward the north. NOAA's composite (the mean) of what the satellite measured in the day.",
+     "wd10": "The direction of NOAA's mean eastward and northward wind of the day, worked out by this tool. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "ws10": "NOAA's mean of the wind speeds the satellite measured in the day (NOAA calls it the modulus)."
+    },
+    "Monthly": {
+     "steady10": "The length of the mean eastward and northward wind divided by the mean wind speed: 1 where the wind came from one direction throughout, near 0 where it came from all directions alike. Among the satellite's passes in the month.",
+     "u10": "Positive where the air moves toward the east. NOAA's composite (the mean) of what the satellite measured in the month.",
+     "v10": "Positive where the air moves toward the north. NOAA's composite (the mean) of what the satellite measured in the month.",
+     "wd10": "The direction of NOAA's mean eastward and northward wind of the month, worked out by this tool. The direction is the one the wind comes FROM, in degrees clockwise from north (90 = from the east). A cell with no wind to speak of has no direction and holds the no-data value, never 0.",
+     "ws10": "NOAA's mean of the wind speeds the satellite measured in the month (NOAA calls it the modulus)."
+    }
+   },
+   "variables": {
+    "3-day": [
+     "u10",
+     "v10",
+     "ws10",
+     "wd10",
+     "steady10"
+    ],
+    "Daily": [
+     "u10",
+     "v10",
+     "ws10",
+     "wd10",
+     "steady10"
+    ],
+    "Monthly": [
+     "u10",
+     "v10",
+     "ws10",
+     "wd10",
+     "steady10"
+    ]
+   }
+  }
+ ],
+ "time_steps": [
+  "Daily",
+  "3-day",
+  "Monthly"
+ ],
+ "together": 4,
+ "variables": [
+  {
+   "code": "u10",
+   "label": "Eastward wind at 10 m",
+   "units": "m s-1"
+  },
+  {
+   "code": "v10",
+   "label": "Northward wind at 10 m",
+   "units": "m s-1"
+  },
+  {
+   "code": "ws10",
+   "label": "Wind speed at 10 m",
+   "units": "m s-1"
+  },
+  {
+   "code": "wd10",
+   "label": "Wind direction at 10 m",
+   "units": "degree"
+  },
+  {
+   "code": "steady10",
+   "label": "Wind steadiness at 10 m",
+   "units": "1"
+  }
+ ]
+}

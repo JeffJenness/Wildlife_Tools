@@ -47,6 +47,7 @@ namespace WildlifeTools.OnlineData.Stations
         private int _toolMessages;
         private bool _toolSaidCancelled;
         private StationsActions.Request _listed;     // the request the list on tab 2 answers
+        private StationListing _listing;             // that list, as the tool wrote it
         private StationsActions.FolderChoice _folder; // the folder the box was last filled in with
         private List<ElementCode> _codes = new List<ElementCode>();
         private ElementCodesWindow _codesWindow;
@@ -273,6 +274,7 @@ namespace WildlifeTools.OnlineData.Stations
                     _rows.Add(row);
                 }
                 _listed = r;
+                _listing = listing;
                 _codes = listing.Codes;
                 CodesButton.IsEnabled = _codes.Count > 0;
                 _codesWindow?.Fill(_codes, r.TimeStep == StationsActions.StepHourly);
@@ -376,6 +378,28 @@ namespace WildlifeTools.OnlineData.Stations
                 {
                     SetStatus(OnlineReplace.NotStarted);
                     return;
+                }
+                // The window has no box for the largest download: it asks before a large one, and a Yes allows
+                // it (Jeff, 29 December 2026).
+                string large = StationsActions.LargeDownloadQuestion(_rows.Where(x => x.Use), _listing, r.KeepDownloads,
+                                                                     out long mayDownload);
+                if (large != null)
+                {
+                    bool yes;
+                    try
+                    {
+                        yes = StationsActions.Confirm(large);
+                    }
+                    catch (Exception)
+                    {
+                        yes = false;            // nobody could be asked: a large download is not started unasked
+                    }
+                    if (!yes)
+                    {
+                        SetStatus(StationsActions.LargeNotStarted);
+                        return;
+                    }
+                    r.MaxDownloadGb = StationsActions.MaxGbFor(mayDownload);
                 }
                 if (await RunToolAsync(r))
                 {

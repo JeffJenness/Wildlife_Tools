@@ -247,6 +247,58 @@
       }
     },
     {
+      "slug": "gridded_wind",
+      "title": "Gridded Wind Data",
+      "released": false,
+      "what": [
+        "\"Gridded Wind Data\" writes the wind at 10 m for a study area as one netCDF file, by the day, by the month or (for three satellites) by NOAA's 3-day composites, from one of six sources: NASA POWER, gridMET, NOAA's Blended Sea Winds, and the scatterometers ASCAT Metop-C, ASCAT Metop-A and QuikSCAT as NOAA CoastWatch serves them.  It asks the source's public server for the cells of the study area, one request at a time with a pause after each, and writes the eastward and northward wind, the speed, the direction the wind comes FROM, and a steadiness where the source truly gives both a mean speed and a mean vector.  gridMET holds a speed and a direction only: its components are worked out by the tool and marked so.  The cells are the source's own and are never resampled.  No source needs an account or a key.",
+        "It is a geoprocessing tool in a Python toolbox, and it is also the last step of a window of the add-in, which builds the request and then runs the geoprocessing tool."
+      ],
+      "classes": [
+        "GriddedWindData"
+      ],
+      "engines": [
+        [
+          "gridded_wind.py",
+          "The tool's engine."
+        ],
+        [
+          "era5_climate.py",
+          "The engine of ERA5 Climate Data.  This tool uses some of its code (the study area's rectangle in degrees, the wind's direction and steadiness from components, the areas of cells): under review so far as this tool uses it."
+        ]
+      ],
+      "code": [
+        [
+          "WildlifeTools\\OnlineData\\Wind\\",
+          "The tool's window (C#, WPF).  The window cannot be opened here: review it by reading."
+        ]
+      ],
+      "pages": [
+        [
+          "data-tools/gridded-wind-data.html",
+          "The tool's help page."
+        ]
+      ],
+      "context_pages": [
+        [
+          "data-tools/about-online-datasets.html",
+          "A page about all the online data tools of the add-in."
+        ]
+      ],
+      "files": [],
+      "datasets": [],
+      "run_notes": [
+        "No answer of a provider's server is in this folder.  `claude_tests\\wind_stand_in.py` is a stand-in that answers as the six sources' servers were seen to answer in December 2026 (their axes, their file layouts, what they refuse), with made-up wind whose right result is known: run the engine against it, or against answers that you make yourself."
+      ],
+      "web": {
+        "hosts": [],
+        "live": "",
+        "never": "",
+        "caps": "",
+        "note": "The sources are free public servers that many people share, and the owner asks that they not be loaded for a review.  Nothing of this tool is run against them here: the guard refuses their hosts.  Review the code that makes requests by reading it, and by running the engine against the stand-in."
+      }
+    },
+    {
       "slug": "prism_climate",
       "title": "PRISM Climate Data",
       "released": true,

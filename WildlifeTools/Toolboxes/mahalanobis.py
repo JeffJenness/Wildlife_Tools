@@ -2762,6 +2762,105 @@ def lyrx_dir_for(ws):
     return ws
 
 
+# The kinds of workspace whose connection, in a layer file, is a path on disk. An enterprise geodatabase's is
+# a server and a database name, which say nothing of where a dataset is.
+_LYRX_PATH_FACTORIES = ("filegdb", "raster", "shapefile")
+
+
+def lyrx_dataset(lyrx):
+    """The dataset a layer file is of: ``(workspace, dataset)`` of the first data connection in it, the
+    workspace as a whole path without a separator at its end (a geodatabase, or the folder of a raster file
+    or a shapefile) and the dataset as it is named there (with its feature dataset, if it is in one). None
+    when the file cannot be read, has no data connection, or its workspace is not a path on disk.
+
+    Measured 29 December 2026: Save To Layer File writes ``DATABASE=`` and then the whole path, or a path
+    that starts at the layer file's own folder (``DATABASE=.\\A.gdb``); both are read here."""
+    try:
+        with open(lyrx, encoding="utf-8") as f:
+            doc = json.load(f)
+    except Exception:                                            # noqa: BLE001
+        return None
+    found = []
+
+    def walk(o):
+        if found:
+            return
+        if isinstance(o, dict):
+            if isinstance(o.get("workspaceConnectionString"), str) and isinstance(o.get("dataset"), str):
+                found.append(o)
+                return
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    walk(doc)
+    if not found:
+        return None
+    c = found[0]
+    if str(c.get("workspaceFactory") or "").lower() not in _LYRX_PATH_FACTORIES:
+        return None
+    where = None
+    for part in c["workspaceConnectionString"].split(";"):
+        key, _eq, value = part.partition("=")
+        if key.strip().upper() == "DATABASE" and value.strip():
+            where = value.strip()
+    if not where:
+        return None
+    where = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(lyrx)), where))
+    name = c["dataset"]
+    if isinstance(c.get("featureDataset"), str) and c["featureDataset"]:
+        name = c["featureDataset"] + "\\" + name
+    return where.rstrip("\\"), name
+
+
+def shared_lyrx_words(lyrx, dataset):
+    """What a run says when the layer file it is about to replace is ANOTHER dataset's, or None when it is
+    this dataset's own, or when that cannot be told.
+
+    A layer file of a dataset in a geodatabase is kept in the folder that holds the geodatabase (a layer file
+    cannot be inside one), under the dataset's name. So outputs of one name in two geodatabases of one folder
+    share a single layer file, and each run replaces it. The data are untouched; the run did not say that it
+    had happened (tracker entry 19; Jeff, 29 December 2026: "OK, but state this happened in the messages")."""
+    was = lyrx_dataset(lyrx)
+    if was is None:
+        return None
+    now = str(dataset or "").replace("/", "\\").rstrip("\\")
+    if not now or is_memory_workspace(now):
+        return None
+    end = container_end(now, (".gdb",))
+    if end < 0 and container_end(now) >= 0:
+        return None                          # an enterprise geodatabase: its connection is not a path
+    mine = now[:end] if end >= 0 else os.path.dirname(now)
+    if not mine:
+        return None
+
+    def same(a, b):
+        return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+    if same(was[0], mine):
+        return None
+    return ("The symbology layer file {} was the one of {}, another dataset of the same name. The layer file of "
+            "a dataset in a geodatabase is kept in the folder that holds the geodatabase, under the dataset's "
+            "name, so datasets of one name in the geodatabases of one folder share a single layer file. It is "
+            "now the layer file of {}. The data of both datasets are as they were. To keep a layer file for "
+            "each, give one of the outputs another name.".format(lyrx, os.path.join(was[0], was[1]), now))
+
+
+def say_shared_lyrx(lyrx, dataset, messages=None):
+    """Says ``shared_lyrx_words`` as an ordinary message, and returns the words (None when there are none).
+    Called just before a layer file is replaced. It never raises: a layer file is a convenience, and a run
+    does not fail over what is said of one."""
+    try:
+        words = shared_lyrx_words(lyrx, dataset)
+        if words and messages is not None:
+            messages.addMessage(words)
+        return words
+    except Exception:                                            # noqa: BLE001
+        return None
+
+
 def ensure_label_class(lyrx, messages=None):
     """Give every feature layer in ``lyrx`` a default label class if it has
     none, and return ``lyrx`` (unchanged on any failure).
@@ -3180,6 +3279,7 @@ def default_stretch_lyrx(out_raster, colors, messages=None):
             pass
         arcpy.management.MakeRasterLayer(path, tmp)
         if os.path.exists(out_lyrx):      # SaveToLayerFile refuses to overwrite
+            say_shared_lyrx(out_lyrx, path, messages)
             os.remove(out_lyrx)
         arcpy.management.SaveToLayerFile(tmp, out_lyrx, "ABSOLUTE")
     except Exception as e:
@@ -3267,6 +3367,7 @@ def default_aspect_lyrx(out_raster, messages=None):
             pass
         arcpy.management.MakeRasterLayer(path, tmp)
         if os.path.exists(out_lyrx):      # SaveToLayerFile refuses to overwrite
+            say_shared_lyrx(out_lyrx, path, messages)
             os.remove(out_lyrx)
         arcpy.management.SaveToLayerFile(tmp, out_lyrx, "ABSOLUTE")
     except Exception as e:
@@ -3363,6 +3464,7 @@ def default_unique_value_lyrx(out_raster, classes, field="Class_Name",
             pass
         arcpy.management.MakeRasterLayer(path, tmp)
         if os.path.exists(out_lyrx):      # SaveToLayerFile refuses to overwrite
+            say_shared_lyrx(out_lyrx, path, messages)
             os.remove(out_lyrx)
         arcpy.management.SaveToLayerFile(tmp, out_lyrx, "ABSOLUTE")
     except Exception as e:
@@ -3481,6 +3583,7 @@ def default_unclassed_lyrx(fc, field, colors, messages=None):
             pass
         arcpy.management.MakeFeatureLayer(path, tmp)
         if os.path.exists(out_lyrx):      # SaveToLayerFile refuses to overwrite
+            say_shared_lyrx(out_lyrx, path, messages)
             os.remove(out_lyrx)
         arcpy.management.SaveToLayerFile(tmp, out_lyrx, "ABSOLUTE")
     except Exception as e:
@@ -3927,6 +4030,7 @@ def write_raster_layer_file(out_raster, messages, stretch_stats=None, template=N
             pass
         arcpy.management.MakeRasterLayer(out_raster, tmp)
         if os.path.exists(out_lyrx):      # SaveToLayerFile refuses to overwrite
+            say_shared_lyrx(out_lyrx, getattr(desc, "catalogPath", None) or os.path.join(ws, name), messages)
             os.remove(out_lyrx)
         arcpy.management.SaveToLayerFile(tmp, out_lyrx, "RELATIVE")
     except Exception as e:

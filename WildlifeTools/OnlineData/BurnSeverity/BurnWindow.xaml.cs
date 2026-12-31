@@ -51,6 +51,7 @@ namespace WildlifeTools.OnlineData.BurnSeverity
             global::WildlifeTools.Corridor.JennessIcon.Apply(this);
             WindowFit.Apply(this);     // never larger than the screen
             panel.CloseRequested += (_, _) => Close();
+            global::WildlifeTools.OnlineData.OnlineClose.AskBeforeClosing(this, () => panel.IsRunning, BurnActions.Title(panel.Program));
             HookMapEvents();
             Closed += (_, _) =>
             {

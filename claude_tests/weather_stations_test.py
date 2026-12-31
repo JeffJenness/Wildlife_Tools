@@ -286,6 +286,19 @@ check("download: the sentence when all is kept, old or new",
       W.download_words(W.DownloadSizes(0, 0, 18, 12000000)))
 check("download: the window's list carries the sentence", listing["download_words"] == W.download_words(
     p.download_sizes(cat.folder)), listing.get("download_words"))
+# what a run may download for each station, for the window's question before a large download (Jeff, 29 December 2026)
+_by = p.sizes_by_station(_sz_dir)
+check("download, by station: every file is counted once, under the station whose ID the run reads it for",
+      sum(n for n, _b in _by.values()) == _sizes_old.new_files + _sizes_old.kept_files
+      and abs(sum(b for _n, b in _by.values()) - (_sizes_old.new_bytes + _sizes_old.kept_bytes)) <= len(_by)
+      and set(_by) <= {s.id for s in list(p.daily) + list(p.hourly)}, (_by, _sizes_old))
+check("download, by station: the hourly files of a daily station's own ID are counted with that station",
+      _by["ZZ000000001"][0] >= 2, _by.get("ZZ000000001"))
+check("download, by station: the window's list has them for each station, and when to ask",
+      all(isinstance(r.get("download_files"), int) and isinstance(r.get("download_bytes"), int) for r in listing["stations"])
+      and abs(sum(r["download_bytes"] for r in listing["stations"]) - listing["estimate_bytes"]) <= len(listing["stations"])
+      and listing["ask_above_bytes"] == 500000000 and listing["ask_above_seconds"] == 600.0
+      and listing["pause_seconds"] == W.PAUSE, [(r["id"], r.get("download_files"), r.get("download_bytes")) for r in listing["stations"]])
 codes = {c["code"]: c for c in listing["codes"]}
 on_list = {c for r in listing["stations"] for c in r["elements"]}
 check("listing for the window: what each code means, every named element and the ones the stations have",
@@ -998,6 +1011,33 @@ with pointed_at(web):
     check("note: how many built days have precipitation", note is not None and "have precipitation" in note, note)
     lines = W.report_lines(res)
     check("report: the warning is a warning", any(w and "incomplete" in t for t, w in lines), lines)
+    # the day a station goes over to built days (Jeff, 29 December 2026)
+    note = W.switch_note(res)
+    check("switch: the run names the first built day of each station, one day for every variable, as a note",
+          note is not None and note.startswith("At 1 station the GHCN-Daily record stops before the last date of the run")
+          and "The first built day: ZZ000000001 2025-06-21." in note and "Hours_From" in note
+          and "NOT in the output" not in note and not W.switch_lost(res)
+          and (note, False) in lines, (note, lines))
+    check("switch: a run with no such station says nothing of it",
+          W.switch_note(types.SimpleNamespace(used={"ZZ000000002": res.used["ZZ000000002"]})) is None)
+    # a daily file that goes on after its last core element with another element only: the built days replace
+    # those days whole, and until now nothing said that the file's values of those days are not in the output
+    _later = list(weather_stand_in.S1_ROWS) + [(D(2025, 6, 25), {"WT03": (1, "", "", "S")}), (D(2025, 7, 2), {"WT03": (1, "", "", "S")})]
+    noaa.files["/access/ZZ000000001.csv"] = weather_stand_in.daily_csv("ZZ000000001", _later, ["PRCP", "TMAX", "TMIN", "WT03"]).encode("utf-8")
+    res_sw = W.collect(p, os.path.join(work, "switch"), clock=W.CLOCK_UTC, service=svc)
+    noaa.files["/access/ZZ000000001.csv"] = S1_CSV.encode("utf-8")
+    s1w = {r.day: r for r in res_sw.rows if r.series == "ZZ000000001"}
+    u = res_sw.used["ZZ000000001"]
+    check("switch: days after the file's last core element are built days whole, and the run counts what they replaced",
+          s1w[D(2025, 6, 25)].source == W.SOURCE_HOURS and "WT03" not in s1w[D(2025, 6, 25)].values
+          and u.data_ends == D(2025, 6, 20) and u.hours_from == D(2025, 6, 21) and u.replaced_days == 2
+          and dict(u.replaced_codes) == {"WT03": 2},
+          (s1w[D(2025, 6, 25)].source, u.data_ends, u.hours_from, u.replaced_days, dict(u.replaced_codes)))
+    note = W.switch_note(res_sw)
+    check("switch: ... and WARNS, with the station, the days and the elements",
+          note is not None and "core element (TMAX, TMIN, TAVG, PRCP, SNOW, SNWD)" in note
+          and "those values are NOT in the output: ZZ000000001 (2 days: WT03 2)." in note
+          and (note, True) in W.report_lines(res_sw), note)
     n_req = len(web.requests)
     res_again = W.collect(p, folder, clock=W.CLOCK_UTC, service=svc)
     check("collect again: kept files are used; NOAA is asked again only for files it did not have",

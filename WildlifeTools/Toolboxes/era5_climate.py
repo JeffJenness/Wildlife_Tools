@@ -2768,13 +2768,25 @@ def _wait(service, job, ask, cancelled, tell, max_wait_minutes, failing=None, ba
         if status == "successful":
             return waited
         if status in ("failed", "dismissed", "rejected"):
-            raise Era5Error("Copernicus could not make the data of {} (its word for the request: {}).{}".format(
-                ask.words(), status, " " + said if said else ""))
+            # The message relays what Copernicus says of the request, and says so when it says nothing (Jeff,
+            # 29 December 2026: the help promised "its reason", and no real failed request has been seen).
+            raise Era5Error("Copernicus could not make the data of {} (its word for the request: {}). {}".format(
+                ask.words(), status, failed_words(said)))
         if waited > max_wait_minutes * 60.0:
             raise Era5Error("Copernicus had not finished the request for {} after {}. Its queue is long right "
                             "now: run again later.".format(ask.words(), span(waited)))
         _sleep(waits[min(k, len(waits) - 1)], cancelled)
         k += 1
+
+
+NO_REASON = "Copernicus gave no reason."
+
+
+def failed_words(said):
+    """What a run says of a request that Copernicus failed, refused or dismissed: Copernicus's own words about
+    it, or that it gave none."""
+    said = " ".join(str(said or "").split())
+    return "Copernicus said: " + said if said else NO_REASON
 
 
 NOT_REMOVED = ("The request could not be taken out of Copernicus's queue, because Copernicus could not be "
@@ -3507,7 +3519,10 @@ def clock_words(seconds):
     return "{} s".format(s) if s < 60 else "{} min {:02d} s".format(s // 60, s % 60)
 
 
-def _degrees_box(extent, sr, notes):
+PAST_180 = "The longitudes of the file run on past 180 in the same way, as those of Copernicus's own files do."
+
+
+def _degrees_box(extent, sr, notes, past_180=PAST_180):
     """The rectangle of an extent whose numbers are degrees (no coordinate system, or a geographic one). Its
     longitudes may run across the 180th meridian: an east edge past 180, or a west edge below -180. The
     rectangle is given back with its west edge between -180 and 180 and its east edge past 180 where it
@@ -3536,10 +3551,9 @@ def _degrees_box(extent, sr, notes):
             pass                                                 # the numbers as they are
     if east > 180.0 or west < -180.0:
         notes.append("The rectangle lies across the 180th meridian: it runs from {} to {} degrees of longitude{}. "
-                     "The longitudes of the file run on past 180 in the same way, as those of Copernicus's own "
-                     "files do.".format(_lon_words(west), _lon_words(east),
-                                        "" if turn == 0.0 else " (it was given as {} to {})".format(
-                                            _num(x0), _num(x1))))
+                     "{}".format(_lon_words(west), _lon_words(east),
+                                 "" if turn == 0.0 else " (it was given as {} to {})".format(_num(x0), _num(x1)),
+                                 past_180))
     return (west, south, east, north)
 
 
@@ -3552,7 +3566,7 @@ NO_CS_LAYER_NOTE = (
     "and run the tool again.")
 
 
-def study_area_box(layer=None, extent=None, notes=None):
+def study_area_box(layer=None, extent=None, notes=None, past_180=PAST_180):
     """The rectangle (west, south, east, north) on WGS 84 that holds a layer's features (points, polylines or
     polygons; its selection and definition query are honored) or an extent.
 
@@ -3597,7 +3611,7 @@ def study_area_box(layer=None, extent=None, notes=None):
                 raise Era5Error(BAD_BOX if known else
                                 "The rectangle has no coordinate system and its numbers are not degrees of "
                                 "longitude and latitude. " + BAD_BOX)
-            return _degrees_box(extent, sr if known else None, notes)
+            return _degrees_box(extent, sr if known else None, notes, past_180)
         geoms.append(arcpy.Polygon(arcpy.Array([
             arcpy.Point(extent.XMin, extent.YMin), arcpy.Point(extent.XMin, extent.YMax),
             arcpy.Point(extent.XMax, extent.YMax), arcpy.Point(extent.XMax, extent.YMin),
@@ -3640,10 +3654,9 @@ def study_area_box(layer=None, extent=None, notes=None):
         west, east = _placed(west, east)
         notes.append(
             "The study area lies on both sides of the 180th meridian, so its rectangle is taken across that "
-            "meridian: from {} to {} degrees of longitude, {} degrees wide. The longitudes of the file run on "
-            "past 180 in the same way, as those of Copernicus's own files do. For the band the other way round, "
+            "meridian: from {} to {} degrees of longitude, {} degrees wide. {} For the band the other way round, "
             "through the Greenwich meridian ({} degrees wide), give a rectangle as the study area instead: west "
-            "{}, east {}.".format(_lon_words(west), _lon_words(east), _num(east - west),
+            "{}, east {}.".format(_lon_words(west), _lon_words(east), _num(east - west), past_180,
                                   _num(plain[1] - plain[0]), _num(plain[0]), _num(plain[1])))
         return (west, min(ys), east, max(ys))
     if other is not None:
@@ -3714,7 +3727,8 @@ def _run(out_nc, study_area=None, extent=None, messages=None, maps=None, own_lay
 
     def callers(path):
         names = own_layers(path) if callable(own_layers) else own_layers
-        return P.layer_callers(path, maps, names)
+        # (the group of an earlier run's layers goes with them when it is left empty: P.layers_as_group)
+        return P.layer_callers(path, maps, names, empty_groups=True)
 
     choices.setdefault("layer_callers", callers)
     if "overwrite" not in choices:

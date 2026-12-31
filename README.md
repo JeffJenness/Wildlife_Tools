@@ -315,6 +315,14 @@ marked as windows have a window and a geoprocessing tool of the same name:
   Climate Data Store, by hour, day or month: temperature, precipitation,
   snow, wind, soil water, ocean waves and more, written to one netCDF file
   with a time dimension. Needs a free Copernicus account.
+- **Gridded Wind Data** *(window)* – the wind at 10 m for a study area, from
+  one of six sources: NASA POWER (the whole globe), gridMET (the conterminous
+  United States), NOAA's Blended Sea Winds, and the satellite scatterometers
+  ASCAT Metop-C, ASCAT Metop-A and QuikSCAT (the oceans), by day, by month or,
+  for the satellites, by NOAA's 3-day composites. One netCDF file with a time
+  dimension holds the eastward and northward wind, the wind speed and the
+  direction the wind comes from, on each source's own cells. No account is
+  needed.
 - **Weather Station Data** *(window)* – records of NOAA's weather stations
   for a study area anywhere in the world (GHCN-Daily and GHCNh), by day, month
   or hour, every element a station records: a point feature class of the

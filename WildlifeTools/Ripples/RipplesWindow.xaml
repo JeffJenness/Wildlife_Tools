@@ -403,23 +403,24 @@
 
           <!-- The water: a picture painted for every frame while it moves, in the middle of the space the window gives it. -->
           <Grid x:Name="host" Grid.Row="0" Background="Transparent" ClipToBounds="True" SizeChanged="OnHostSized">
-            <!-- The ornaments in the four corners of the square around the circular pond (the left ones, and the same turned over for the right); not there for the rounded rectangle. -->
-            <Viewbox x:Name="ornaments" HorizontalAlignment="Center" VerticalAlignment="Center" Stretch="Fill" IsHitTestVisible="False">
-              <Canvas x:Name="leafCanvas" Width="2000" Height="2000">
-                <Path Data="{StaticResource CornerOrnamentTop}" Fill="{StaticResource LeafBrush}" />
-                <Path Data="{StaticResource CornerOrnamentTop}" Fill="{StaticResource LeafBrush}">
-                  <Path.RenderTransform>
-                    <ScaleTransform ScaleX="-1" CenterX="1000" />
-                  </Path.RenderTransform>
-                </Path>
-                <Path Data="{StaticResource CornerOrnamentBottom}" Fill="{StaticResource LeafBrush}" />
-                <Path Data="{StaticResource CornerOrnamentBottom}" Fill="{StaticResource LeafBrush}">
-                  <Path.RenderTransform>
-                    <ScaleTransform ScaleX="-1" CenterX="1000" />
-                  </Path.RenderTransform>
-                </Path>
-              </Canvas>
-            </Viewbox>
+            <!-- The design of the ornaments in the four corners of the square around the circular pond (the left ones, and the same turned over for the right).
+                 It is never drawn itself: the window makes one picture of it at the size it has on the screen (DrawOrnaments) and shows that in "ornaments" below. -->
+            <Canvas x:Name="leafCanvas" Width="2000" Height="2000" Visibility="Collapsed" IsHitTestVisible="False">
+              <Path Data="{StaticResource CornerOrnamentTop}" Fill="{StaticResource LeafBrush}" />
+              <Path Data="{StaticResource CornerOrnamentTop}" Fill="{StaticResource LeafBrush}">
+                <Path.RenderTransform>
+                  <ScaleTransform ScaleX="-1" CenterX="1000" />
+                </Path.RenderTransform>
+              </Path>
+              <Path Data="{StaticResource CornerOrnamentBottom}" Fill="{StaticResource LeafBrush}" />
+              <Path Data="{StaticResource CornerOrnamentBottom}" Fill="{StaticResource LeafBrush}">
+                <Path.RenderTransform>
+                  <ScaleTransform ScaleX="-1" CenterX="1000" />
+                </Path.RenderTransform>
+              </Path>
+            </Canvas>
+            <!-- The picture of the ornaments; not there for the rounded rectangle. -->
+            <Image x:Name="ornaments" HorizontalAlignment="Center" VerticalAlignment="Center" Stretch="Fill" IsHitTestVisible="False" />
             <Image x:Name="pond" HorizontalAlignment="Center" VerticalAlignment="Center" Stretch="Fill"
                    RenderOptions.BitmapScalingMode="Linear"
                    MouseMove="OnPondMove" MouseLeave="OnPondLeave" MouseLeftButtonDown="OnPondDown" />
@@ -434,7 +435,7 @@
           <!-- The note keeps clear of the question mark on its right, and as far from the left, to stay in the middle. -->
           <TextBlock x:Name="txtNote" Grid.Row="1" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap"
                      Margin="30,8,30,0" Foreground="{StaticResource InkBrush}" FontFamily="{StaticResource BodyFontFam}" FontSize="14"
-                     Text="Move the pointer across the water to stir it. Click to drop a stone." />
+                     Text="Move the pointer across the water to stir it. Click to drop a stone. Hold the right button down as you move for a deeper stroke." />
           <Button x:Name="btnHelp" Grid.Row="1" Style="{StaticResource HelpRound}" HorizontalAlignment="Right" VerticalAlignment="Bottom"
                   Margin="0,4,0,0" Click="OnHelp" />
         </Grid>

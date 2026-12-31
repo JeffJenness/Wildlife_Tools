@@ -54,6 +54,7 @@ TOOLS = [
     "CreateArrayAlongAxes",
     "ERA5ClimateData",
     "GBIFSpeciesOccurrences",
+    "GriddedWindData",
     "INaturalistObservations",
     "MTBSBurnSeverity",
     "MovebankAnimalTracks",

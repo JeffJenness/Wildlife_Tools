@@ -1342,7 +1342,7 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
     csd_of = {c: time_spread_given(source, roles[c], summary) for c in codes}
     keys_for = {c: keys_of(roles[c], want, across_years, csd_of[c]) for c in codes}
     n_numbers = sum(len(keys_for[c]) for c in codes)
-    size = F * K * (n_numbers + (5 if across_years else 0)) * 8
+    size = F * K * (n_numbers + (5 + len(codes) if across_years else 0)) * 8
     if size > RESULT_BYTES:
         raise Era5SummaryError(
             "{} features and {} periods make {} numbers for each of {} variable(s), which is more than this tool "
@@ -1357,6 +1357,24 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
 
     values = {c: {k: np.full((F, K), np.nan) for k in keys_for[c]} for c in codes}
     counts = np.full((F, K), np.nan) if "count" in want else None
+    # the time steps summarized for each variable in each period, and how many the period has for that variable
+    # when none is missing (Jeff, 29 December 2026: a count for each variable, beside N_Steps and N_Expected,
+    # which are the most among them). 0 where a variable has no such period.
+    steps_of = {c: np.zeros(K, dtype=np.int64) for c in codes}
+    expected_by = {c: np.zeros(K, dtype=np.int64) for c in codes}
+    # with the average across the years: in how many of the years each feature has a value of each variable
+    # for each period (Jeff, 30 December 2026: a count for each variable there too, beside N_Years, which is
+    # of all the variables together). The variable's numbers of the years are of these years. 0 where a
+    # feature has no value in any year.
+    years_n = {c: np.zeros((F, K), dtype=np.int64) for c in codes} if across_years else {}
+    if not across_years:
+        # a period the variable has time steps in says how many it has when none is missing, also where it was
+        # left out for lacking some of them (the variable's count is then 0 of that many)
+        for code in codes:
+            for p in plans.get(code) or ():
+                col = col_of_key.get(p.key)
+                if col is not None and p.steps:
+                    expected_by[code][col] = p.expected
     total_steps = sum(len(p.steps) * len(u.inputs) for u in units for p in u.periods)
     done = [0]
     began = time.time()
@@ -1491,6 +1509,8 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
                             values[code][key][:, col] = got[key]
                 count_into(col, got)
                 rows[col].steps = max(rows[col].steps, len(p.steps))
+                for code in u.outputs:
+                    steps_of[code][col] = len(p.steps)
                 if source.prelim is not None:
                     prelim_seen[col] = max(prelim_seen.get(col, 0), prelim)
         if across_years:
@@ -1510,6 +1530,7 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
                 count_into(g, got)
             for code in u.outputs:
                 y = yr[code]
+                years_n[code] = y["n"].astype(np.int64)
                 if roles[code] in DIRECTIONS:
                     with np.errstate(invalid="ignore", divide="ignore"):
                         r = np.hypot(y["e"], y["c"]) / y["n"]
@@ -1532,10 +1553,12 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
     for code in codes:
         have = np.isfinite(values[code]["mean"]).any(axis=1)
         no_value[code] = [oids[i] for i in range(F) if not have[i]]
+    edge_n, edge_only = P.edge_counts(features, sets.beyond, source.lattice, bilinear)
     return {
         "codes": codes, "rows": rows, "values": values, "counts": counts, "want": want,
+        "steps_of": steps_of, "expected_by": expected_by, "years_n": years_n,
         "cells": sets.counts.copy(), "touched": sets.touched.copy(), "left_out": left_out,
-        "beyond": sets.beyond.copy(), "gaps": gaps,
+        "beyond": sets.beyond.copy(), "edge_points": edge_n, "edge_only": edge_only, "gaps": gaps,
         "partial": partial, "years_of": years_of,
         "no_steps": [c for c in codes if not plans[c]],
         "no_values": ~np.any([np.isfinite(values[c]["mean"]).any(axis=1) for c in codes], axis=0),
@@ -1622,12 +1645,19 @@ def how_word(var, key="mean"):
 
 
 KEY_WORDS = {"min": "lowest cell", "max": "highest cell", "sd": "standard deviation of the cells",
-             "ylo": "lowest year", "yhi": "highest year", "ysd": "standard deviation of the years"}
+             "ylo": "lowest year", "yhi": "highest year", "ysd": "standard deviation of the years",
+             "n": "number of time steps summarized",
+             "nexp": "number of time steps the period has when none is missing",
+             "yn": "number of years averaged"}
+# A variable's own counts of time steps, in the table with a row for each feature and period (Jeff, 29 December
+# 2026): t2m_n and t2m_nexp. N_Steps and N_Expected, the most among the variables, stay as they were.
+COUNT_KEYS = ("n", "nexp")
 # What a statistic's column is called when the name the help gives it (t2m_max) belongs to a variable of the
 # file: long enough to be clear, t2m_highest_cell (Jeff, 2026-12-25: "Yes, for dBASE. Otherwise you can make it
 # long enough to be clear"). A dBASE table, with its ten letters, keeps t2m_max_1.
 LONG_KEYS = {"min": "lowest_cell", "max": "highest_cell", "sd": "sd_of_cells", "csd": "circular_sd",
-             "ylo": "lowest_year", "yhi": "highest_year", "ysd": "sd_of_years"}
+             "ylo": "lowest_year", "yhi": "highest_year", "ysd": "sd_of_years",
+             "n": "time_steps", "nexp": "time_steps_expected", "yn": "years"}
 
 
 def key_words(var, key, step_word="time steps"):
@@ -1797,10 +1827,51 @@ def table_plan(result, layout=L_LONG, id_field=None, dbf=False):
             what = None if key == "mean" else key_words(var[code], key, _csd_step_word(result, code))
             fields.append([name, "DOUBLE", named(code, what, key), "", definition(code, key)])
             order.append((code, key))
+        if not across:
+            # the variable's own counts of time steps, after its own columns
+            v = var[code]
+            steps_word = {HOURLY: "hours", DAILY: "days", MONTHLY: "months"}[result["time_step"]]
+            fields.append([stat_field(code, "n", dbf), "LONG", "{}: time steps summarized".format(v.name), "",
+                           "{} ({}): how many of the file's time steps ({}) of the period were summarized for "
+                           "this variable. 0 where the variable has no time step in the period, or where the "
+                           "period lacks some of its time steps and was left out. A time step that is in the "
+                           "file counts here whether or not it holds a value. N_Steps is the most among the "
+                           "variables.".format(v.name, code, steps_word)])
+            order.append((code, "n"))
+            fields.append([stat_field(code, "nexp", dbf), "LONG",
+                           "{}: time steps the period has when none is missing".format(v.name), "",
+                           "{} ({}): how many time steps the period has for this variable when none is "
+                           "missing. 0 where the file holds no time step of the variable in the period. "
+                           "N_Expected is the most among the variables.".format(v.name, code)])
+            order.append((code, "nexp"))
+        else:
+            # with the average across the years: the years the feature has a value of the variable in
+            v = var[code]
+            fields.append([stat_field(code, "yn", dbf), "LONG", "{}: years averaged".format(v.name), "",
+                           "{} ({}): in how many of the years averaged the feature has a value of this "
+                           "variable for the period. The variable's numbers of the years ({}) are of these "
+                           "years. 0 where the feature has no value in any of them. N_Years counts the "
+                           "years of all the variables together.".format(
+                               v.name, code, "its circular standard deviation of the years"
+                               if v.role in DIRECTIONS else
+                               "its lowest year, its highest year and its standard deviation of the years")])
+            order.append((code, "yn"))
     # which columns are a STATISTIC of a variable (its lowest cell, its highest year, ...) and not the variable's
     # own: write_table lets the variables' own columns take their names first (see there)
     result["stat_columns"] = {len(fields) - len(order) + n: ck for n, ck in enumerate(order) if ck[1] != "mean"}
     counts = result["counts"]
+    count_of = {"n": result.get("steps_of") or {}, "nexp": result.get("expected_by") or {}}
+
+    years_n = result.get("years_n") or {}
+
+    def cell(i, k, code, key):
+        if key in count_of:
+            mine = count_of[key].get(code)
+            return int(mine[k]) if mine is not None else 0
+        if key == "yn":
+            mine = years_n.get(code)
+            return int(mine[i, k]) if mine is not None else 0
+        return tidy(values[code][key][i, k])
 
     def make(i):
         out = []
@@ -1824,7 +1895,7 @@ def table_plan(result, layout=L_LONG, id_field=None, dbf=False):
             if "count" in want:
                 c = counts[i, k]
                 row.append(None if not np.isfinite(c) else int(c))
-            row += [tidy(values[code][key][i, k]) for code, key in order]
+            row += [cell(i, k, code, key) for code, key in order]
             out.append(row)
         return out
     return fields, make, lead
@@ -1926,18 +1997,29 @@ def _clock_sentence(result):
     return "The days run from midnight to midnight of the clock {}.".format(clock_words(result["offset"]))
 
 
-def columns_needed(n_rows, keys_for, layout, has_id=True):
-    """How many columns the table format with a row for each feature needs (0 for the other format)."""
+def columns_needed(n_rows, keys_for, layout, has_id=True, across=False, extra=0):
+    """How many columns the table needs. ``extra``: the columns that only some tables with a row for each feature
+    and period have (the hour of a file of hours, the preliminary time steps, the cells that stand for a
+    feature). ``write_table`` counts the columns again, as written."""
     if layout != L_WIDE:
-        return 0
+        return (1 + (1 if has_id else 0) + 1 + (4 if across else 5) + extra
+                + sum(len(ks) + (1 if across else len(COUNT_KEYS)) for ks in keys_for.values()))
     per = sum(len([k for k in ks if k not in ("min", "max", "sd")]) for ks in keys_for.values())
     return 1 + (1 if has_id else 0) + n_rows * per
 
 
-def too_wide(n_columns, dbf):
+def too_wide(n_columns, dbf, layout=L_WIDE):
+    """Why the table cannot be made, or None. The table with a row for each feature and period can pass the
+    limit too: each variable has its value, the statistics asked for, and its two counts of time steps (or,
+    with the average across the years, its count of years)."""
     most = DBF_FIELDS if dbf else GDB_FIELDS
     if n_columns <= most - 1:
         return None
+    if layout == L_LONG:
+        return ("The table needs {} columns, and a {} holds {}. {}".format(
+            n0(n_columns), "dBASE table" if dbf else "geodatabase table", n0(most),
+            "Write the table to a geodatabase, or summarize fewer variables or ask for fewer statistics."
+            if dbf and n_columns <= GDB_FIELDS - 1 else "Summarize fewer variables, or ask for fewer statistics."))
     return ("With a row for each feature the table needs {} columns, and a {} holds {}. {}".format(
         n0(n_columns), "dBASE table" if dbf else "geodatabase table", n0(most),
         "Write the table to a geodatabase, or choose a row for each feature and period."
@@ -2118,7 +2200,7 @@ def write_table(result, features, out_table, layout=L_LONG, layer=None, id_field
         raise Era5SummaryError(str(e))
     result["stat_columns"] = {}
     fields, make, lead = table_plan(result, layout, idp, dbf)
-    why = too_wide(len(fields), dbf)
+    why = too_wide(len(fields), dbf, layout)
     if why:
         raise Era5SummaryError(why)
     planned = [f[0] for f in fields]
@@ -2569,12 +2651,20 @@ def _run(in_features, era5_data, out_table, id_field=None, variables=None, date_
                 raise Era5SummaryError(str(e))
         rows_each, n_steps, _left = estimate(source, variables, date_from, date_to, summary, first_month,
                                              last_month, across_years, keep_incomplete, day_offset)
-        if layout == L_WIDE:
+        if layout in (L_WIDE, L_LONG):
+            # before the work: a table of too many columns (the format with a row for each feature and period
+            # has a value, the statistics asked for and two counts of time steps for every variable)
             codes, _dropped = codes_for(source, variables, summary)
             roles = {c: source.vars[c].role for c in codes}
-            kf = {c: keys_of(roles[c], [], across_years, time_spread_given(source, roles[c], summary))
+            asked = [STAT_KEYS[s] for s in stats if s in STAT_KEYS] if layout == L_LONG else []
+            kf = {c: keys_of(roles[c], asked, across_years, time_spread_given(source, roles[c], summary))
                   for c in codes}
-            why = too_wide(columns_needed(rows_each, kf, layout, bool(id_field)), dbf)
+            extra = 0
+            if layout == L_LONG:
+                extra = ((1 if ST_COUNT in stats else 0)
+                         + (1 if source.time_step == HOURLY and summary == S_EACH and not across_years else 0)
+                         + (1 if source.prelim is not None and not across_years else 0))
+            why = too_wide(columns_needed(rows_each, kf, layout, bool(id_field), across_years, extra), dbf, layout)
             if why:
                 raise Era5SummaryError(why)
         result = summarize(source, features, variables, date_from, date_to, summary, first_month, last_month,
@@ -2648,9 +2738,9 @@ def _run(in_features, era5_data, out_table, id_field=None, variables=None, date_
                      _no_value_hint(kind, point_method) if any(
                          result["no_values"][i] and not reaches_beyond(features[i], source.lattice)
                          for i in range(n_feat)) else ""))
-        line = beyond_words(result, features)
-        if line:
-            warn(line)
+        for line in (P.edge_words(result, features, "the file's cells"), beyond_words(result, features)):
+            if line:
+                warn(line)
         touched = int(np.sum(result["touched"] & ~result["no_values"]))
         if touched:
             say("{} polygon(s) hold no cell center and were summarized by the cells their boundaries cross.".format(
@@ -2715,11 +2805,14 @@ def stat_renamed_words(result):
 
 
 def beyond_words(result, features):
-    """The warning for features that lie partly beyond the file's cells, or None."""
+    """The warning for features that lie partly beyond the file's cells, or None. A point feature that is beyond
+    them only by points that were interpolated at the edge is told of by ``prism_summary.edge_words`` instead."""
     beyond = result.get("beyond")
     if beyond is None:
         return None
-    ids = [features[i].oid for i in range(len(features)) if beyond[i] and not result["no_values"][i]]
+    only = result.get("edge_only")
+    ids = [features[i].oid for i in range(len(features)) if beyond[i] and not result["no_values"][i]
+           and not (only is not None and only[i])]
     if not ids:
         return None
     return ("{} feature(s) reach beyond the area that the file's cells cover, and are summarized from the part of "

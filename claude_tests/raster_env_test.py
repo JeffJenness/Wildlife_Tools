@@ -290,10 +290,23 @@ both_sides("Kernel Density Proportion Surface",
 both_sides("Chi-Square Transform",
            lambda out: mh.run_chi_square_transform(d2, 3, out, Msg()))
 contours = os.path.join(gdb, "contours")
-both_sides("LSRI on DEM",
-           lambda out: lsri.run_lsri_on_dem(dem, out, 20.0, radius=5, radius_units="Cells",
-                                            out_contours=(contours if out.endswith("_plain") else None),
-                                            messages=Msg()))
+# (LSRI on DEM honors the Extent environment by its own code since 29 December 2026: lsri_extent_test.py.
+# Nothing else moves its output.)
+lsri_plain, _ = both_sides("LSRI on DEM",
+                           lambda out: lsri.run_lsri_on_dem(dem, out, 20.0, radius=5, radius_units="Cells",
+                                                            out_contours=(contours if out.endswith("_plain") else None),
+                                                            messages=Msg()),
+                           envs={"cellSize": 45, "outputCoordinateSystem": arcpy.SpatialReference(26913),
+                                 "compression": "JPEG 75"})
+out = os.path.join(gdb, "lsri_dem_extent")
+with arcpy.EnvManager(**ALL_ENVS):
+    lsri.run_lsri_on_dem(dem, out, 20.0, radius=5, radius_units="Cells", messages=Msg())
+g = look(out)
+check("LSRI on DEM: an Extent environment is the output's extent, widened to whole cells of the DEM",
+      g["ext"] == (X0 + 7 * CELL, Y1 - 89 * CELL, X0 + 100 * CELL, Y1 - 9 * CELL) and g["cell"] == (30.0, 30.0)
+      and g["sr"] == lsri_plain["sr"], repr((g["ext"], g["cell"], g["sr"])))
+check("LSRI on DEM: with the values of the run on the whole DEM",
+      bool(np.allclose(g["a"], lsri_plain["a"][9:89, 7:100], rtol=1e-6, atol=1e-6)))
 both_sides("Terrain Ruggedness Index (the shared delivery)",
            lambda out: tt.run_tri(dem, out, method=tt.TRI_METHODS[0], messages=Msg()))
 both_sides("Terrain Ruggedness Index to a GeoTIFF, LERC with an error set",

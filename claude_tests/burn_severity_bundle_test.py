@@ -498,8 +498,24 @@ ix_summary = sorted(i_.fields[0].name for i_ in arcpy.ListIndexes(summary)
                     if len(i_.fields) == 1 and i_.fields[0].type != "OID")
 check("summary: the fire's identifier has an attribute index, and the run says so (Jeff, 9 December 2026: a table "
       "likely to be joined to its source gets an index on its identifier column)",
-      ix_summary == ["fire_id"] and m.has("The column fire_id has an attribute index"),
+      ix_summary == ["fire_id", "map_id"] and m.has("The columns fire_id and map_id have attribute indexes"),
       (ix_summary, [s for s in m.lines if "index" in s]))
+# the map ID of the assessment (Jeff, 29 December 2026: "Add a Map ID column.")
+_all = [dict(zip([f[0] for f in BB.SUMMARY_FIELDS], row))
+        for row in arcpy.da.SearchCursor(summary, [f[0] for f in BB.SUMMARY_FIELDS])]
+_perim_ids = dict(((p_, f_), i_) for p_, f_, i_ in arcpy.da.SearchCursor(perims, ["program", "fire_id", "map_id"]))
+check("summary: map_id is the LAST column, a whole number, and every row has the map ID its fire's perimeter has",
+      BB.SUMMARY_FIELDS[-1][0] == "map_id" and BB.SUMMARY_FIELDS[-2][0] == "raster"
+      and {f.name: f.type for f in arcpy.ListFields(summary)}.get("map_id") == "Integer"
+      and len(_all) == 27 and all(x["map_id"] is not None and x["map_id"] == _perim_ids.get((x["program"], x["fire_id"]))
+                                  for x in _all)
+      and {x["map_id"] for x in _all if x["fire_name"] == "WOODBURY" and x["program"] == "MTBS"} == {10016328},
+      sorted({(x["program"], x["fire_id"], x["map_id"]) for x in _all}))
+check("summary, map_id: the bundle's own number first, then the number in the names of the files, else empty",
+      BB.map_id_of(("MTBS", "X", "5001"), {"MAP_ID": 77}) == 77 and BB.map_id_of(("MTBS", "X", "5001"), {}) == 5001
+      and BB.map_id_of(("MTBS", "X", "5001"), {"MAP_ID": " "}) == 5001 and BB.map_id_of(("MTBS", "X", "5001"), {"MAP_ID": 0}) == 0
+      and BB.map_id_of(("BAER", "X", ""), {"MAP_ID": None}) is None and BB.map_id_of(("BAER", "X", ""), None) is None
+      and BB.map_id_of(("MTBS", "X", "5001"), {"MAP_ID": 10016328.0}) == 10016328)
 
 # the perimeters
 flds = ["program", "fire_name", "fire_id", "fire_year", "ignition_date", "fire_type", "assessment", "acres",
@@ -962,7 +978,12 @@ two_src = os.path.join(work, "two_assessments_src")
 camp(CA, 5001, folder=two_src, assessment="Initial")
 camp(CA, 5003, folder=two_src, counts=[(1, 60), (2, 60)])
 gdb13 = arcpy.management.CreateFileGDB(work, "two_assessments.gdb")[0]
-r13 = BB.run(two_src, gdb13, messages=Msgs())
+r13 = BB.run(two_src, gdb13, out_summary=os.path.join(gdb13, "s13"), messages=Msgs())
+_rows13 = sorted(arcpy.da.SearchCursor(os.path.join(gdb13, "s13"), ["fire_id", "map_id", "class_value", "cells"]))
+check("summary: two assessments of ONE fire are told apart by map_id (until 2026-12-29 nothing in the table did)",
+      {r_[0] for r_ in _rows13} == {CA} and {r_[1] for r_ in _rows13} == {5001, 5003}
+      and [(r_[2], r_[3]) for r_ in _rows13 if r_[1] == 5003] == [(1, 60), (2, 60)]
+      and sorted((r_[2], r_[3]) for r_ in _rows13 if r_[1] == 5001) == sorted(DNBR6_COUNTS), _rows13)
 first13, later13 = os.path.join(gdb13, "MTBS_CAMP_2019_dnbr6"), os.path.join(gdb13, "MTBS_CAMP_2019_5003_dnbr6")
 check("names: two assessments of ONE fire in one bundle: the first has the plain name and the later one its map ID (before: ..._2)",
       sorted(r13["rasters"]) == sorted([first13, later13]) and class_counts(first13) == sorted(DNBR6_COUNTS)
@@ -1198,6 +1219,9 @@ gdb9 = arcpy.management.CreateFileGDB(work, "dated.gdb")[0]
 p9, s9 = os.path.join(gdb9, "perims"), os.path.join(gdb9, "summary")
 m = Msgs()
 r9 = BB.run(dated_bundle, gdb9, out_perimeters=p9, out_summary=s9, messages=m)      # (the catalog is not asked)
+check("dated names, a run: the summary's map_id is empty, as the perimeters' is (the files give no map ID)",
+      {row[0] for row in arcpy.da.SearchCursor(s9, ["map_id"])} == {None},
+      sorted({str(row[0]) for row in arcpy.da.SearchCursor(s9, ["map_id"])}))
 check("dated names, a run: it says how the files are named, names the fire and its assessment, and says nothing of "
       "an older form, of Imagine files or of BARC",
       m.has("The fire came with files named in an earlier way, by the fire's ID and the dates of its two satellite "

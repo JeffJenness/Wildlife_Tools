@@ -144,6 +144,26 @@ BLUR_KERNELS = ["Average", "Gaussian"]
 # data. See _check_raster_plausible.
 _WARN_RASTER_CELLS = 2_000_000_000
 
+# A script can be left to run on its own (Jeff, 30 December 2026): the
+# toolbox's parameter skip_large_raster_warning, hidden in the dialog and
+# given by name from Python, sets this mark for the length of ONE run and
+# takes it off again when the run ends (JennessEnterprisesTools.pyt,
+# _script_can_skip_large_raster). While it is set, _confirm_large says how
+# large the raster is and does not ask. The mark is read from the module's
+# own namespace so that importlib.reload(hillshade), which some tools do
+# after the mark is set, leaves it as it is.
+_skip_large_question = bool(globals().get("_skip_large_question", False))
+
+
+def skip_large_question(skip):
+    """Sets whether a very large raster is worked on without the Yes/No
+    question, and returns what was set before. The toolbox sets it when a
+    run begins and puts the earlier value back when the run ends."""
+    global _skip_large_question
+    before = _skip_large_question
+    _skip_large_question = bool(skip)
+    return before
+
 
 def _check_raster_plausible(ds, in_raster, messages=None, check_size=True):
     """Defense-in-depth plausibility check on a just-opened raster's
@@ -177,19 +197,31 @@ def _confirm_large(in_raster, w, h, messages, part):
     if w * h <= _WARN_RASTER_CELLS:
         return
     if part:
-        warning = (
+        told = (
             "The part of the raster {} covering the analysis area is very "
             "large ({:,} x {:,} = {:,} cells). Processing may take a long "
-            "time and use a large amount of memory. Continue?").format(
+            "time and use a large amount of memory.").format(
                 in_raster, w, h, w * h)
     else:
-        warning = (
+        told = (
             "The raster {} is very large ({:,} x {:,} = {:,} cells). "
             "Processing may take a long time and use a large amount of "
-            "memory, depending on the tool. Continue?").format(
+            "memory, depending on the tool.").format(
                 in_raster, w, h, w * h)
+    if _skip_large_question:
+        # a script asked not to be asked: the size is still said
+        if messages is not None:
+            messages.addWarningMessage(
+                told + " The tool goes on without asking, because "
+                "skip_large_raster_warning is True.")
+        return
+    warning = told + " Continue?"
     if messages is not None:
         messages.addWarningMessage(warning)
+        messages.addMessage(
+            "In a Python script, skip_large_raster_warning=True runs the "
+            "tool without this question, so that a script left to run on "
+            "its own is not kept waiting for an answer.")
     if not _mh._confirm(warning, caption="Large Raster"):
         raise arcpy.ExecuteError(
             "Cancelled: {} exceeds the {:,}-cell size check and "

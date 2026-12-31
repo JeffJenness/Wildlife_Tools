@@ -1083,6 +1083,11 @@ def write_layer_file(out_fc, messages=None):
             pass
         arcpy.management.MakeFeatureLayer(out_fc, tmp)
         if os.path.exists(out_lyrx):      # SaveToLayerFile refuses to overwrite
+            try:
+                import mahalanobis as _mh_said
+                _mh_said.say_shared_lyrx(out_lyrx, out_fc, messages)
+            except Exception:
+                pass
             os.remove(out_lyrx)
         arcpy.management.SaveToLayerFile(tmp, out_lyrx, "RELATIVE")
     except Exception as e:

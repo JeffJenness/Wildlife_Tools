@@ -279,7 +279,7 @@ namespace WildlifeTools.OnlineData.Era5
                         switch (fl.ShapeType)
                         {
                             case ArcGIS.Core.CIM.esriGeometryType.esriGeometryPolygon: what = "polygon"; break;
-                            case ArcGIS.Core.CIM.esriGeometryType.esriGeometryPolyline: what = "line"; break;
+                            case ArcGIS.Core.CIM.esriGeometryType.esriGeometryPolyline: what = "polyline"; break;
                             case ArcGIS.Core.CIM.esriGeometryType.esriGeometryPoint:
                             case ArcGIS.Core.CIM.esriGeometryType.esriGeometryMultipoint: what = "point"; break;
                             default: continue;

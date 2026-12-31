@@ -181,7 +181,11 @@ FIELDS = [
     ("issues", "GBIF issue flags", "T", 500, "issue", "issue",
      "The data-quality flags GBIF attached to the record, separated by semicolons."),
     ("mediaType", "Media attached", "T", 60, "mediaType", "mediaType",
-     "StillImage when the record carries a photograph."),
+     "The kinds of media GBIF lists for the record, as text. The media themselves are not stored: the record's "
+     "page (the recordURL field) shows them. After a fetch the field holds StillImage when the record carries a "
+     "photograph, and is empty otherwise. After a GBIF download it holds GBIF's own value for the record, which "
+     "names every kind of media the record has, so a record with only a sound recording is empty after a fetch "
+     "and names the sound after a download."),
     ("photoURL", "First photograph", "T", IMAGE_URL_LENGTH, "photoURL", None,
      "Web address of the record's first photograph (empty when the record has none, and for a download in "
      "GBIF's Simple format, which does not carry it; empty too in a download whose table of photographs is "

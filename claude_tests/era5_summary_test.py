@@ -354,6 +354,41 @@ check("across the years a direction is that of the years' mean wind, and its spr
       ang_diff(ra["values"]["wd10"]["mean"][0, 0], deg(np.arctan2(-Ua, -Va)) % 360) < 1e-6
       and near(ra["values"]["wd10"]["ysd"][0, 0], csd_of(Ry)) and "ylo" not in ra["values"]["wd10"]
       and "ylo" in ra["values"]["steady10"])
+# a count of years for each variable (Jeff, 30 December 2026): the file's two years, at the point
+check("across the years: each variable's count of years is the file's two years in every month, a direction's and "
+      "the steadiness's too",
+      all(ra["years_n"][c_].tolist() == [[2] * 12] for c_ in ("t2m", "wd10", "steady10")), ra["years_n"]["t2m"].tolist())
+fl_, ml_, _l = S.table_plan(ra)
+nl_ = [f_[0] for f_ in fl_]
+check("... in the table with a row for each feature and period it is a whole number after the variable's own "
+      "columns, and its definition says what it counts",
+      nl_.index("t2m_yn") == nl_.index("t2m_ysd") + 1 and nl_.index("wd10_yn") == nl_.index("wd10_ysd") + 1
+      and nl_[-1] == "steady10_yn" and not [n_ for n_ in nl_ if n_.endswith(("_n", "_nexp"))]
+      and [(f_[1], f_[2].split(": ")[-1]) for f_ in fl_ if f_[0].endswith("_yn")] == [("LONG", "years averaged")] * 3
+      and "its lowest year, its highest year and its standard deviation of the years" in fl_[nl_.index("t2m_yn")][4]
+      and "its circular standard deviation of the years" in fl_[nl_.index("wd10_yn")][4]
+      and "N_Years counts the years of all the variables together" in fl_[nl_.index("t2m_yn")][4]
+      and [r_[nl_.index("t2m_yn") - 1] for r_ in ml_(0)] == [2] * 12, nl_)
+check("... and the columns counted before the work are the columns of the table",
+      S.columns_needed(0, ra["keys"], S.L_LONG, False, True, 0) == len(fl_),
+      (S.columns_needed(0, ra["keys"], S.L_LONG, False, True, 0), len(fl_)))
+# The count is the FEATURE's: a cell with no value in the second January. The point on that cell has one
+# January; the polygon (three cells in a row, the point's among them) keeps a value from the other two.
+hole_nc = os.path.join(work, "one_january_missing_at_a_cell.nc")
+shutil.copyfile(months_nc, hole_nc)
+ds_ = netCDF4.Dataset(hole_nc, "r+")
+ds_.variables["t2m"][12, mr, mc] = np.ma.masked
+ds_.close()
+rh2_ = S.summarize(S.Era5File(hole_nc), [P1, G1], variables=["t2m", "tp"], summary=S.S_MONTH, across_years=True)
+check("a point with no value in one January of two: its count of years for January is 1; the average, the lowest "
+      "and the highest year are that one January and there is no standard deviation; every other count is 2",
+      rh2_["years_n"]["t2m"][0].tolist() == [1] + [2] * 11 and rh2_["years_n"]["tp"][0].tolist() == [2] * 12
+      and near(rh2_["values"]["t2m"]["mean"][0, 0], M["t2m"][0]) and near(rh2_["values"]["t2m"]["ylo"][0, 0], M["t2m"][0])
+      and near(rh2_["values"]["t2m"]["yhi"][0, 0], M["t2m"][0]) and bool(np.isnan(rh2_["values"]["t2m"]["ysd"][0, 0])),
+      (rh2_["years_n"]["t2m"][0].tolist(), float(rh2_["values"]["t2m"]["mean"][0, 0]), float(M["t2m"][0])))
+check("a polygon that keeps a value that January from its other cells has both years",
+      int(rh2_["cells"][1]) == 3 and rh2_["years_n"]["t2m"][1].tolist() == [2] * 12,
+      (int(rh2_["cells"][1]), rh2_["years_n"]["t2m"][1].tolist()))
 fields_, make_, lead_ = S.table_plan(ra, S.L_WIDE, None, False)
 check("averages across the years with a row for each feature: a direction's mean, its spread over the hours and "
       "over the years", [f_[0] for f_ in fields_][1:6] == ["t2m_Jan", "t2m_Jan_ylo", "t2m_Jan_yhi", "t2m_Jan_ysd",
@@ -820,6 +855,21 @@ check("beyond the file: the polygon wholly outside is said to have no values, as
 m_ = Msgs()
 S.run(polys, days_nc, os.path.join(gdb, "edge_none"), summary=S.S_ALL, variables=["t2m"], messages=m_)
 check("beyond the file: features inside the file bring no such warning", not [t for t in m_.warn if "reach beyond" in t], m_.warn)
+# Points just outside the file's edge, interpolated (Jeff, 29 December 2026): counted in a warning of their own.
+lt_ = d.lattice
+ep = [pt(61, lt_.west - 0.3 * lt_.cell, lt_.north - 1.5 * lt_.cell),          # 0.3 of a cell west of the edge
+      pt(62, lt_.west + 0.2 * lt_.cell, lt_.north - 1.5 * lt_.cell),          # inside, in the edge cell's outer half
+      pt(63, lt_.west - 0.7 * lt_.cell, lt_.north - 1.5 * lt_.cell)]          # more than half a cell out
+re2 = S.summarize(d, ep, variables=["t2m"], summary=S.S_ALL, point_method=S.PT_BILINEAR)
+line_ = PS.edge_words(re2, ep, "the file's cells")
+check("edge points: one point just outside the file's cells was interpolated with partial data, and is named",
+      list(re2["edge_points"]) == [1, 0, 0] and list(re2["no_values"]) == [False, False, True] and line_ is not None
+      and line_.startswith("1 point(s) lie just outside the edge of the file's cells (by less than half a cell) and "
+                           "were interpolated with partial data: object ID(s) 61.")
+      and S.beyond_words(re2, ep) is None, (list(re2["edge_points"]), list(re2["no_values"]), line_, S.beyond_words(re2, ep)))
+re2 = S.summarize(d, ep, variables=["t2m"], summary=S.S_ALL)
+check("edge points: none when each point has the cell it lies in", PS.edge_words(re2, ep, "the file's cells") is None
+      and list(re2["no_values"]) == [True, False, True], list(re2["no_values"]))
 
 # ---- a cell with a value in some time steps of a period and none in others --------------------------------------
 gap_nc = os.path.join(work, "gap.nc")
@@ -930,6 +980,60 @@ check("N_Steps and N_Expected say that they are the most among the variables, an
       "hours may differ", "the most among the variables" in fd_["N_Steps"][4]
       and "belong to the hour that ends at the time stamp" in fd_["N_Steps"][4]
       and "the most among the variables" in fd_["N_Expected"][4], fd_["N_Steps"][4])
+check("each variable's own counts are whole numbers with definitions that say what a 0 is",
+      fd_["t2m_n"][1] == "LONG" and fd_["tp_nexp"][1] == "LONG"
+      and "0 where the variable has no time step in the period" in fd_["t2m_n"][4]
+      and "N_Steps is the most among the variables" in fd_["t2m_n"][4]
+      and "N_Expected is the most among the variables" in fd_["tp_nexp"][4], fd_["t2m_n"])
+# The whole span of 1 to 3 February on the clock UTC+10: the file's hours there run from 10:00 on 1 February, which
+# leaves 14 + 24 + 24 = 62 hours of the values of the moment; the amount stamped 00:00 on 4 February is the last
+# hour of 3 February, so the amounts have 63.
+fs_, ms_, _l = S.table_plan(re_)
+rs_ = dict(zip([f_[0] for f_ in fs_][1:], ms_(0)[0]))
+check("the whole span, east of Greenwich: the temperature's own count is 62 of 62 and the precipitation's 63 of 63, "
+      "while N_Steps and N_Expected say 63",
+      (rs_["t2m_n"], rs_["t2m_nexp"], rs_["tp_n"], rs_["tp_nexp"], rs_["N_Steps"], rs_["N_Expected"])
+      == (62, 62, 63, 63, 63, 63), rs_)
+# Each day on the file's own clock (UTC-6), incomplete days kept: 31 January has the hours from 18:00 (6 of the
+# values of the moment, 7 of the amounts: the one stamped at midnight is the day's last hour), 3 February ends at
+# 17:00 (18 of the values of the moment, 17 of the amounts).
+fk_, mk_, _l = S.table_plan(S.summarize(h, [PH], variables=["t2m", "tp"], summary=S.S_DAY, keep_incomplete=True))
+nk_ = [f_[0] for f_ in fk_][1:]
+check("each day, incomplete days kept: the counts of the temperature are 6, 24, 24, 18 and those of the "
+      "precipitation 7, 24, 24, 17, each of 24",
+      [(r_[nk_.index("t2m_n")], r_[nk_.index("tp_n")], r_[nk_.index("t2m_nexp")], r_[nk_.index("tp_nexp")])
+       for r_ in mk_(0)] == [(6, 7, 24, 24), (24, 24, 24, 24), (24, 24, 24, 24), (18, 17, 24, 24)],
+      [(r_[nk_.index("t2m_n")], r_[nk_.index("tp_n")], r_[nk_.index("t2m_nexp")], r_[nk_.index("tp_nexp")])
+       for r_ in mk_(0)])
+ra2_ = S.summarize(d, [PH], variables=["t2m"], summary=S.S_MONTH, across_years=True)
+fa_ = [f_[0] for f_ in S.table_plan(ra2_)[0]]
+fw_ = [f_[0] for f_ in S.table_plan(S.summarize(d, [PH], variables=["t2m"], summary=S.S_MONTH), S.L_WIDE)[0]]
+fx_ = [f_[0] for f_ in S.table_plan(ra2_, S.L_WIDE)[0]]
+check("the average across the years has a count of years for each variable (t2m_yn) and no counts of time steps; "
+      "the table format with a row for each feature has no count columns, across the years or not",
+      "t2m_yn" in fa_ and not [n_ for n_ in fa_ + fw_ + fx_ if n_.endswith(("_n", "_nexp"))]
+      and not [n_ for n_ in fw_ + fx_ if n_.endswith("_yn")], fa_ + fw_ + fx_)
+# every variable the tool knows, with every statistic, in a dBASE table: names of ten letters at most
+check("a dBASE table's count columns have names of ten letters at most",
+      all(len(S.stat_field(c_, k_, True)) <= 10 for c_ in list(h.vars) + list(d.vars) for k_ in ("n", "nexp", "yn"))
+      and len(set(S.stat_field(c_, "yn", True).lower() for c_ in d.vars)) == len(d.vars),
+      [S.stat_field(c_, "nexp", True) for c_ in list(d.vars)])
+check("a table with a row for each feature and period that needs more columns than its kind holds is refused "
+      "before the work, with the way out",
+      S.too_wide(300, True, S.L_LONG) is not None and "Write the table to a geodatabase" in S.too_wide(300, True, S.L_LONG)
+      and S.too_wide(300, False, S.L_LONG) is None and S.too_wide(200, True, S.L_LONG) is None
+      and "choose a row for each feature and period" in S.too_wide(300, True, S.L_WIDE)
+      and S.columns_needed(3, {"t2m": ["mean", "min"], "wd10": ["mean", "csd"]}, S.L_LONG, True) == 2 + 1 + 5 + 4 + 4,
+      S.too_wide(300, True, S.L_LONG))
+# the count before the work is the count of the table as written, with the columns only some tables have
+for label_, kw_, extra_ in (
+        ("each hour, with the cells counted", dict(summary=S.S_EACH, statistics=[S.ST_COUNT, S.ST_MIN]), 2),
+        ("each day", dict(summary=S.S_DAY, keep_incomplete=True), 0)):
+    rq_ = S.summarize(h, [G1] if "statistics" in kw_ else [PH], variables=["t2m", "tp"], **kw_)
+    extra_ += 1 if rq_.get("prelim_known") else 0
+    check("the columns counted before the work are the columns of the table: " + label_,
+          S.columns_needed(0, rq_["keys"], S.L_LONG, False, False, extra_) == len(S.table_plan(rq_)[0]),
+          (S.columns_needed(0, rq_["keys"], S.L_LONG, False, False, extra_), [f_[0] for f_ in S.table_plan(rq_)[0]]))
 
 # -- nothing to summarize: the true cause
 raises("nothing to summarize: a season whose months the file does not hold is named as the cause",
@@ -987,6 +1091,13 @@ S.run(pts, hours_nc, os.path.join(gdb, "each_across"), summary=S.S_EACH, across_
       messages=m_)
 check("... and the run names no days' clock", not [l_ for l_ in m_.info if l_.startswith("The days' clock")],
       [l_ for l_ in m_.info if "clock" in l_])
+nx_, rx_ = table_rows(os.path.join(gdb, "each_across"))
+check("... and its table carries the count of years as a whole number: 1 where the point has a value (the file is "
+      "of one year) and 0 where it has none",
+      [f_.type for f_ in arcpy.ListFields(os.path.join(gdb, "each_across")) if f_.name == "t2m_yn"] == ["Integer"]
+      and all(r_[nx_.index("t2m_yn")] == (0 if r_[nx_.index("t2m")] is None else 1) for r_ in rx_)
+      and any(r_[nx_.index("t2m_yn")] == 1 for r_ in rx_) and all(r_[nx_.index("N_Years")] == 1 for r_ in rx_),
+      sorted(set((r_[nx_.index("t2m_yn")], r_[nx_.index("N_Years")]) for r_ in rx_)))
 m_ = Msgs()
 S.run(pts, hours_nc, os.path.join(gdb, "day_clock"), summary=S.S_DAY, variables=["t2m"], messages=m_)
 check("... while a run by day names it, as before", [l_ for l_ in m_.info if l_.startswith("The days' clock: UTC-6")],
@@ -1216,9 +1327,17 @@ got = arcpy.jenness.SummarizeERA5Data(in_features=pts, id_field="Name", era5_dat
                                       summarize_by=S.S_MONTH, out_table=out)
 names, rows = table_rows(out)
 check("a run through arcpy, with variables named by their codes alone: the table and its count of rows",
-      got.getOutput(0) == out and int(got.getOutput(1)) == 6 and names[3:] == ["Start_Date", "End_Date", "Year", "N_Steps",
-                                                                             "N_Expected", "t2m", "wd10", "wd10_csd"],
-      names)
+      got.getOutput(0) == out and int(got.getOutput(1)) == 6
+      and names[3:] == ["Start_Date", "End_Date", "Year", "N_Steps", "N_Expected", "t2m", "t2m_n", "t2m_nexp", "wd10",
+                        "wd10_csd", "wd10_n", "wd10_nexp"], names)
+check("a count of time steps for each variable (Jeff, 29 December 2026): whole numbers, the days of each month, with "
+      "aliases and definitions of their own",
+      [f_.type for f_ in arcpy.ListFields(out) if f_.name in ("t2m_n", "t2m_nexp")] == ["Integer", "Integer"]
+      and sorted(set((r_[names.index("Period")], r_[names.index("t2m_n")], r_[names.index("t2m_nexp")],
+                      r_[names.index("wd10_n")], r_[names.index("wd10_nexp")]) for r_ in rows))
+      == [("2025-01", 31, 31, 31, 31), ("2025-02", 28, 28, 28, 28)]
+      and [f_.aliasName for f_ in arcpy.ListFields(out) if f_.name == "t2m_n"][0].endswith(": time steps summarized"),
+      sorted(set((r_[names.index("Period")], r_[names.index("t2m_n")], r_[names.index("t2m_nexp")]) for r_ in rows)))
 check("its messages give the help page and the lines a script needs",
       "summarize-era5-data-for-features.html" in got.getMessages() and "arcpy.jenness.SummarizeERA5Data" in got.getMessages())
 try:
@@ -1234,8 +1353,20 @@ got = arcpy.jenness.SummarizeERA5Data(in_features=pts, id_field="Name", era5_dat
                                       point_method=S.PT_BILINEAR, out_table=out)
 names, rows = table_rows(out)
 check("the help's second example: codes in one text, days of UTC from a file of hours, the steadiness worked out",
-      names[-5:] == ["t2m", "tp", "wd10", "wd10_csd", "steady10"] and len(rows) == 9
-      and "The days' clock: UTC" in got.getMessages(), names)
+      [n_ for n_ in names[8:] if not n_.endswith(("_n", "_nexp"))] == ["t2m", "tp", "wd10", "wd10_csd", "steady10"]
+      and names[8:11] == ["t2m", "t2m_n", "t2m_nexp"] and names[-3:] == ["steady10", "steady10_n", "steady10_nexp"]
+      and len(rows) == 9 and "The days' clock: UTC" in got.getMessages(), names)
+# On the clock of UTC the file's 72 hours are three whole days of the values of the moment. An amount belongs to the
+# hour that ENDS at its time stamp, so the file's first hour is the last of 31 January and 3 February has 23 of its
+# 24: that day is left out for the amounts, and its row has the other variables only.
+d3_ = [r_ for r_ in rows if r_[names.index("Period")] == "2025-02-03"]
+d1_ = [r_ for r_ in rows if r_[names.index("Period")] == "2025-02-01"]
+check("the counts tell the variables apart: on 3 February the temperature has 24 of 24 time steps, and the "
+      "precipitation, whose day lacks an hour and was left out, 0 of 24 with no value",
+      len(d3_) == 3 and all((r_[names.index("t2m_n")], r_[names.index("t2m_nexp")], r_[names.index("tp_n")],
+                             r_[names.index("tp_nexp")], r_[names.index("tp")]) == (24, 24, 0, 24, None) for r_ in d3_)
+      and all((r_[names.index("tp_n")], r_[names.index("tp_nexp")]) == (24, 24) and r_[names.index("tp")] is not None
+              for r_ in d1_), [dict(zip(names, r_)) for r_ in d3_[:1]])
 
 # Jeff, 19 December 2026: where the dialog hides the chart box (a row for each feature; the whole span of dates) a
 # check left in it is disregarded and nothing is said; where it is shown, the charts are made as before.

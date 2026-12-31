@@ -28,23 +28,28 @@
 			<param name="extreme_type" displayname="Extremes to find" type="Required" direction="Input" datatype="String" expression="extreme_type"><dialogReference><para>Whether to find <b>peaks</b> (summits: no higher neighbor), <b>low points</b> (sinks: no lower neighbor, i.e. no outflow direction), or <b>both</b>. With both, the <b>Type</b> field distinguishes them in the single output.</para></dialogReference></param>
 			<param name="out_fc" displayname="Output point feature class" type="Required" direction="Output" datatype="Feature Class" expression="out_fc"><dialogReference><para>The output points, <i>one per extreme</i>, in the DEM's coordinate system unless the <b>Output Coordinates</b> environment overrides it. A name is suggested from the input. Fields: Type, SrcRaster, SrcPath, Elevation, Prominence, EdgeOfData, X, Y -- each documented in the output's field metadata.</para></dialogReference></param>
 			<param name="min_prominence" displayname="Minimum prominence / depth (raster units)" type="Optional" direction="Input" datatype="Double" expression="min_prominence"><dialogReference><para>Keep only extremes whose prominence (peaks: drop to the key saddle) or depth (low points: depth below the spill point) is at least this many raster elevation units. The default <b>0</b> keeps <i>every</i> raw extreme; a modest positive value removes the one-cell noise a real DEM produces. Any positive value also removes extremes lying on the edge of the data or beside NoData, whose prominence is 0.</para></dialogReference></param>
-			<param name="window" displayname="Dominance radius (cells; 1.5 = every extreme)" type="Optional" direction="Input" datatype="Double" expression="window"><dialogReference><para>Keep only extremes that are the most extreme cell within a <b>circle</b> of this radius, in cells, centered on them (every cell whose center lies within the radius; diagonal and cardinal neighbors count alike). This enforces a minimum separation between reported points and drops the lesser of any two extremes closer together than the radius. The default <b>1.5</b> is the eight immediate neighbors (diagonals sit 1.41 cells away), which every extreme already dominates, so it reports every regional extreme; radii below 2 change nothing; <b>10</b> keeps a peak <i>only</i> if nothing higher lies within 10 cells of it in any direction. Composes with the <b>Minimum prominence</b> filter.</para></dialogReference></param>
+			<param name="window" displayname="Dominance radius (cells; 1.5 = every extreme)" type="Optional" direction="Input" datatype="Double" expression="window"><dialogReference><para>Keep only extremes that are the most extreme cell within a <b>circle</b> of this radius, in cells, centered on them (every cell whose center lies within the radius; diagonal and cardinal neighbors count alike). This enforces a minimum separation between reported points and drops the lesser of any two extremes closer together than the radius. The default <b>1.5</b> is the eight immediate neighbors (diagonals sit 1.41 cells away), which every extreme already dominates, so it reports every regional extreme; radii below 2 change nothing; <b>10</b> keeps a peak <i>only</i> if nothing higher lies within 10 cells of it in any direction. Composes with the <b>Minimum prominence</b> filter.</para></dialogReference></param><param name="skip_large_raster_warning" displayname="Skip the large raster warning (Python scripts only)" type="Optional" direction="Input" datatype="Boolean" expression="{skip_large_raster_warning}"><dialogReference><para>For Python scripts only: this parameter is hidden in the dialog. Before it works on a raster of more than 2,000,000,000 cells, the tool stops and asks whether to continue, because such a run may take a long time and use a large amount of memory. A Python script is asked too, in a box on the screen, and waits there until someone answers, so a script left to run unattended would not finish. <b>True</b>: the tool does not ask; it notes the number of cells in its messages and goes on. <b>False</b> (the default), or left out: the tool asks, as it does in the dialog.</para></dialogReference></param>
 		</parameters>
 		<scriptExamples><scriptExample><title>Find Raster Extreme Values example (stand-alone script)</title><para>All extremes; then only substantial ones (prominence at least 20 elevation units); then peaks alone, reprojected by the environment. extreme_type values are exactly: "Both (peaks and low points)", "Peaks (high points) only", "Low points only".</para><code>import arcpy
 arcpy.ImportToolbox(r"C:\path\to\JennessEnterprisesTools.pyt")  # your installed path is shown in this tool's run messages
 
 # Every peak and low point, with prominence/depth and edge flags
 arcpy.jenness.FindRasterExtremeValues(
-    "dem.tif", "Both (peaks and low points)", r"C:\data\out.gdb\dem_Extremes", 0, 1)
+    "dem.tif", "Both (peaks and low points)", r"C:\data\out.gdb\dem_Extremes", 0, 1,
+    # Optional, for scripts that run unattended: True skips the question
+    # the tool asks before it works on a very large raster.
+    skip_large_raster_warning=False)
 
 # Only the substantial features: prominence / depth of 20 units or more
 arcpy.jenness.FindRasterExtremeValues(
-    "dem.tif", "Both (peaks and low points)", r"C:\data\out.gdb\dem_Big", 20, 1)
+    "dem.tif", "Both (peaks and low points)", r"C:\data\out.gdb\dem_Big", 20, 1,
+    skip_large_raster_warning=False)
 
 # Peaks only, output reprojected by the Output Coordinates environment
 arcpy.env.outputCoordinateSystem = arcpy.SpatialReference(4326)
 arcpy.jenness.FindRasterExtremeValues(
-    "dem.tif", "Peaks (high points) only", r"C:\data\out.gdb\dem_Peaks", 0, 1)
+    "dem.tif", "Peaks (high points) only", r"C:\data\out.gdb\dem_Peaks", 0, 1,
+    skip_large_raster_warning=False)
 arcpy.env.outputCoordinateSystem = None
 </code></scriptExample></scriptExamples>
 	</tool>

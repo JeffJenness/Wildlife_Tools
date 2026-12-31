@@ -5,7 +5,7 @@
         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
         xsi:schemaLocation="http://schemas.esri.com/DADF/Registry file:///C:/Program%20Files/ArcGIS/Pro/bin/ArcGIS.Desktop.Framework.xsd">
 
-  <AddInInfo id="{9b04581c-dbfe-4025-8713-1cd30b3b1e47}" version="1.129.158.2" desktopVersion="3.8.0" product="ArcGISPro">
+  <AddInInfo id="{9b04581c-dbfe-4025-8713-1cd30b3b1e47}" version="1.130.159.0" desktopVersion="3.8.0" product="ArcGISPro">
     <Name>Wildlife and Forestry Tools</Name>
     <Description>Analytical, cartographic and data-management tools for wildlife research, landscape analysis and general GIS work, by Jenness Enterprises: home ranges, topographic analysis, corridor design, geometry, random samples, hillshades and more, at every ArcGIS Pro license level. Free software under the GNU GPL; it supports the Lois Engelman Memorial Award. Help: www.jennessent.com</Description>
     <Image>Images\JennessLogo32.png</Image>
@@ -1264,7 +1264,18 @@ Orders a set of points into a short travel route -- a survey route you can load 
                 largeImage="Images\ERA5ClimateData_32.png"
                 keytip="ER">
           <tooltip heading="ERA5 Climate Data">
-            Gets values of the ERA5 and ERA5-Land climate reanalyses for a study area anywhere in the world and writes them to one netCDF file with a time dimension, by hour, day or month. ERA5, made by ECMWF for the Copernicus Climate Change Service, covers the whole globe, land and ocean, in cells of a quarter of a degree, from 1940; ERA5-Land covers the land in cells of a tenth of a degree, from 1950. In this version: the wind at 10 m (speed, direction, eastward and northward components, and steadiness). It needs a free account at the Copernicus Climate Data Store: the window saves the account's key in Windows Credential Manager, and sends you to Copernicus's own page to accept a dataset's licence. Before anything is downloaded the window can report how much a request asks for.<disabledText />
+            Gets values of the ERA5 and ERA5-Land climate reanalyses for a study area anywhere in the world and writes them to one netCDF file with a time dimension, by hour, day or month. ERA5, made by ECMWF for the Copernicus Climate Change Service, covers the whole globe, land and ocean, in cells of a quarter of a degree, from 1940; ERA5-Land covers the land in cells of a tenth of a degree, from 1950. It gets temperature, precipitation, snow, wind, soil water, ocean waves and more. It needs a free account at the Copernicus Climate Data Store: the window saves the account's key in Windows Credential Manager, and sends you to Copernicus's own page to accept a dataset's licence. Before anything is downloaded the window can report how much a request asks for.<disabledText />
+          </tooltip>
+        </button>
+        <button id="WildlifeTools_GriddedWindData"
+                caption="Gridded Wind Data"
+                className="OnlineData.Wind.WindButton"
+                loadOnClick="true"
+                smallImage="Images\GriddedWindData_16.png"
+                largeImage="Images\GriddedWindData_32.png"
+                keytip="GW">
+          <tooltip heading="Gridded Wind Data">
+            Gets the wind at 10 m for a study area from one of six free sources and writes it to one netCDF file with a time dimension, by day or by month, or by NOAA's 3-day composites for the satellites. The sources: NASA POWER (the whole globe, from 1981), gridMET (the conterminous United States, from 1979), NOAA's Blended Sea Winds (the oceans, from 1987), and the satellite scatterometers ASCAT Metop-C, ASCAT Metop-A and QuikSCAT (the oceans; the last two are historic). The file holds the eastward and northward wind, the wind speed and the direction the wind comes from, on the source's own cells, which are never resampled. No account is needed. Before anything is downloaded the window says how many requests a run makes of the provider's server.<disabledText />
           </tooltip>
         </button>
         <button id="WildlifeTools_WeatherStationData"

@@ -1712,6 +1712,7 @@ def kd_density_lyrx(out_raster, messages=None):
             pass
         arcpy.management.MakeRasterLayer(path, tmp)
         if os.path.exists(out_lyrx):      # SaveToLayerFile refuses to overwrite
+            mh.say_shared_lyrx(out_lyrx, path, messages)
             os.remove(out_lyrx)
         arcpy.management.SaveToLayerFile(tmp, out_lyrx, "ABSOLUTE")
     except Exception as e:                                   # noqa: BLE001
@@ -1802,6 +1803,7 @@ def kd_contour_lyrx(out_fc, messages=None):
             pass
         arcpy.management.MakeFeatureLayer(path, tmp)
         if os.path.exists(out_lyrx):      # SaveToLayerFile refuses to overwrite
+            mh.say_shared_lyrx(out_lyrx, path, messages)
             os.remove(out_lyrx)
         arcpy.management.SaveToLayerFile(tmp, out_lyrx, "ABSOLUTE")
     except Exception as e:                                   # noqa: BLE001

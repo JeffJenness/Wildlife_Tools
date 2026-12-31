@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+<!-- Gridded Wind Data: the cells of a grid with streaks of wind across them, and a download arrow, dark theme -->
+<rect x="1.5" y="1.5" width="24" height="24" rx="3" fill="#1F3A52" stroke="#9CC9EA" stroke-width="1.2"/>
+<path d="M9.5 2.1 V24.9 M17.5 2.1 V24.9 M2.1 9.5 H24.9 M2.1 17.5 H24.9" fill="none" stroke="#5E8DB3" stroke-width="0.9"/>
+<path d="M4 7.6 H12.8 C16.5 7.6 16.3 3.2 13.2 3.7" fill="none" stroke="#FFB45C" stroke-width="1.9" stroke-linecap="round"/>
+<path d="M4 13.5 H18.2 C22.3 13.5 22.1 8.6 18.7 9.1" fill="none" stroke="#FFB45C" stroke-width="1.9" stroke-linecap="round"/>
+<path d="M4 19.4 H11.4 C15 19.4 14.9 23.8 11.8 23.3" fill="none" stroke="#FFB45C" stroke-width="1.9" stroke-linecap="round"/>
+<circle cx="24" cy="24" r="7" fill="#1E2A36" stroke="#BFE0F2" stroke-width="1.2"/>
+<path d="M24 19.5 V27 M20.6 23.8 L24 27.4 L27.4 23.8" fill="none" stroke="#BFE0F2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

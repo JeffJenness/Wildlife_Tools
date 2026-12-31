@@ -2014,6 +2014,27 @@ got_, err_ = tried(lambda: P.study_area_box(layer=no_cs_deg_))
 check("a layer with no coordinate system whose coordinates are degrees is read as degrees, as before",
       err_ is None and got_ is not None and abs(got_[0] + 112.0) < 1e-3 and abs(got_[3] - 36.0) < 1e-3, repr(err_ or got_))
 
+# ---- the name of a run's group layer: the source and the dates of the file (Jeff, 30 December 2026) ---------------
+check("a time step's label in words: a year, a month, a day and an hour; anything else is given as it is",
+      P.date_words("2020") == "2020" and P.date_words("2020-01") == "Jan 2020" and P.date_words("2019-12") == "Dec 2019"
+      and P.date_words("2020-06-05") == "5 Jun 2020" and P.date_words("2020-06-05 06:00") == "5 Jun 2020 06:00"
+      and P.date_words("2020-13") == "2020-13" and P.date_words("2020-02-30") == "2020-02-30"
+      and P.date_words("soon") == "soon" and P.date_words("2020-06-05 6 am!") == "2020-06-05 6 am!"
+      and P.date_words(None) == "None")
+check("the group's name: the source and the dates of the file, and a file of one time step is named by that step",
+      P.group_name("PRISM", "2020-01", "2024-12") == "PRISM, Jan 2020 to Dec 2024"
+      and P.group_name("PRISM", "2015", "2020") == "PRISM, 2015 to 2020"
+      and P.group_name("PRISM", "2020-06-01", "2020-06-30") == "PRISM, 1 Jun 2020 to 30 Jun 2020"
+      and P.group_name("ERA5-Land", "2020-06-01 00:00", "2020-06-02 23:00")
+      == "ERA5-Land, 1 Jun 2020 00:00 to 2 Jun 2020 23:00"
+      and P.group_name("ERA5", "2020-06", "2020-06") == "ERA5, Jun 2020"
+      and P.GROUP_LAYERS_OVER == 2 and P.GROUP_SOURCE == "PRISM" and P.GROUP_FILE == "PRISM_layers.lyrx")
+check("... the labels a run of PRISM Climate Data gives back (a year, a month, a day) are all read",
+      [P.date_words(P.Period(t_, None, None).words()) for t_ in ("2020", "202001", "20200115")]
+      == ["2020", "Jan 2020", "15 Jan 2020"])
+check("... a name a layer of the map has already gets (2), then (3)", P.free_name("A", set()) == "A"
+      and P.free_name("A", {"A"}) == "A (2)" and P.free_name("A", {"A", "A (2)"}) == "A (3)")
+
 
 del r_pro, lyr
 print("\n%d passed, %d failed" % (passed, failed))

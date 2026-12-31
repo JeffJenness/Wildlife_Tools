@@ -207,7 +207,7 @@ internal static class Program
         var tools = new[]
         {
             "BAERBurnSeverity", "BottleneckAnalysis", "ConvertFieldUnits", "ERA5ClimateData",
-            "GBIFSpeciesOccurrences", "INaturalistObservations", "MTBSBurnSeverity", "MovebankAnimalTracks",
+            "GBIFSpeciesOccurrences", "GriddedWindData", "INaturalistObservations", "MTBSBurnSeverity", "MovebankAnimalTracks",
             "RAVGBurnSeverity", "RepeatingShapes", "WeatherStationData",
         };
         var given = new Dictionary<string, int>();
@@ -275,7 +275,8 @@ internal static class Program
             + "behind an r", era == want, era.Replace("\r\n", " / "));
         Check("the names stop before a tool's derived outputs, which a call does not give",
             given["ERA5ClimateData"] == 13 && given["INaturalistObservations"] == 18 && given["MTBSBurnSeverity"] == 12
-            && given["RAVGBurnSeverity"] == 12 && given["BAERBurnSeverity"] == 12 && given.Values.All(n => n > 0),
+            && given["RAVGBurnSeverity"] == 12 && given["BAERBurnSeverity"] == 12 && given["GriddedWindData"] == 10
+            && given.Values.All(n => n > 0),
             string.Join(", ", given.Select(g => g.Key + " " + g.Value)));
         Check("more values than the table has parameters: the values are given without names, in order",
             PythonCommand.NamesFor("ERA5ClimateData", 14) == null && PythonCommand.NamesFor("NoSuchTool", 1) == null

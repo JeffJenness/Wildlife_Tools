@@ -222,6 +222,7 @@ namespace WildlifeTools
             {
                 "WildlifeTools_PRISMClimateData",
                 "WildlifeTools_ERA5ClimateData",
+                "WildlifeTools_GriddedWindData",
                 "WildlifeTools_WeatherStationData",
             }),
             ("Imagery", new[]

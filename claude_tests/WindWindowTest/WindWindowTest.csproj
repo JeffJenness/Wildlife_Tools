@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The Gridded Wind Data window, without ArcGIS Pro and without any
+       provider's server.
+       1. The catalog class is compiled in from the add-in's own source (no
+          ArcGIS types in it) and tried against the list the engine writes.
+       2. The panel is made from the BUILT add-in DLL and laid out at the
+          sizes of a laptop screen and of a large one, and every tab is
+          measured. No button that runs the tool is clicked, and the window
+          itself sends nothing anywhere.
+       Build the add-in first (Release, ArcGIS Pro closed); see the top of
+       Program.cs. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>disable</Nullable>
+    <RootNamespace>WindWindowTest</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\WildlifeTools\OnlineData\Wind\WindCatalog.cs" Link="WindCatalog.cs" />
+  </ItemGroup>
+</Project>

@@ -174,7 +174,7 @@ names = [p_.name for p_ in d.params]
 check("parameters: these, in this order", names == [
     "study_area", "extent", "dataset", "variables", "time_step", "date_from", "date_to", "day_utc_offset", "units",
     "out_netcdf", "max_output_gb", "max_wait_minutes", "plan_only", "out_file", "time_steps_written", "run_summary",
-    "out_layers", "out_waves_netcdf"], str(names))
+    "out_layers", "out_waves_netcdf", "out_group"], str(names))
 check("parameters: NONE holds the key (it is never in a model, a script or the history)", not any(
     w in (p_.name + " " + p_.displayName).lower() for p_ in d.params for w in ("key", "token", "password", "secret")))
 check("parameters: what the tool starts with", d.P["dataset"].valueAsText == "ERA5" and d.P["time_step"].valueAsText == "Daily"
@@ -191,9 +191,9 @@ check("parameters: the limits and the look before the run are in one group, whic
 # (25 December 2026: while the file to write was an OUTPUT parameter, ArcGIS deleted an existing file of that name
 # before the tool's code ran. It is an input now, and the file written is the first of the values given back.)
 check("parameters: the name of the netCDF file is an INPUT of the tool, so that ArcGIS does not delete an earlier "
-      "file of that name before the run; five values are given back, the file written first",
+      "file of that name before the run; six values are given back, the file written first and the group layer last",
       d.P["out_netcdf"].direction == "Input" and [p_.name for p_ in d.params if p_.parameterType == "Derived"]
-      == ["out_file", "time_steps_written", "run_summary", "out_layers", "out_waves_netcdf"]
+      == ["out_file", "time_steps_written", "run_summary", "out_layers", "out_waves_netcdf", "out_group"]
       and [p_.name for p_ in d.params if p_.direction == "Output"][0] == "out_file",
       (d.P["out_netcdf"].direction, [p_.name for p_ in d.params if p_.parameterType == "Derived"]))
 check("the tool is in the toolbox's list and in the Data Tools toolset", pyt.ERA5ClimateData in pyt.Toolbox().tools
@@ -504,6 +504,87 @@ with pointed(E, Service=stand_in, stored_key=lambda: "a-key-from-the-test"):
           len(summary["variables"]) == 11 and len(layers_made) == 11 and layers_made[0] == "sea_t2m"
           and layers_made[1] == "sea_waves_swh" and "Layers were made for the first" not in msgs.all(),
           "%s | %s" % (layers_made, msgs.all()))
+    # In ArcGIS Pro, more than two layers of a run go to the map as ONE group layer (Jeff, 30 December 2026). The
+    # runs above were outside it, where there is no map: their layers came back singly, and no group.
+    check("outside ArcGIS Pro: no group layer", not P["out_group"].valueAsText and "For the map" not in msgs.all())
+    check("the labels a run of ERA5 Climate Data gives back (an hour, a day, a month) are read for the group's name",
+          [E.P.date_words(E.plan_steps(s_, datetime.date(2025, 1, 30), datetime.date(2025, 2, 2))[0].label)
+           for s_ in (E.STEP_HOURLY, E.STEP_DAILY, E.STEP_MONTHLY)] == ["30 Jan 2025 00:00", "30 Jan 2025", "Jan 2025"])
+
+    class PretendMap(object):
+        name = "Map"
+
+        def __init__(self, names_):
+            self.names = list(names_)
+
+        def listLayers(self):
+            return [types.SimpleNamespace(name=n_, longName=n_, isGroupLayer=False) for n_ in self.names]
+
+        def listTables(self):
+            return []
+
+    def group_folders():
+        return set(f_ for f_ in os.listdir(tempfile.gettempdir()) if f_.startswith("era5_layers_"))
+
+    folders_before = group_folders()
+    GROUP = "ERA5, 30 Jan 2025 to 2 Feb 2025"
+    real_maps, real_group = E.P.project_maps, E.P.layers_as_group
+    E.P.project_maps = lambda: [PretendMap(["World Topographic Map"])]
+    try:
+        fake = Fake()
+        out_path = os.path.join(folder, "sea2.nc")
+        side = os.path.join(folder, "sea2_waves.nc")
+        P, msgs = run_tool(**dict(start, out_netcdf=out_path, variables=[E.T2M.label, E.WAVES.label], day_utc_offset=0))
+        group_file = str(P["out_group"].valueAsText or "")
+        check("in ArcGIS Pro (pretended), a run of two files and eleven variables: the tool gives ONE group layer file, "
+              "and no single layers",
+              msgs.all("error") == "" and os.path.isfile(out_path) and os.path.isfile(side)
+              and os.path.basename(group_file) == "ERA5_layers.lyrx" and os.path.isfile(group_file)
+              and not P["out_layers"].valueAsText,
+              "%r %r %s" % (group_file, P["out_layers"].valueAsText, msgs.all()[-400:]))
+        check("... the messages name the group, by the dataset and the days of the file, and the layer at its top",
+              ("For the map: one group layer, %s, with the run's 11 layers. sea2_t2m is at the top with its legend open; "
+               "the layers below it are closed." % GROUP) in msgs.all(), msgs.all()[-500:])
+        if os.path.isfile(group_file):
+            with open(group_file, encoding="utf-8") as fh_:
+                doc_ = json.load(fh_)
+            names_ = [x_["name"] for x_ in doc_["layerDefinitions"]]
+            check("... the file holds the group and the eleven layers, each named for its own file: the first file's "
+                  "variable at the top, then the ocean waves' ten; the group and its top layer open, the others closed",
+                  names_[:3] == [GROUP, "sea2_t2m", "sea2_waves_swh"] and len(names_) == 12
+                  and all(n_.startswith("sea2_waves_") for n_ in names_[2:])
+                  and [x_["expanded"] for x_ in doc_["layerDefinitions"]] == [True, True] + [False] * 10, str(names_))
+            file_ = arcpy.mp.LayerFile(group_file)
+            got_ = file_.listLayers()
+            cims_ = [x_.getDefinition("V3") for x_ in got_]
+            check("... ArcGIS reads the file as ONE group with the eleven layers, every one sound, a raster layer with "
+                  "its time; the first shows the first file, and the others the ocean waves' file",
+                  len(got_) == 12 and got_[0].isGroupLayer and not any(x_.isBroken for x_ in got_)
+                  and all(x_.isRasterLayer and x_.supports("TIME") for x_ in got_[1:])
+                  and out_path.lower() in cims_[1].dataConnection.dataset.lower()
+                  and all(side.lower() in c_.dataConnection.dataset.lower() for c_ in cims_[2:]),
+                  str([x_.longName for x_ in got_]))
+            del file_, got_, cims_
+        fake = Fake()
+        P, msgs = run_tool(**dict(start, out_netcdf=os.path.join(folder, "pair.nc")))
+        check("... a run of two variables is not grouped: its two layers are given singly, as before",
+              msgs.all("error") == "" and not P["out_group"].valueAsText and "For the map" not in msgs.all()
+              and sorted(str(P["out_layers"].valueAsText).split(";")) == ["pair_t2m", "pair_tp"], msgs.all()[-300:])
+
+        def refuses(*a_, **k_):
+            raise RuntimeError("no group today")
+
+        E.P.layers_as_group = refuses
+        fake = Fake()
+        P, msgs = run_tool(**dict(GOOD, out_netcdf=os.path.join(folder, "single.nc")))
+        check("... where the group cannot be made, the run does not fail: the layers are given singly, as before",
+              msgs.all("error") == "" and not P["out_group"].valueAsText and "For the map" not in msgs.all()
+              and sorted(str(P["out_layers"].valueAsText).split(";"))
+              == sorted("single_" + c_ for c_ in ("ws10", "wd10", "u10", "v10", "steady10")), msgs.all()[-300:])
+    finally:
+        E.P.project_maps, E.P.layers_as_group = real_maps, real_group
+    for f_ in group_folders() - folders_before:                  # the folders of layer files this suite made
+        shutil.rmtree(os.path.join(tempfile.gettempdir(), f_), ignore_errors=True)
     fake = Fake()
     P, msgs = run_tool(**dict(start, out_netcdf=os.path.join(folder, "many.nc"),
                               variables=[E.SOIL_WATER.label, E.SOIL_TEMPERATURE.label, E.WIND.label]))

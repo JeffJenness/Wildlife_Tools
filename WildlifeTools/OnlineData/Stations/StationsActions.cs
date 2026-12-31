@@ -89,6 +89,14 @@ namespace WildlifeTools.OnlineData.Stations
         /// uncheck one (Jeff, 7 December 2026).</summary>
         public string Near { get; set; }
 
+        /// <summary>What a run may download for this station, by the
+        /// tool's own estimate (download_files and download_bytes of the
+        /// list file): the files that are not in the folder yet, and the
+        /// kept files old enough to be compared with NOAA's. Not columns
+        /// of the list.</summary>
+        internal int DownloadFiles { get; set; }
+        internal long DownloadBytes { get; set; }
+
         public event PropertyChangedEventHandler PropertyChanged;
     }
 
@@ -125,6 +133,16 @@ namespace WildlifeTools.OnlineData.Stations
         /// file; 2 when the file does not say).</summary>
         internal double NearKm { get; set; } = 2.0;
 
+        /// <summary>The window asks before a run that may download more
+        /// than this many bytes, or whose pauses between requests alone
+        /// last longer than this many seconds (ask_above_bytes,
+        /// ask_above_seconds and pause_seconds of the list file: the
+        /// tool's own numbers, so the window keeps no second copy; these
+        /// are for a list file that does not say).</summary>
+        internal long AskAboveBytes { get; set; } = 500L * 1000 * 1000;
+        internal double AskAboveSeconds { get; set; } = 600.0;
+        internal double PauseSeconds { get; set; } = 0.5;
+
         /// <summary>Reads the JSON file weather_stations.plan_listing wrote.
         /// Throws when it cannot be read.</summary>
         internal static StationListing Read(string path)
@@ -139,6 +157,18 @@ namespace WildlifeTools.OnlineData.Stations
             if (root.TryGetProperty("near_km", out JsonElement nk) && nk.ValueKind == JsonValueKind.Number)
             {
                 listing.NearKm = nk.GetDouble();
+            }
+            if (PositiveNumber(root, "ask_above_bytes", out double askBytes))
+            {
+                listing.AskAboveBytes = (long)askBytes;
+            }
+            if (PositiveNumber(root, "ask_above_seconds", out double askSeconds))
+            {
+                listing.AskAboveSeconds = askSeconds;
+            }
+            if (PositiveNumber(root, "pause_seconds", out double pause))
+            {
+                listing.PauseSeconds = pause;
             }
             if (root.TryGetProperty("stations", out JsonElement stations) && stations.ValueKind == JsonValueKind.Array)
             {
@@ -205,7 +235,24 @@ namespace WildlifeTools.OnlineData.Stations
                     ? "(hourly reports)" : elements,
                 Hourly = hourly,
                 Near = near,
+                DownloadFiles = PositiveNumber(s, "download_files", out double files) ? (int)Math.Min(files, int.MaxValue) : 0,
+                DownloadBytes = PositiveNumber(s, "download_bytes", out double bytes) ? (long)Math.Min(bytes, long.MaxValue / 2) : 0,
             };
+        }
+
+        /// <summary>A number of the list file that is above zero and not
+        /// beyond what can be counted; false for anything else.</summary>
+        private static bool PositiveNumber(JsonElement of, string name, out double value)
+        {
+            value = 0;
+            if (of.ValueKind != JsonValueKind.Object || !of.TryGetProperty(name, out JsonElement v)
+                || v.ValueKind != JsonValueKind.Number || !v.TryGetDouble(out double got)
+                || double.IsNaN(got) || double.IsInfinity(got) || got <= 0)
+            {
+                return false;
+            }
+            value = got;
+            return true;
         }
 
         /// <summary>"ID name, 0.4 km" of a record's near_id, near_name and
@@ -270,7 +317,79 @@ namespace WildlifeTools.OnlineData.Stations
             internal bool KeepDownloads { get; set; } = true;
             internal bool KeepFlagged { get; set; }
             internal string ListFile { get; set; }
+
+            /// <summary>The largest download the run allows, in GB; 0 for
+            /// the tool's own (2 GB). The window has no box for it: it
+            /// asks before a large download and, on Yes, allows it here.</summary>
+            internal double MaxDownloadGb { get; set; }
         }
+
+        /// <summary>The question the window asks before it starts a run for
+        /// these stations (the ones left checked), or null when the run is
+        /// small enough to start without one: its download may be more
+        /// than the list's AskAboveBytes, or the pauses between its
+        /// requests alone last longer than AskAboveSeconds. How long the
+        /// files themselves take depends on the connection, which is not
+        /// known, and the question says so. <paramref name="bytes"/> is
+        /// the estimate for the stations given.</summary>
+        internal static string LargeDownloadQuestion(IEnumerable<StationRow> stations, StationListing listing,
+            bool keepDownloads, out long bytes)
+        {
+            bytes = 0;
+            if (stations == null || listing == null)
+            {
+                return null;
+            }
+            long files = 0;
+            int count = 0;
+            foreach (StationRow row in stations)
+            {
+                count++;
+                files += Math.Max(0, row.DownloadFiles);
+                bytes += Math.Max(0L, row.DownloadBytes);
+            }
+            double pauses = files * listing.PauseSeconds;
+            if (bytes <= listing.AskAboveBytes && pauses <= listing.AskAboveSeconds)
+            {
+                return null;
+            }
+            CultureInfo cc = CultureInfo.CurrentCulture;
+            string text = "The " + count.ToString("N0", cc) + " station" + (count == 1 ? "" : "s") + " checked may need a download of up to about "
+                + SizeWords(bytes) + " from NOAA, in " + files.ToString("N0", cc) + " file" + (files == 1 ? "" : "s")
+                + ". That is the tool's estimate: the files that are not in the folder of downloaded files yet, and the kept "
+                + "files that are old enough to be compared with NOAA's.";
+            if (pauses >= 60)
+            {
+                text += " The pauses the tool keeps between its requests to NOAA take about "
+                    + Math.Round(pauses / 60.0).ToString("N0", cc) + " minute" + (Math.Round(pauses / 60.0) == 1 ? "" : "s")
+                    + " by themselves.";
+            }
+            text += " How long the files take depends on your connection.";
+            text += keepDownloads
+                ? "\n\nThe files are kept in the folder of downloaded files, so a later run does not download them again."
+                : "\n\n\"Keep the downloaded files for later runs\" is unchecked, so the files this run downloads are deleted when it ends.";
+            return text + "\n\nStart the download?";
+        }
+
+        /// <summary>The largest download, in GB, that a run is allowed after
+        /// the user has said Yes to an estimate of <paramref name="bytes"/>:
+        /// twice the estimate, and never less than the tool's own 2 GB. The
+        /// tool still stops a run whose plan has grown far beyond what was
+        /// agreed to.</summary>
+        internal static double MaxGbFor(long bytes) => Math.Max(2.0, Math.Ceiling(2.0 * Math.Max(0L, bytes) / 1e9));
+
+        internal const string LargeNotStarted = "Nothing was started. Uncheck stations or shorten the dates for a smaller download.";
+
+        internal static bool Confirm(string question) =>
+            ArcGIS.Desktop.Framework.Dialogs.MessageBox.Show(question, "Weather Station Data", System.Windows.MessageBoxButton.YesNo,
+                System.Windows.MessageBoxImage.Question, System.Windows.MessageBoxResult.No) == System.Windows.MessageBoxResult.Yes;
+
+        /// <summary>A size in the words the tool's own messages use.</summary>
+        internal static string SizeWords(long n) =>
+            n < 1024 ? n.ToString("N0", CultureInfo.CurrentCulture) + " bytes"
+            : n < 1024 * 1024 ? (n / 1024.0).ToString("0", CultureInfo.CurrentCulture) + " KB"
+            : n < 1024L * 1024 * 1024 ? (n / 1048576.0).ToString("0.0", CultureInfo.CurrentCulture) + " MB"
+            : (n / 1073741824.0).ToString("0.00", CultureInfo.CurrentCulture) + " GB";
 
         /// <summary>Runs the tool. A run that only lists the stations is not
         /// put in the Geoprocessing History and adds nothing to the map.</summary>
@@ -332,7 +451,8 @@ namespace WildlifeTools.OnlineData.Stations
                 r.Folder ?? "",
                 r.KeepDownloads ? "true" : "false",
                 r.KeepFlagged ? "true" : "false",
-                "",
+                // the largest download: empty for the tool's own, or what the user agreed to in the window
+                !listing && r.MaxDownloadGb > 0 ? r.MaxDownloadGb.ToString("0.###", inv) : "",
                 listing ? r.ListFile : "",
             };
         }

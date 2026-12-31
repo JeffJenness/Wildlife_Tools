@@ -653,6 +653,30 @@ PAGES = [
     ("ERA5", "https://creativecommons.org/licenses/by/4.0/", (200,)),
     ("ERA5", "https://confluence.ecmwf.int/spaces/CKB/pages/85402030/ERA5+terminology+analysis+and+forecast+"
              "time+and+steps+instantaneous+and+accumulated+and+mean+rates+and+min+max+parameters", (200,)),
+    # Gridded Wind Data: the pages its window and the files it writes link to, and the paper gridMET's files
+    # ask to be cited. Added on 29 December 2026 without a run of this script. QuikSCAT has no page here: the
+    # two addresses NOAA's dataset names for it (coastwatch.pfeg.noaa.gov/infog/QS_ux10_las.html and
+    # winds.jpl.nasa.gov) did not answer on that day, so the tool links to neither. The data servers of the
+    # tool are not asked anything by this script yet, but for NASA POWER's data store (below).
+    ("Gridded Wind Data", "https://power.larc.nasa.gov/", (200,)),
+    ("Gridded Wind Data", "https://power.larc.nasa.gov/docs/services/api/temporal/daily/", (200,)),
+    # NASA POWER is read from its data store in Amazon S3 (since 29 December 2026). The tool finds the three sets
+    # of data it reads BY THESE NAMES, so a set that NASA moves or renames stops the tool: the description of each
+    # set (60 to 400 KB) is asked for here, with NASA's page on the store and its list of the newest days. Added
+    # without a run of this script.
+    ("Gridded Wind Data", "https://power.larc.nasa.gov/docs/services/aws/", (200,)),
+    ("Gridded Wind Data", "https://nasa-power.s3.us-west-2.amazonaws.com/last_available.json", (200,)),
+    ("Gridded Wind Data", "https://nasa-power.s3.us-west-2.amazonaws.com/merra2/temporal/"
+                          "power_merra2_daily_temporal_lst.zarr/.zmetadata", (200,)),
+    ("Gridded Wind Data", "https://nasa-power.s3.us-west-2.amazonaws.com/geosit/temporal/"
+                          "power_geosit_daily_temporal_lst.zarr/.zmetadata", (200,)),
+    ("Gridded Wind Data", "https://nasa-power.s3.us-west-2.amazonaws.com/merra2/temporal/"
+                          "power_merra2_monthly_temporal_lst.zarr/.zmetadata", (200,)),
+    ("Gridded Wind Data", "https://www.climatologylab.org/gridmet.html", (200,)),
+    ("Gridded Wind Data", "https://coastwatch.noaa.gov/cwn/products/noaa-ncei-experimental-blended-seawinds-"
+                          "nbs-v2.html", (200,)),
+    ("Gridded Wind Data", "https://coastwatch.noaa.gov/cwn/products/vector-winds-ascat-metop-abc.html", (200,)),
+    ("Gridded Wind Data", "https://doi.org/10.1002/joc.3413", BROWSER_ONLY),
     ("NAIP", "https://planetarycomputer.microsoft.com/dataset/naip", (200,)),
     ("NAIP", "https://planetarycomputer.microsoft.com/terms", (200,)),
     ("NAIP", "https://planetarycomputer.microsoft.com/docs/concepts/sas/", (200,)),

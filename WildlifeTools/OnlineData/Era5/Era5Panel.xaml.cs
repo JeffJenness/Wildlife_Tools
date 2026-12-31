@@ -578,9 +578,13 @@ namespace WildlifeTools.OnlineData.Era5
             Note = "Decimal degrees on WGS 84. West of Greenwich and south of the equator are negative.",
         };
 
+        // the study area layer that is no longer in the active map, until the user chooses again
+        private string _areaLost;
+
         private void FillAreas(List<AreaChoice> fromMap)
         {
             bool was = _filling;
+            bool lost = false;
             _filling = true;
             try
             {
@@ -597,6 +601,15 @@ namespace WildlifeTools.OnlineData.Era5
                 {
                     pick = AreaBox.Items.OfType<AreaChoice>().FirstOrDefault(a => a.Kind == keep.Kind
                         && (a.Kind != AreaChoice.KindLayer || ReferenceEquals(a.Layer, keep.Layer)));
+                    // A study area LAYER that is no longer in the list (another map became active, or the layer
+                    // was removed) cannot be kept. Until 29 December 2026 another choice took its place without
+                    // a word, the fault the independent review of 25 December 2026 found in four other
+                    // windows: the note under the box now says so, until the user chooses a study area again.
+                    if (pick == null && keep.Kind == AreaChoice.KindLayer)
+                    {
+                        _areaLost = keep.Label;
+                        lost = true;
+                    }
                 }
                 // a layer selected in the Contents pane is the likeliest study area; else the first choice
                 pick = pick ?? AreaBox.Items.OfType<AreaChoice>().FirstOrDefault(a => a.IsSelectedInContents)
@@ -608,6 +621,10 @@ namespace WildlifeTools.OnlineData.Era5
                 _filling = was;
             }
             ShowArea();
+            if (lost)
+            {
+                ForgetPlan();                   // what the last look said was about the study area that is gone
+            }
         }
 
         private async Task LoadAreasAsync()
@@ -629,6 +646,7 @@ namespace WildlifeTools.OnlineData.Era5
             if (!_filling)
             {
                 _areaChosenByUser = true;
+                _areaLost = null;               // the user chose for themselves
                 ShowArea();
                 ForgetPlan();
             }
@@ -637,7 +655,9 @@ namespace WildlifeTools.OnlineData.Era5
         private void ShowArea()
         {
             var a = AreaBox.SelectedItem as AreaChoice;
-            AreaNote.Text = a?.Note ?? "";
+            AreaNote.Text = (_areaLost == null || a == null ? ""
+                : "The study area \"" + _areaLost + "\" is not in the map that is active now, so the study area is now \""
+                  + a.Label + "\". ") + (a?.Note ?? "");
             BoxPanel.Visibility = a != null && a.Kind == Era5Actions.KindTyped ? Visibility.Visible : Visibility.Collapsed;
         }
 

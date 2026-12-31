@@ -34,7 +34,7 @@
 			<param name="out_prefix" displayname="Output name prefix (multi-band input)" type="Optional" direction="Input" datatype="String" expression="out_prefix"><dialogReference><para>The leading part of each output name in the multi-band case; the facet label from the density raster's records follows ("Inv_Valley_Cluster_2"), or the input name and band number when there is no record. Defaults to "Inv".</para></dialogReference></param>
 			<param name="method" displayname="Inversion method" type="Required" direction="Input" datatype="String" expression="method"><dialogReference><para><b>Reciprocal</b> (the default): each cell becomes 1/(x + c) -- the Land Facet original, right for density, diversity, and other proportion or index surfaces, and strongly punishing of poor habitat.</para><para><b>Linear</b>: each cell becomes 100 - x, the exact suitability-to-cost conversion the ArcMap CorridorDesigner CorridorModel tool applied internally to a 0-100 habitat suitability model (a resulting cost of exactly 0 is set to 1, as that tool did) -- choose it for ArcMap-comparable corridors from an HSM.</para><para>The two encode <i>different assumptions</i> about how costly poor habitat is; see the tool help.</para></dialogReference></param>
 			<param name="add_constant" displayname="Constant added before inverting (blank = none)" type="Optional" direction="Input" datatype="Double" expression="add_constant"><dialogReference><para>A small constant added to every cell before taking the reciprocal, preventing zero cells from dividing to NoData and capping the maximum cost. The default 0.1 is the Land Facet manual's strong recommendation and reproduces the published diversity resistance formula 1/(H' + 0.1). Clear it <i>only</i> deliberately; zero-valued cells then become <b>NoData</b>, and the tool warns. Applies to the <b>Reciprocal</b> method only (hidden in the dialog for <b>Linear</b>).</para></dialogReference></param>
-			<param name="facets" displayname="Facets / bands to invert (default: all)" type="Optional" direction="Input" datatype="Multiple Value" expression="facets"><dialogReference><para>Optionally restrict a multi-band run. When the input is a Land Facet Density raster the list offers each facet by identifier and label; for other multi-band rasters supply plain band numbers. Leave empty to invert <i>every</i> band, which is the normal choice.</para></dialogReference></param>
+			<param name="facets" displayname="Facets / bands to invert (default: all)" type="Optional" direction="Input" datatype="Multiple Value" expression="facets"><dialogReference><para>Optionally restrict a multi-band run. When the input is a Land Facet Density raster the list offers each facet by identifier and label; for other multi-band rasters supply plain band numbers. Leave empty to invert <i>every</i> band, which is the normal choice.</para></dialogReference></param><param name="skip_large_raster_warning" displayname="Skip the large raster warning (Python scripts only)" type="Optional" direction="Input" datatype="Boolean" expression="{skip_large_raster_warning}"><dialogReference><para>For Python scripts only: this parameter is hidden in the dialog. Before it works on a raster of more than 2,000,000,000 cells, the tool stops and asks whether to continue, because such a run may take a long time and use a large amount of memory. A Python script is asked too, in a box on the screen, and waits there until someone answers, so a script left to run unattended would not finish. <b>True</b>: the tool does not ask; it notes the number of cells in its messages and goes on. <b>False</b> (the default), or left out: the tool asks, as it does in the dialog.</para></dialogReference></param>
 		</parameters>
 		<scriptExamples><scriptExample><title>Invert Raster example (stand-alone script)</title><para>A whole density raster (one cost surface per facet, into a workspace), then the diversity corridor's cost surface (single band, plain output path), then a habitat suitability model inverted with the linear ArcMap-CorridorModel rule. Pass None for the constant to add nothing (zero cells then become NoData).</para><code>import arcpy
 arcpy.ImportToolbox(r"C:\path\to\JennessEnterprisesTools.pyt")  # your installed path is shown in this tool's run messages
@@ -42,17 +42,22 @@ arcpy.ImportToolbox(r"C:\path\to\JennessEnterprisesTools.pyt")  # your installed
 # Multi-band density -&gt; one inverted cost raster per facet
 arcpy.jenness.InvertRaster(
     "landfacets_Density.tif", None, r"C:\project\cost", "Inv",
-    "Reciprocal: 1 / (x + c)", 0.1)
+    "Reciprocal: 1 / (x + c)", 0.1,
+    # Optional, for scripts that run unattended: True skips the question
+    # the tool asks before it works on a very large raster.
+    skip_large_raster_warning=False)
 
 # The diversity corridor's cost surface: 1 / (H' + 0.1)
 arcpy.jenness.InvertRaster(
     "facets_EffNum_q1.tif", r"C:\project\cost\Inv_Diversity.tif", None, "Inv",
-    "Reciprocal: 1 / (x + c)", 0.1)
+    "Reciprocal: 1 / (x + c)", 0.1,
+    skip_large_raster_warning=False)
 
 # A 0-100 HSM -&gt; cost via the ArcMap CorridorModel rule (100 - x)
 arcpy.jenness.InvertRaster(
     "Black_Bear_HSI.tif", r"C:\project\cost\Inv_Black_Bear_lin.tif", None, "Inv",
-    "Linear: 100 - x (ArcMap CorridorModel, for 0-100 HSMs)", None)
+    "Linear: 100 - x (ArcMap CorridorModel, for 0-100 HSMs)", None,
+    skip_large_raster_warning=False)
 </code></scriptExample></scriptExamples>
 	</tool>
 	<dataIdInfo><searchKeys><keyword>invert</keyword><keyword>cost surface</keyword><keyword>resistance</keyword><keyword>least-cost</keyword><keyword>corridor</keyword><keyword>reciprocal</keyword><keyword>suitability</keyword><keyword>land facet</keyword><keyword>density</keyword><keyword>diversity</keyword><keyword>connectivity</keyword><keyword>CorridorDesigner</keyword></searchKeys><idCredit>Jeff Jenness, Brian Brost and Paul Beier, from the Land Facet Corridor Tools (corridordesign.org). A modernized port of the Land Facet Corridor Designer's Invert Raster tool (Jenness, Brost and Beier 2013); land facet method after Beier and Brost (2010), Conservation Biology 24:701-710, and Brost and Beier (2012), Ecological Applications 22:87-103.</idCredit></dataIdInfo>

@@ -28,7 +28,7 @@
 			<param name="threshold_mode" displayname="Threshold rule" type="Required" direction="Input" datatype="String" expression="threshold_mode"><dialogReference><para>How the eligibility threshold is chosen.</para><bulletList><bullet_item><b>Fixed value</b> keeps cells strictly greater than the <b>Threshold value</b> parameter -- use 0 for density surfaces, so any cell with any density at all is eligible.</bullet_item><bullet_item><b>Median within each Wildland Block</b> computes each block's own median from its own cells and keeps the upper half -- the manual's rule for diversity surfaces, and equally useful for a species habitat-suitability surface (each block's own best half), computed exactly rather than hand-approximated.</bullet_item><bullet_item><b>Treat entire block polygons as Termini polygons</b> skips thresholding: each Wildland Block polygon becomes its own single terminus, with no quality surface needed to target a concentration within it.</bullet_item></bulletList><para>The rule is pre-selected automatically when the input carries one of this suite's density or diversity records (fixed 0 for density, per-block median for diversity); your own choice afterward is respected, and the whole-block rule is always a manual choice.</para></dialogReference></param>
 			<param name="threshold_value" displayname="Threshold value (keep cells above this)" type="Optional" direction="Input" datatype="Double" expression="threshold_value"><dialogReference><para>The fixed threshold: cells <i>strictly greater</i> than this value are eligible. The default 0 is the manual's recommendation for density surfaces. For a density raster the value is in true proportions (0 to 1), <i>not</i> stored integers. Ignored in <b>median</b> mode and in <b>whole-block</b> mode.</para></dialogReference></param>
 			<param name="relative_size_pct" displayname="Relative size threshold (% of the largest polygon in each block)" type="Optional" direction="Input" datatype="Double" expression="relative_size_pct"><dialogReference><para>How large a region must be, as a percentage of the <b>largest</b> region of the same facet in the same Wildland Block, to be kept as a terminus (0-100; default 50, the original's default). At 0 every region is kept; at 100 <i>only</i> each block's largest region (and exact ties) survives. Has <i>no effect</i> in whole-block mode, where every block is kept by definition.</para></dialogReference></param>
-			<param name="facets" displayname="Categories / bands to analyze (default: all)" type="Optional" direction="Input" datatype="String" expression="facets"><dialogReference><para>For a multi-band input, restricts the run to these categories (listed from the density raster's own records) or band numbers. Leave empty to analyze <i>every</i> band.</para></dialogReference></param>
+			<param name="facets" displayname="Categories / bands to analyze (default: all)" type="Optional" direction="Input" datatype="String" expression="facets"><dialogReference><para>For a multi-band input, restricts the run to these categories (listed from the density raster's own records) or band numbers. Leave empty to analyze <i>every</i> band.</para></dialogReference></param><param name="skip_large_raster_warning" displayname="Skip the large raster warning (Python scripts only)" type="Optional" direction="Input" datatype="Boolean" expression="{skip_large_raster_warning}"><dialogReference><para>For Python scripts only: this parameter is hidden in the dialog. Before it works on a raster of more than 2,000,000,000 cells, the tool stops and asks whether to continue, because such a run may take a long time and use a large amount of memory. A Python script is asked too, in a box on the screen, and waits there until someone answers, so a script left to run unattended would not finish. <b>True</b>: the tool does not ask; it notes the number of cells in its messages and goes on. <b>False</b> (the default), or left out: the tool asks, as it does in the dialog.</para></dialogReference></param>
 		</parameters>
 		<scriptExamples><scriptExample><title>Identify Termini Polygons example (stand-alone script)</title><para>Termini of every facet of a density raster at the manual's defaults; a species habitat-suitability surface with the per-block median rule; and the whole-block shortcut with no quality surface at all. threshold_mode values are exactly: "Fixed value (density surfaces: 0)", "Median within each Wildland Block (diversity and habitat suitability surfaces)", "Treat entire block polygons as Termini polygons".</para><code>import arcpy
 arcpy.ImportToolbox(r"C:\path\to\JennessEnterprisesTools.pyt")  # your installed path is shown in this tool's run messages
@@ -38,7 +38,10 @@ arcpy.ImportToolbox(r"C:\path\to\JennessEnterprisesTools.pyt")  # your installed
 arcpy.jenness.IdentifyTerminiPolygons(
     r"C:\data\out.gdb\LandFacetDensity", r"C:\data\out.gdb\WildlandBlocks",
     r"C:\data\out.gdb\Facet_Termini",
-    "Fixed value (density surfaces: 0)", 0, 50)
+    "Fixed value (density surfaces: 0)", 0, 50,
+    # Optional, for scripts that run unattended: True skips the question
+    # the tool asks before it works on a very large raster.
+    skip_large_raster_warning=False)
 
 # A species habitat-suitability surface: each block's own best half,
 # computed automatically.
@@ -46,14 +49,16 @@ arcpy.jenness.IdentifyTerminiPolygons(
     r"C:\data\out.gdb\Species_HSM", r"C:\data\out.gdb\WildlandBlocks",
     r"C:\data\out.gdb\Species_Termini",
     "Median within each Wildland Block (diversity and habitat suitability surfaces)",
-    None, 50)
+    None, 50,
+    skip_large_raster_warning=False)
 
 # No quality surface at all: the Wildland Blocks themselves become the
 # Least-Cost Corridor input.
 arcpy.jenness.IdentifyTerminiPolygons(
     r"C:\data\out.gdb\Species_HSM", r"C:\data\out.gdb\WildlandBlocks",
     r"C:\data\out.gdb\Block_Termini",
-    "Treat entire block polygons as Termini polygons", None, None)
+    "Treat entire block polygons as Termini polygons", None, None,
+    skip_large_raster_warning=False)
 </code></scriptExample></scriptExamples>
 	</tool>
 	<dataIdInfo><searchKeys><keyword>termini</keyword><keyword>corridor</keyword><keyword>wildland block</keyword><keyword>land facet</keyword><keyword>habitat suitability</keyword><keyword>connectivity</keyword><keyword>linkage</keyword><keyword>threshold</keyword><keyword>density</keyword><keyword>diversity</keyword><keyword>wildlife</keyword><keyword>CorridorDesigner</keyword></searchKeys><idCredit>Jeff Jenness, Brian Brost and Paul Beier, from the Land Facet Corridor Tools (corridordesign.org). A modernized, generalized port of the Land Facet Corridor Designer's Identify Termini Polygons tool (Jenness, Brost and Beier 2013). Land facet method after Beier and Brost (2010), Conservation Biology 24:701-710, and Brost and Beier (2012), Ecological Applications 22:87-103.</idCredit></dataIdInfo>

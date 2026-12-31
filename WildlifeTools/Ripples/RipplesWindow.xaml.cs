@@ -38,7 +38,10 @@ namespace WildlifeTools.Ripples
     /// December 2026): water to rest the eyes on. The water lies over a
     /// picture of the map the user was looking at, in a circle or in a
     /// rectangle with rounded corners. Moving the pointer across it is a
-    /// stick drawn through the water; a click is a stone dropped into it.
+    /// stick drawn through the water; a click is a stone dropped into it;
+    /// and moving the pointer with the right button held down is a deep
+    /// stroke, which moves the water as the stick does and pushes the
+    /// surface as deep as a stone does (RippleEngine.DeepWave).
     ///
     /// The water itself is RippleEngine and its picture RipplePainter, both
     /// plain C#. This window only gives them the pointer, a picture of the
@@ -168,6 +171,7 @@ namespace WildlifeTools.Ripples
         private bool _ready, _awake, _busy, _refit, _closed, _taking;
         private bool _bedChanged;                   // the map under the water was changed while the water moved
         private Point? _last;                       // where the stick was, as shares of the box around the water
+        private int _leafPixels;                    // the side of the picture of the ornaments, in pixels; 0 while there is none
         private long _lastTicks;
 
         // The pictures made ahead. Every one of the Buffers is at any moment in one place only:
@@ -199,13 +203,6 @@ namespace WildlifeTools.Ripples
                 Fit(_wide, _high);
             };
             SetWay(true);
-            // The ornaments lie in the rectangle of the water's picture, and WPF draws anew whatever lies
-            // in the rectangle of a picture that changes. Drawn from their outlines sixty times a second
-            // they took half a processor-second of every second while the water moved, and 26
-            // thousandths of each second of this window's own thread (RipplesTest, "cost show auto"
-            // against "cost show auto plain", 28 December 2026: 1.39 against 0.90 processor-seconds).
-            // So WPF is told to keep each as a picture made once, at the size it has on the screen (Place).
-            foreach (UIElement leaf in leafCanvas.Children) leaf.CacheMode = new BitmapCache { SnapsToDevicePixels = true };
             RipplesStore kept = RipplesStore.Load();
             ShowDials(kept.Dials());
             slRain.Value = kept.RainVolume;     // how loud each sound was; whether it was on is not kept
@@ -253,7 +250,7 @@ namespace WildlifeTools.Ripples
             Unmake();               // pictures made ahead are of the water as it was
             _fitWide = wide;
             _fitHigh = high;
-            Place(wide, high);
+            Place(wide, high, true);
             bool circle = rbCircle.IsChecked != false;
             double w = pond.Width, h = pond.Height;
             PondShape shape = circle ? PondShape.Circle() : PondShape.Rounded(w / h);
@@ -288,7 +285,11 @@ namespace WildlifeTools.Ripples
         /// that square; or a rounded rectangle that fills the space, with no
         /// ornaments.
         /// </summary>
-        private void Place(double wide, double high)
+        /// <param name="settled">The space has stopped changing: the picture
+        /// of the ornaments is made anew at the size they now have. While
+        /// the window is being pulled the picture there is is stretched, as
+        /// the water's is.</param>
+        private void Place(double wide, double high, bool settled)
         {
             bool circle = rbCircle.IsChecked != false;
             double square = Math.Min(wide, high);
@@ -297,16 +298,65 @@ namespace WildlifeTools.Ripples
             ornaments.Width = square;
             ornaments.Height = square;
             ornaments.Visibility = circle ? Visibility.Visible : Visibility.Collapsed;
+            if (circle && (settled || _leafPixels == 0)) DrawOrnaments(square);
+        }
 
-            // the pictures WPF keeps of the ornaments are made at the size they have on the screen, pixel for pixel
+        /// <summary>
+        /// Makes the one picture of the four ornaments, at the size they have
+        /// on the screen, pixel for pixel, and shows it.
+        ///
+        /// Why a picture: the ornaments lie in the rectangle of the water's
+        /// picture, and WPF draws anew whatever lies in the rectangle of a
+        /// picture that changes. Drawn from their outlines sixty times a
+        /// second they took half a processor-second of every second while the
+        /// water moved, and 26 thousandths of each second of this window's
+        /// own thread (RipplesTest, "cost show auto" against "cost show auto
+        /// plain", 28 December 2026: 1.39 against 0.90 processor-seconds).
+        ///
+        /// Why the window makes the picture itself: from 28 to 30 December
+        /// 2026 WPF was told to keep one for each ornament (CacheMode =
+        /// BitmapCache). With that, the window stopped being drawn when it
+        /// was dragged to another monitor: the water stood still and no box
+        /// or slider showed a change, though every click was acted on, and
+        /// all of it showed when the window was dragged back (Jeff Jenness,
+        /// 30 December 2026; three monitors on one graphics card, all at 100
+        /// percent). With the rounded rectangle, which has no ornaments, the
+        /// window was drawn on every monitor. BitmapCache is not to be used
+        /// in this window again. This picture is an ordinary bitmap in
+        /// memory, like the water's own.
+        /// </summary>
+        private void DrawOrnaments(double square)
+        {
             double dpi = 1.0;
             try { dpi = VisualTreeHelper.GetDpi(this).DpiScaleX; } catch { /* not on a screen yet */ }
             if (double.IsNaN(dpi) || dpi <= 0) dpi = 1.0;
-            double atScale = Math.Max(0.05, Math.Min(4.0, square / leafCanvas.Width * dpi));
-            foreach (UIElement leaf in leafCanvas.Children)
+            if (double.IsNaN(square)) return;
+            int side = (int)Math.Round(Math.Max(8.0, Math.Min(4096.0, square * dpi)));
+            if (side == _leafPixels && ornaments.Source != null) return;
+            var visual = new DrawingVisual();
+            using (DrawingContext dc = visual.RenderOpen())
             {
-                if (leaf.CacheMode is BitmapCache cache && Math.Abs(cache.RenderAtScale - atScale) > 1e-6) cache.RenderAtScale = atScale;
+                double scale = side / leafCanvas.Width;
+                dc.PushTransform(new ScaleTransform(scale, scale));
+                foreach (UIElement child in leafCanvas.Children)
+                {
+                    if (!(child is System.Windows.Shapes.Path leaf) || leaf.Data == null) continue;
+                    Transform turn = leaf.RenderTransform;      // the right ones are the left ones turned over
+                    bool turned = turn != null && !turn.Value.IsIdentity;
+                    if (turned) dc.PushTransform(turn);
+                    dc.DrawGeometry(leaf.Fill, null, leaf.Data);
+                    if (turned) dc.Pop();
+                }
+                dc.Pop();
             }
+            var target = new RenderTargetBitmap(side, side, 96, 96, PixelFormats.Pbgra32);
+            target.Render(visual);
+            var px = new int[side * side];
+            target.CopyPixels(px, side * 4, 0);
+            BitmapSource made = BitmapSource.Create(side, side, 96, 96, PixelFormats.Pbgra32, null, px, side * 4);
+            made.Freeze();
+            ornaments.Source = made;
+            _leafPixels = side;
         }
 
         /// <summary>Paints the water as it is, on the window's own thread: one frame.</summary>
@@ -366,14 +416,14 @@ namespace WildlifeTools.Ripples
                 try { File.Delete(shot.ImagePath); } catch { /* a temporary file */ }
                 if (_closed) return;
                 UsePicture(image);
-                SetNote("Move the pointer across the water to stir it. Click to drop a stone.");
+                SetNote("Move the pointer across the water to stir it. Click to drop a stone. Hold the right button down as you move for a deeper stroke.");
             }
             catch (Exception)
             {
                 if (_closed) return;
                 UsePicture(null);
                 SetNote("No map or layout is open, so the water is plain. Open one and click New picture of the map. "
-                    + "Move the pointer across the water to stir it; click to drop a stone.");
+                    + "Move the pointer across the water to stir it; click to drop a stone; hold the right button down as you move for a deeper stroke.");
             }
             finally
             {
@@ -670,7 +720,15 @@ namespace WildlifeTools.Ripples
         // ---- the pointer ---------------------------------------------------
 
         /// <summary>The stick is at a place over the water's picture.</summary>
-        internal void StickAt(Point p)
+        internal void StickAt(Point p) => Stroke(p, false);
+
+        /// <summary>The same with the right button held down: a deep stroke
+        /// (Jeff Jenness, 30 December 2026: "right-click and drag having the
+        /// same drag effect that simply moving the mouse over the water does,
+        /// but with the depth of the left-click rock drop").</summary>
+        internal void DeepAt(Point p) => Stroke(p, true);
+
+        private void Stroke(Point p, bool deep)
         {
             if (_engine == null || double.IsNaN(pond.Width) || pond.Width <= 0 || pond.Height <= 0) return;
             double u = p.X / pond.Width, v = p.Y / pond.Height;
@@ -687,7 +745,7 @@ namespace WildlifeTools.Ripples
                 // (when the window is laid out anew, for one). A pointer resting on the water must
                 // not keep the window drawing.
                 if (u == _last.Value.X && v == _last.Value.Y) return;
-                _engine.Stir(_last.Value.X, _last.Value.Y, u, v, (now - _lastTicks) / (double)Stopwatch.Frequency);
+                _engine.Stir(_last.Value.X, _last.Value.Y, u, v, (now - _lastTicks) / (double)Stopwatch.Frequency, deep);
                 Wake();
             }
             _last = new Point(u, v);
@@ -706,7 +764,7 @@ namespace WildlifeTools.Ripples
             if (cbSplash.IsChecked == true) _sound?.Splash();
         }
 
-        private void OnPondMove(object sender, MouseEventArgs e) => StickAt(e.GetPosition(pond));
+        private void OnPondMove(object sender, MouseEventArgs e) => Stroke(e.GetPosition(pond), e.RightButton == MouseButtonState.Pressed);
 
         private void OnPondLeave(object sender, MouseEventArgs e) => _last = null;
 
@@ -722,7 +780,7 @@ namespace WildlifeTools.Ripples
             if (_bitmap != null && _wide >= 40 && _high >= 40)
             {
                 // the water keeps its place while the window is being pulled; its picture is made anew when the pulling stops
-                Place(_wide, _high);
+                Place(_wide, _high, false);
             }
             _settle.Stop();
             _settle.Start();

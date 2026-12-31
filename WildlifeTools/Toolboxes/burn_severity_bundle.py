@@ -127,7 +127,26 @@ SUMMARY_FIELDS = [
     ("median", "Median", "DOUBLE", None, "For a continuous raster, its median value."),
     ("maximum", "Maximum", "DOUBLE", None, "For a continuous raster, its largest value."),
     ("raster", "Raster path", "TEXT", 255, "The copy of the raster this tool wrote."),
+    # the LAST column (added 2026-12-29), so that nothing that reads the table by position changes
+    ("map_id", "Map ID", "LONG", None,
+     "The Burn Severity Portal's number for the assessment this row is of (its map ID), as in the map_id field "
+     "of the perimeters. Two assessments of one fire have the same fire ID and different map IDs. Empty where "
+     "the bundle's files give no map ID."),
 ]
+
+
+def map_id_of(key, attrs):
+    """The map ID of one fire of a bundle, for the summary table: the number the bundle's own perimeter gives
+    (the one the perimeters' map_id field holds), or, where it gives none, the number in the names of the fire's
+    files. None where neither gives one, as in a bundle whose files are named by their dates."""
+    for v in ((attrs or {}).get("MAP_ID"), key[2] if len(key) > 2 else None):
+        if v is None or isinstance(v, bool) or (isinstance(v, str) and not v.strip()):
+            continue
+        try:
+            return int(float(v))
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return None
 # where the summary table may be written: said by the dialog and by the running tool
 SUMMARY_PLACE = ("Put the summary table in a file geodatabase, or give it a name that ends in .csv in a folder "
                  "(comma-separated text).")
@@ -1164,6 +1183,7 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
         program, event, map_id = key
         d = fires[key]
         attrs, shape, fire_name, year = facts[key]
+        row_map_id = map_id_of(key, attrs)                # the summary's map_id of every row of this fire
         say("{} {} {} ({}{}): {}.".format(
             program, fire_name, year or "", event,
             ", older form" if d.get("older")
@@ -1277,7 +1297,7 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
                                  names_of.get(int(v), "(no name known for value {})".format(int(v))), int(n),
                                  area / 10000.0 if area else None, area / ACRE_M2 if area else None,
                                  None if int(v) in masks else 100.0 * n / total,
-                                 None, None, None, None, None, final])
+                                 None, None, None, None, None, final, row_map_id])
                 if classes:
                     B.name_classes(final, classes, messages, cell_m2=cell_m2)
                 else:
@@ -1294,7 +1314,7 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
                     rows.append([program, fire_name, event, year, product, kind, None, None, int(vals.size),
                                  area / 10000.0 if area else None, area / ACRE_M2 if area else None, None,
                                  float(vals.mean()), float(vals.std()), float(vals.min()),
-                                 float(np.median(vals)), float(vals.max()), final])
+                                 float(np.median(vals)), float(vals.max()), final, row_map_id])
     say("Copied {} {} into {}, each in its fire's own projection with its true cells.".format(
         n0(len(all_rasters)), "raster" if len(all_rasters) == 1 else "rasters", ws))
     programs = sorted(set(k[0] for k in fires))
@@ -1395,18 +1415,20 @@ def _run(source, out_workspace, out_perimeters=None, out_summary=None, messages=
             arcpy.management.AddFields(build, [[nm, kind, alias, length if kind == "TEXT" else None]
                                                for nm, alias, kind, length, _d in SUMMARY_FIELDS])
             cut_paths = 0
-            with arcpy.da.InsertCursor(build, [f[0] for f in SUMMARY_FIELDS]) as cur:
+            names_ = [f[0] for f in SUMMARY_FIELDS]
+            at_path = names_.index("raster")
+            with arcpy.da.InsertCursor(build, names_) as cur:
                 for row in rows:
                     row = list(row)
-                    row[-1], was_cut = G.fit_text(str(row[-1]), 255)
+                    row[at_path], was_cut = G.fit_text(str(row[at_path]), 255)
                     cut_paths += 1 if was_cut else 0
                     cur.insertRow(row)
         except Exception:
             target.discard()
             raise
-        # The fire's identifier is what a join or a relate to the perimeters goes by, so that column gets an
-        # attribute index (none in a .csv or in the memory workspace).
-        indexed = _mh.index_columns(build, ["fire_id"])
+        # The fire's identifier, and with it the map ID of the assessment, is what a join or a relate to the
+        # perimeters goes by, so those columns get attribute indexes (none in a .csv or in the memory workspace).
+        indexed = _mh.index_columns(build, ["fire_id", "map_id"])
         out_summary = target.finish(messages)
         t_name = os.path.basename(out_summary)
         say("Wrote the summary of {} to {}: the area in each class of each classified raster, and the mean, "

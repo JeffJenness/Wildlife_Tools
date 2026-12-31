@@ -526,6 +526,7 @@ def write_layer_file(out_fc, messages=None):
         arcpy.management.MakeFeatureLayer(out_fc, tmp)
         try:
             if os.path.exists(out_lyrx):      # SaveToLayerFile refuses to overwrite
+                _mh.say_shared_lyrx(out_lyrx, out_fc, messages)
                 os.remove(out_lyrx)
             arcpy.management.SaveToLayerFile(tmp, out_lyrx, "ABSOLUTE")
         finally:

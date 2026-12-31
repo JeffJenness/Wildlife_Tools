@@ -91,6 +91,32 @@ namespace WildlifeTools.Ripples
         /// <summary>Colour let into the water for each cell the stick travels.</summary>
         public float StickColour = 0.20f;
 
+        // ---- the deep stroke (the right button held down while the pointer moves)
+        /// <summary>How many times as hard a deep stroke pushes the surface
+        /// for each cell it travels as the stick does. Jeff Jenness asked for
+        /// a stroke that does to the water what the moving pointer does, "but
+        /// with the depth of the left-click rock drop" (30 December 2026).
+        ///
+        /// The number is measured, not reasoned (30 December 2026). What was
+        /// set against each other is the hollow a stone makes and the furrow
+        /// of a stroke across three tenths of the pond, each before any ring
+        /// has come back from the bank. With 4.8 here a quick stroke (0.15
+        /// and 0.4 seconds) made a furrow 0.53 to 0.69 as deep as the hollow,
+        /// at five places of the dial for the speed of the rings; so with
+        /// 8.5 it is 0.94 to 1.22 as deep, and 0.99 with no dial touched.
+        /// The stick's own furrow is about a seventeenth as deep.
+        ///
+        /// A stroke is a line, many stones long, so a long one puts far more
+        /// into the pond than a stone does: six seconds of going round and
+        /// round with it leaves the pond rougher than stones dropped five to
+        /// the second. If that is too much, this is the number to lower.</summary>
+        public float DeepWave = 8.5f;
+
+        /// <summary>Size of the push of a deep stroke, in cells of the
+        /// surface: the size of the place a stone makes bob (StoneSize), so
+        /// that the furrow is as wide as a stone's hollow as well as as deep.</summary>
+        public float DeepSize = 2.4f;
+
         // ---- the stone
         /// <summary>Strength of the bobbing a stone starts.</summary>
         public float StoneWave = 0.60f;
@@ -148,6 +174,7 @@ namespace WildlifeTools.Ripples
         private struct Touch
         {
             public bool Stone;
+            public bool Deep;           // a stroke with the right button: the surface is pushed as deep as a stone pushes it
             public double U0, V0, U1, V1, Seconds, Size;
         }
 
@@ -276,14 +303,17 @@ namespace WildlifeTools.Ripples
 
         /// <summary>The stick moved from one place to another.</summary>
         /// <param name="seconds">How long the move took.</param>
-        public void Stir(double u0, double v0, double u1, double v1, double seconds)
+        /// <param name="deep">A deep stroke: the water is moved and coloured
+        /// as by the stick, and the surface is pushed as deep as a stone
+        /// pushes it (DeepWave, DeepSize).</param>
+        public void Stir(double u0, double v0, double u1, double v1, double seconds, bool deep = false)
         {
             if (double.IsNaN(u0 + v0 + u1 + v1 + seconds)) return;
             if (u0 == u1 && v0 == v1) return;           // a stick held where it is moves no water, and wakes none
             lock (_gate)
             {
                 if (_touches.Count > 2000) return;      // nobody is stepping the water: do not pile them up
-                _touches.Add(new Touch { U0 = u0, V0 = v0, U1 = u1, V1 = v1, Seconds = seconds });
+                _touches.Add(new Touch { U0 = u0, V0 = v0, U1 = u1, V1 = v1, Seconds = seconds, Deep = deep });
                 _atRest = false;
             }
         }
@@ -465,11 +495,12 @@ namespace WildlifeTools.Ripples
             float x1 = (float)(t.U1 * Waves.Nx + 0.5), y1 = (float)(t.V1 * Waves.Ny + 0.5);
             float length = MathF.Sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
             int n = Math.Min(400, Math.Max(1, (int)Math.Ceiling(length / 0.75f)));
-            float each = _pushScale * StickWave * length / n;
+            float each = _pushScale * StickWave * (t.Deep ? DeepWave : 1f) * length / n;
+            float pushSize = t.Deep ? DeepSize : StickWaveSize;
             for (int k = 1; k <= n; k++)
             {
                 float f = k / (float)n;
-                Waves.Push(x0 + (x1 - x0) * f, y0 + (y1 - y0) * f, StickWaveSize, each);
+                Waves.Push(x0 + (x1 - x0) * f, y0 + (y1 - y0) * f, pushSize, each);
             }
 
             // the water: taken along at the speed of the stick, with a little colour let in

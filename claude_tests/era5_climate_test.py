@@ -638,7 +638,13 @@ raises("key: no key saved is said before anything is asked of Copernicus", E.Era
 check("key: ... nothing at all was asked", fake.costed == 0 and not fake.sent)
 fake = Fake(statuses=["accepted", "failed"])
 raises("failure: a request Copernicus could not make ends the run with its reason", E.Era5Error,
-       lambda: run_daily("failed.nc", fake), "its reason")
+       lambda: run_daily("failed.nc", fake), "Copernicus said: its reason")
+fake = Fake(statuses=["accepted", "failed"])
+fake.reason = ""
+raises("failure: ... and says so when Copernicus gives no reason", E.Era5Error,
+       lambda: run_daily("failed_silent.nc", fake), "(its word for the request: failed). Copernicus gave no reason.")
+check("failure: the words of a failed request", E.failed_words("  a  b ") == "Copernicus said: a b"
+      and E.failed_words(None) == E.NO_REASON and E.failed_words("") == E.NO_REASON)
 check("failure: no file is left under the output's name, and the request is taken out of the queue",
       nothing_left("failed.nc") and fake.dismissed == ["job1"])
 old = os.path.join(work, "kept.nc")

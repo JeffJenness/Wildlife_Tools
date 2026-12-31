@@ -41,7 +41,7 @@ Any non-negative q is allowed, not just 0, 1, and 2. As q increases the effectiv
 			<param name="start_angle" displayname="Start angle (deg, CCW from east)" type="Optional" direction="Input" datatype="Double" expression="start_angle"><dialogReference><para>The wedge's starting angle in degrees, measured <i>counter-clockwise from east</i> (<b>Wedge</b> neighborhood). The wedge spans counter-clockwise from the start angle to the end angle.</para></dialogReference></param>
 			<param name="end_angle" displayname="End angle (deg, CCW from east)" type="Optional" direction="Input" datatype="Double" expression="end_angle"><dialogReference><para>The wedge's ending angle in degrees, measured <i>counter-clockwise from east</i> (<b>Wedge</b> neighborhood).</para></dialogReference></param>
 			<param name="kernel_file" displayname="Kernel file" type="Optional" direction="Input" datatype="File" expression="kernel_file"><dialogReference><para>An ASCII kernel file for the <b>Irregular</b> or <b>Weight</b> neighborhood: the first line is "ncols nrows", followed by the matrix. <b>Irregular</b> files use 0 (excluded) and 1 (included); <b>Weight</b> files hold weights (0 = excluded), which produce weighted class proportions. The kernel is centered on each cell and defined <i>in cells</i>.</para></dialogReference></param>
-			<param name="exclude_null" displayname="Return NoData if the neighborhood includes any NoData cell" type="Optional" direction="Input" datatype="Boolean" expression="exclude_null"><dialogReference><para><b>If checked</b>, any neighborhood that contains a NoData cell is written as <b>NoData</b>. <b>If unchecked</b> (the default), NoData cells are simply ignored and the neighborhood is summarized from its valid cells. Edges that run off the raster are <i>not</i> treated as NoData.</para></dialogReference></param>
+			<param name="exclude_null" displayname="Return NoData if the neighborhood includes any NoData cell" type="Optional" direction="Input" datatype="Boolean" expression="exclude_null"><dialogReference><para><b>If checked</b>, any neighborhood that contains a NoData cell is written as <b>NoData</b>. <b>If unchecked</b> (the default), NoData cells are simply ignored and the neighborhood is summarized from its valid cells. Edges that run off the raster are <i>not</i> treated as NoData.</para></dialogReference></param><param name="skip_large_raster_warning" displayname="Skip the large raster warning (Python scripts only)" type="Optional" direction="Input" datatype="Boolean" expression="{skip_large_raster_warning}"><dialogReference><para>For Python scripts only: this parameter is hidden in the dialog. Before it works on a raster of more than 2,000,000,000 cells, the tool stops and asks whether to continue, because such a run may take a long time and use a large amount of memory. A Python script is asked too, in a box on the screen, and waits there until someone answers, so a script left to run unattended would not finish. <b>True</b>: the tool does not ask; it notes the number of cells in its messages and goes on. <b>False</b> (the default), or left out: the tool asks, as it does in the dialog.</para></dialogReference></param>
 		</parameters>
 		<scriptExamples><scriptExample><title>Diversity Indices example (stand-alone script)</title><para>The effective number of species (q = 1) over a 3-cell circle, then class richness (effective number, q = 0), then the Gini-Simpson index over a 1000 m circle on a geographic raster. Valid index values are exactly: "Effective Number of Species", "Shannon's Index (H)", "Gini-Simpson Index (1 - D)", "Simpson's Concentration (D)". neighborhood: "Rectangle", "Circle", "Annulus", "Wedge", "Irregular", "Weight". nbr_units: "Cells", "Meters", "Kilometers", "Feet", "Miles". The q argument is used only for the effective number. Unused neighborhood arguments may be left as-is; only the ones for the chosen shape are read.</para><code>import arcpy
 arcpy.ImportToolbox(r"C:\path\to\JennessEnterprisesTools.pyt")  # your installed path is shown in this tool's run messages
@@ -50,19 +50,24 @@ arcpy.ImportToolbox(r"C:\path\to\JennessEnterprisesTools.pyt")  # your installed
 arcpy.jenness.DiversityIndices(
     "species.tif", "species_EffNum_q1.tif",
     "Effective Number of Species", 1,
-    "Circle", "Cells", 3)
+    "Circle", "Cells", 3,
+    # Optional, for scripts that run unattended: True skips the question
+    # the tool asks before it works on a very large raster.
+    skip_large_raster_warning=False)
 
 # Class richness (effective number at q=0)
 arcpy.jenness.DiversityIndices(
     "species.tif", "species_Richness.tif",
     "Effective Number of Species", 0,
-    "Circle", "Cells", 3)
+    "Circle", "Cells", 3,
+    skip_large_raster_warning=False)
 
 # Gini-Simpson index over a 1000 m circle (geographic raster: sized per row)
 arcpy.jenness.DiversityIndices(
     "communities.tif", "communities_GiniSimpson.tif",
     "Gini-Simpson Index (1 - D)", 1,
-    "Circle", "Meters", 1000)</code></scriptExample></scriptExamples>
+    "Circle", "Meters", 1000,
+    skip_large_raster_warning=False)</code></scriptExample></scriptExamples>
 	</tool>
 	<dataIdInfo><searchKeys><keyword>diversity</keyword><keyword>Shannon index</keyword><keyword>Simpson index</keyword><keyword>Gini-Simpson</keyword><keyword>Hill numbers</keyword><keyword>effective number of species</keyword><keyword>species richness</keyword><keyword>entropy</keyword><keyword>focal statistics</keyword><keyword>neighborhood</keyword><keyword>categorical raster</keyword><keyword>landscape ecology</keyword></searchKeys><idCredit>Jeff Jenness, Brian Brost and Paul Beier, from the Land Facet Corridor Tools (corridordesign.org). A modernized, generalized port of the Land Facet Corridor Designer's Shannon's Index tool (Jenness, Brost and Beier 2013). Diversity measures after Shannon (1948), Simpson (1949), Hill (1973), Ecology 54:427-432, Jost (2006), Oikos 113:363-375, and Tuomisto (2010), Oecologia 164:853-860.</idCredit></dataIdInfo>
 </metadata>

@@ -1162,6 +1162,10 @@ namespace WildlifeTools.OnlineData.INaturalist
 
         private void OnCancel(object sender, RoutedEventArgs e) => _workCts?.Cancel();
 
+        /// <summary>True while a run is going: the window asks before it
+        /// closes then (OnlineClose).</summary>
+        internal bool IsRunning => _busy;
+
         private void SetBusy(bool busy)
         {
             _busy = busy;

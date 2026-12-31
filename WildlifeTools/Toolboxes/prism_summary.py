@@ -472,12 +472,74 @@ def reaches_beyond(feature, lattice):
                 or y.max() > lattice.north + tol or y.min() < lattice.south - tol)
 
 
+def edge_points(feature, lattice):
+    """For a point feature, (partial, lost): how many of its points lie beyond the outer edge of the lattice's
+    cells by LESS than half a cell, and how many lie farther out. Bilinear interpolation takes the four cells
+    whose centers surround a point. A point less than half a cell beyond the edge still has the cells of the
+    edge among those four, so it gets a value, made from those alone: partial data. A point farther out has
+    none of its four cells in the data and no value. (0, 0) for any other feature and for a lattice with no
+    end."""
+    if feature.kind != "point" or lattice.rows is None or lattice.cols is None or not feature.parts:
+        return 0, 0
+    try:
+        x = np.concatenate([np.atleast_1d(np.asarray(p[0], dtype="float64")) for p in feature.parts])
+        y = np.concatenate([np.atleast_1d(np.asarray(p[1], dtype="float64")) for p in feature.parts])
+    except (TypeError, ValueError):
+        return 0, 0
+    if len(x) != len(y):
+        return 0, 0
+    ok = np.isfinite(x) & np.isfinite(y)
+    fx = (x[ok] - lattice.west) / lattice.cell
+    fy = (lattice.north - y[ok]) / lattice.cell
+    tol = 1e-9
+    out = (fx < -tol) | (fx > lattice.cols + tol) | (fy < -tol) | (fy > lattice.rows + tol)
+    close = (fx > -0.5) & (fx < lattice.cols + 0.5) & (fy > -0.5) & (fy < lattice.rows + 0.5)
+    return int(np.sum(out & close)), int(np.sum(out & ~close))
+
+
+def edge_counts(features, beyond, lattice, bilinear):
+    """(points, only) for a run: for each feature the number of its points that were interpolated from the
+    edge cells alone (``edge_points``), and whether that is all that takes it beyond the data (so that the
+    warning of ``beyond_words``, which speaks of a PART of a feature, is not also given for it). Zeros unless
+    the points are interpolated."""
+    points = np.zeros(len(features), dtype="int64")
+    only = np.zeros(len(features), dtype=bool)
+    if bilinear:
+        for i, f in enumerate(features):
+            if beyond[i] and f.kind == "point":
+                partial, lost = edge_points(f, lattice)
+                points[i] = partial
+                only[i] = partial > 0 and lost == 0
+    return points, only
+
+
+def edge_words(result, features, data="the PRISM data"):
+    """The warning for points that lie just beyond the edge of the data and were interpolated from the cells of
+    the edge alone, or None."""
+    points = result.get("edge_points")
+    if points is None:
+        return None
+    hit = [i for i in range(len(features)) if points[i] > 0 and not result["no_values"][i]]
+    if not hit:
+        return None
+    ids = [features[i].oid for i in hit]
+    return ("{} point(s) lie just outside the edge of {} (by less than half a cell) and were interpolated with "
+            "partial data: object ID(s) {}{}. Interpolation takes a point's value from the four cells around it. "
+            "For these points not all four are in the data, so the value comes from the cells of the edge alone. "
+            "To have values from all four cells, use data that reach at least one cell beyond every point.".format(
+                n0(int(sum(points[i] for i in hit))), data, ", ".join(str(i) for i in ids[:8]),
+                " ..." if len(ids) > 8 else ""))
+
+
 def beyond_words(result, features):
-    """The warning for features that lie partly beyond the PRISM data, or None."""
+    """The warning for features that lie partly beyond the PRISM data, or None. A point feature that is beyond
+    the data only by points that were interpolated at the edge is told of by ``edge_words`` instead."""
     beyond = result.get("beyond")
     if beyond is None:
         return None
-    ids = [features[i].oid for i in range(len(features)) if beyond[i] and not result["no_values"][i]]
+    only = result.get("edge_only")
+    ids = [features[i].oid for i in range(len(features)) if beyond[i] and not result["no_values"][i]
+           and not (only is not None and only[i])]
     if not ids:
         return None
     return ("{} feature(s) reach beyond the area that the PRISM data cover, and are summarized from the part "
@@ -2056,7 +2118,8 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
                 years_of[code] = (min(len(ys) for ys in per.values()), max(len(ys) for ys in per.values()),
                                   min(every), max(every), K - len(per))
     year_keys = list(YEAR_KEYS) if across_years else []
-    size = F * K * (len(codes) * (1 + len(want) + len(year_keys)) + (5 if across_years else 0)) * 8
+    size = F * K * (len(codes) * (1 + len(want) + len(year_keys) + (1 if across_years else 0))
+                    + (5 if across_years else 0)) * 8
     if size > RESULT_BYTES:
         raise PrismError(
             "{} features and {} periods make {} numbers for each of {} variable(s), which is more than this "
@@ -2072,6 +2135,14 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
     values = {c: {k: np.full((F, K), np.nan) for k in ["mean"] + [w for w in want if w != "count"] + year_keys}
               for c in codes}
     counts = np.full((F, K), np.nan) if "count" in want else None
+    # the time steps summarized for each variable in each period (Jeff, 29 December 2026: a count for each
+    # variable, beside N_Steps, which is the most among them). 0 where a variable has no such period.
+    steps_of = {c: np.zeros(K, dtype=np.int64) for c in codes}
+    # with the average across the years: in how many of the years each feature has a value of each variable
+    # for each period (Jeff, 30 December 2026: a count for each variable there too, beside N_Years, which is
+    # of all the variables together). They are the years the lowest year, the highest year and the standard
+    # deviation of the years are of. 0 where a feature has no value in any year.
+    years_n = {c: np.zeros((F, K), dtype=np.int64) for c in codes} if across_years else {}
     total_grids = sum(len(p.steps) for c in codes for p in used[c])
     done = 0
     began = time.time()
@@ -2157,6 +2228,7 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
                 if counts is not None:
                     counts[:, col] = np.fmax(counts[:, col], got["count"])
                 rows[col].steps = max(rows[col].steps, len(p.steps))
+                steps_of[code][col] = len(p.steps)
                 # the most that any variable had; None while no variable's names have said (a later
                 # variable under PRISM's older names met None here and stopped the run with a TypeError)
                 if prov_known:
@@ -2181,6 +2253,7 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
             values[code]["ylo"] = np.where(yn > 0, ylo, np.nan)
             values[code]["yhi"] = np.where(yn > 0, yhi, np.nan)
             values[code]["ysd"] = ysd
+            years_n[code] = yn.astype(np.int64)
     if not across_years:
         for col, r in enumerate(rows):
             r.provisional = provisional_seen.get(col)
@@ -2190,6 +2263,7 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
     # cells they have inside, and until 2026-12-25 nothing said so (independent review).
     beyond = np.array([sets.counts[i] > 0 and reaches_beyond(f, source.lattice) for i, f in enumerate(features)],
                       dtype=bool)
+    edge_n, edge_only = edge_counts(features, beyond, source.lattice, bilinear)
     cov = getattr(source, "covered", None)
     if cov is not None and len(sets.urow):
         off = (sets.urow < cov[0]) | (sets.urow >= cov[1]) | (sets.ucol < cov[2]) | (sets.ucol >= cov[3])
@@ -2212,10 +2286,11 @@ def summarize(source, features, variables=None, date_from=None, date_to=None, su
             holes += (~ok).sum(axis=1)
     some_empty = filled & (holes > 0)
     return {
-        "beyond": beyond,
+        "beyond": beyond, "edge_points": edge_n, "edge_only": edge_only,
         "absent": absent, "lacking": lacking,
         "some_empty": some_empty, "empty_values": int(holes[some_empty].sum()),
         "codes": codes, "rows": rows, "values": values, "counts": counts, "want": want,
+        "steps_of": steps_of, "years_n": years_n,
         "cells": sets.counts.copy(), "touched": sets.touched.copy(), "left_out": left_out,
         "partial": partial, "years_of": years_of,
         # the variables that have no time step at all in the dates asked for: their columns are empty
@@ -2262,8 +2337,17 @@ def _alias(code, what=None, across=False):
 
 
 def stat_field(code, key):
-    """The column of a statistic of a variable: ppt, ppt_min, ppt_max, ppt_sd."""
+    """The column of a statistic of a variable: ppt, ppt_min, ppt_max, ppt_sd; ppt_n, the time steps
+    summarized for the variable; and, with the average across the years, ppt_ylo, ppt_yhi, ppt_ysd and
+    ppt_yn, the years the feature has a value of the variable in."""
     return code if key == "mean" else "{}_{}".format(SHORT.get(code, code), key)
+
+
+def count_alias(code, across=False):
+    """The alias of a variable's count: of time steps, or (``across``) of the years averaged."""
+    v = C.BY_CODE[code]
+    return "{}{}: {}".format(v.long_name[:1].upper(), v.long_name[1:],
+                             "years averaged" if across else "time steps summarized")
 
 
 def year_field(code, row, key, dbf):
@@ -2347,7 +2431,23 @@ def table_plan(result, layout=L_LONG, id_field=None, dbf=False):
         for key in (YEAR_KEYS if across else ()):
             fields.append([stat_field(code, key), "DOUBLE", _alias(code, YEAR_WORDS[key]), ""])
             order.append((code, key))
+        # the variable's own count, after its own columns: of time steps, or, with the average across the
+        # years, of the years the feature has a value in
+        own = "yn" if across else "n"
+        fields.append([stat_field(code, own), "LONG", count_alias(code, across), ""])
+        order.append((code, own))
     counts = result["counts"]
+    steps_of = result.get("steps_of") or {}
+    years_n = result.get("years_n") or {}
+
+    def cell(i, k, code, key):
+        if key == "n":
+            mine = steps_of.get(code)
+            return int(mine[k]) if mine is not None else 0
+        if key == "yn":
+            mine = years_n.get(code)
+            return int(mine[i, k]) if mine is not None else 0
+        return tidy(values[code][key][i, k])
 
     def make(i):
         out = []
@@ -2362,7 +2462,7 @@ def table_plan(result, layout=L_LONG, id_field=None, dbf=False):
             if "count" in want:
                 c = counts[i, k]
                 row.append(None if not np.isfinite(c) else int(c))
-            row += [tidy(values[code][key][i, k]) for code, key in order]
+            row += [cell(i, k, code, key) for code, key in order]
             out.append(row)
         return out
     return fields, make, lead
@@ -3047,9 +3147,20 @@ def stamp_metadata(table, result, source, kind, layer_words, settings, messages=
             + para("The rows.", "Feat_OID is the object ID of the feature in the layer the table was made "
                    "from." + (" Period names the period, and Start_Date and End_Date are its first and last "
                               "days. N_Steps is how many time steps were summarized (the most among the "
-                              "variables) and N_Expected how many the period has when none is missing."
+                              "variables) and N_Expected how many the period has when none is missing. "
+                              "Each variable has its own count as well, in the column named for it with _n "
+                              "at the end (ppt_n): the time steps summarized for that variable, 0 where it "
+                              "has none in the period."
                               if settings["layout"] == L_LONG
-                              and not result["across_years"] else "")
+                              and not result["across_years"] else
+                              " Period names the period of the year, and First_Year, Last_Year and N_Years "
+                              "say which years were averaged, of all the variables together. Each variable "
+                              "has its own count as well, in the column named for it with _yn at the end "
+                              "(ppt_yn): in how many of those years the feature has a value of that "
+                              "variable for the period, 0 where it has none. They are the years that the "
+                              "variable's lowest year, highest year and standard deviation of the years "
+                              "are of."
+                              if settings["layout"] == L_LONG else "")
                    + (" " + SEASON_WORDS + ("" if result["across_years"] else " " + SEASON_YEAR)
                       if result["summary"] == S_SEASON else ""))
             + para("Values that could not be worked out.", "A feature outside the PRISM data, or on cells with "
@@ -3291,9 +3402,9 @@ def _run(in_features, prism_data, out_table, id_field=None, variables=None, date
                  "object ID(s) {}{}. In those periods the PRISM grids do not cover the feature, or hold no data "
                  "at its cells.".format(n0(len(partly)), n0(result.get("empty_values") or 0),
                                         ", ".join(str(i) for i in partly[:8]), " ..." if len(partly) > 8 else ""))
-        line = beyond_words(result, features)
-        if line:
-            warn(line)
+        for line in (edge_words(result, features), beyond_words(result, features)):
+            if line:
+                warn(line)
         touched = int(np.sum(result["touched"] & ~result["no_values"]))
         if touched:
             say("{} polygon(s) hold no cell center and were summarized by the cells their boundaries cross."

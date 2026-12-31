@@ -141,7 +141,7 @@ names = [p.name for p in params]
 check("parameters: the inputs are in the order they always were, and the file written is the first of the outputs",
       names == ["study_area", "extent", "variables", "time_step", "year_from", "year_to", "date_from", "date_to", "months",
                 "resolution", "dataset", "out_netcdf", "download_folder", "margin_cells", "keep_downloads", "max_download_gb",
-                "out_file", "time_steps_written", "out_layers"], names)
+                "out_file", "time_steps_written", "out_layers", "out_group"], names)
 P0 = {p.name: p for p in params}
 check("parameters: the output file's path is an INPUT (ArcGIS deletes an existing output before the tool runs)",
       P0["out_netcdf"].direction == "Input" and P0["out_netcdf"].parameterType == "Required",
@@ -302,6 +302,140 @@ check("replacing not allowed in ArcGIS: the run is refused, and the file is as i
 check("the settings file of the Windows user was not written: the copy kept its own",
       not os.path.exists(C.settings_path()) or os.path.normcase(C.settings_path()).startswith(os.path.normcase(work)),
       C.settings_path())
+
+# ---- in ArcGIS Pro, more than two layers of a run go to the map as ONE group layer (Jeff, 30 December 2026) --------
+import json  # noqa: E402
+import types  # noqa: E402
+
+check("outside ArcGIS Pro there is no map: four values come back, the third names the run's layer as it always did, "
+      "and the fourth (the group layer) is empty",
+      r1 is not None and r1.outputCount == 4 and str(r1.getOutput(2)) == "climate_ppt" and not str(r1.getOutput(3) or ""),
+      r1 and (r1.outputCount, r1.getOutput(2), r1.getOutput(3)))
+
+FOUR = [v_.code for v_ in C.VARIABLES[:4]]                     # the first four of the tool's list, in its order
+for code_ in FOUR[1:]:
+    for token_ in ("201901", "201902"):
+        write_zip(C.kept_path(store, "an", C.RES_4KM, code_, token_), C.RES_4KM, code_, token_)
+
+
+class Msgs(object):
+    def __init__(self):
+        self.lines = []
+
+    def addMessage(self, text):
+        self.lines.append(("message", str(text)))
+
+    def addWarningMessage(self, text):
+        self.lines.append(("warning", str(text)))
+
+    def addErrorMessage(self, text):
+        self.lines.append(("error", str(text)))
+
+    def all(self, kind=None):
+        return " | ".join(t for k, t in self.lines if kind in (None, k))
+
+
+def run_direct(out, codes):
+    """The tool's own code, run on the module of the copy (not by ArcGIS), so that a map can be pretended."""
+    tool_ = pyt.PRISMClimateData()
+    params_ = tool_.getParameterInfo()
+    P_ = {p.name: p for p in params_}
+    P_["study_area"].value = area
+    P_["variables"].values = [C.BY_CODE[c_].label for c_ in codes]
+    P_["time_step"].value = C.STEP_MONTHLY
+    P_["year_from"].value = 2019
+    P_["year_to"].value = 2019
+    P_["months"].values = [1, 2]
+    P_["out_netcdf"].value = out
+    P_["download_folder"].value = store
+    tool_.updateParameters(params_)
+    msgs_ = Msgs()
+    tool_.execute(params_, msgs_)
+    return P_, msgs_
+
+
+class PretendMap(object):
+    name = "Map"
+
+    def __init__(self, names_):
+        self.names = list(names_)
+
+    def listLayers(self):
+        return [types.SimpleNamespace(name=n_, longName=n_, isGroupLayer=False) for n_ in self.names]
+
+    def listTables(self):
+        return []
+
+
+def group_folders():
+    return set(f_ for f_ in os.listdir(tempfile.gettempdir()) if f_.startswith("prism_layers_"))
+
+
+folders_before = group_folders()
+GROUP = "PRISM, Jan 2019 to Feb 2019"
+real_importlib, real_maps, real_group = pyt.importlib, C.project_maps, C.layers_as_group
+pyt.importlib = types.SimpleNamespace(reload=lambda module: module)       # the engine is not loaded afresh: the map stays
+C.project_maps = lambda: [PretendMap([GROUP, "World Topographic Map"])]
+try:
+    requests_before = len(web.requests)
+    out4 = os.path.join(work, "run", "grouped.nc")
+    P4, m4 = run_direct(out4, FOUR)
+    group_file = str(P4["out_group"].valueAsText or "")
+    check("in ArcGIS Pro (pretended), a run of four variables: the tool gives ONE group layer file, and no single layers",
+          m4.all("error") == "" and os.path.isfile(out4) and os.path.basename(group_file) == "PRISM_layers.lyrx"
+          and os.path.isfile(group_file) and not P4["out_layers"].valueAsText and len(web.requests) == requests_before,
+          "%r %r %s" % (group_file, P4["out_layers"].valueAsText, m4.all()[-400:]))
+    check("... the messages name the group, by PRISM and the months of the file, with (2) since the map has a layer of "
+          "that name, and the layer at its top",
+          ("For the map: one group layer, %s (2), with the run's 4 layers. grouped_%s is at the top with its legend "
+           "open; the layers below it are closed." % (GROUP, FOUR[0])) in m4.all(), m4.all()[-500:])
+    if os.path.isfile(group_file):
+        with open(group_file, encoding="utf-8") as fh_:
+            doc_ = json.load(fh_)
+        check("... the file holds the group and the four layers under the file's name, in the order of the tool's list "
+              "of variables (precipitation first); the group and its top layer are open, the others closed",
+              FOUR[0] == "ppt" and [x_["name"] for x_ in doc_["layerDefinitions"]] == [GROUP + " (2)"] + [
+                  "grouped_" + c_ for c_ in FOUR]
+              and [x_["expanded"] for x_ in doc_["layerDefinitions"]] == [True, True, False, False, False],
+              str([(x_["name"], x_["expanded"]) for x_ in doc_["layerDefinitions"]]))
+        file_ = arcpy.mp.LayerFile(group_file)
+        got_ = file_.listLayers()
+        cims_ = [x_.getDefinition("V3") for x_ in got_]
+        check("... ArcGIS reads the file as ONE group with the four layers, every one sound, a raster layer with its "
+              "time, each showing its own variable of the netCDF file by the file's whole path",
+              [x_.longName for x_ in got_] == [GROUP + " (2)"] + [GROUP + " (2)\\grouped_" + c_ for c_ in FOUR]
+              and got_[0].isGroupLayer and not any(x_.isBroken for x_ in got_)
+              and all(x_.isRasterLayer and x_.supports("TIME") for x_ in got_[1:])
+              and all(out4.lower() in c_.dataConnection.dataset.lower()
+                      and ("<String>%s</String>" % code_) in c_.dataConnection.dataset
+                      for c_, code_ in zip(cims_[1:], FOUR)), str([x_.longName for x_ in got_]))
+        del file_, got_, cims_
+    out2 = os.path.join(work, "run", "pair.nc")
+    P2, m2 = run_direct(out2, FOUR[:2])
+    check("... a run of two variables is not grouped: its two layers are given singly, as before",
+          m2.all("error") == "" and not P2["out_group"].valueAsText and "For the map" not in m2.all()
+          and str(P2["out_layers"].valueAsText).split(";") == ["pair_" + c_ for c_ in FOUR[:2]],
+          "%r %s" % (P2["out_layers"].valueAsText, m2.all()[-300:]))
+
+    def refuses(*a_, **k_):
+        raise RuntimeError("no group today")
+
+    C.layers_as_group = refuses
+    out3 = os.path.join(work, "run", "single.nc")
+    P3, m3 = run_direct(out3, FOUR)
+    check("... where the group cannot be made, the run does not fail: the layers are given singly, as before",
+          m3.all("error") == "" and not P3["out_group"].valueAsText and "For the map" not in m3.all()
+          and str(P3["out_layers"].valueAsText).split(";") == ["single_" + c_ for c_ in FOUR], m3.all()[-300:])
+finally:
+    pyt.importlib, C.project_maps, C.layers_as_group = real_importlib, real_maps, real_group
+for n_ in ["pair_" + c_ for c_ in FOUR[:2]] + ["single_" + c_ for c_ in FOUR]:
+    try:
+        arcpy.management.Delete(n_)                              # the layers of this session, by name
+    except Exception:                                            # noqa: BLE001
+        pass
+del P4, P2, P3
+for f_ in group_folders() - folders_before:                      # the folders of layer files this suite made
+    shutil.rmtree(os.path.join(tempfile.gettempdir(), f_), ignore_errors=True)
 web.close()
 # ---- daily dates of which none is in the months chosen (independent review, 2026-12-25) ---------------------------
 import datetime  # noqa: E402

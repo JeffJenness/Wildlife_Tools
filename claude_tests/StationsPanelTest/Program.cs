@@ -258,6 +258,85 @@ internal static class Program
             object listing = asm.GetType("WildlifeTools.OnlineData.Stations.StationListing", true).GetMethod("Read", Any).Invoke(null, new object[] { list });
             object codes = listing.GetType().GetProperty("Codes", Any).GetValue(listing);
             Check("the list file's codes are read", ((ICollection)codes).Count == 6);
+
+            // ---- the question before a large download (Jeff, 29 December 2026)
+            Type listingType = asm.GetType("WildlifeTools.OnlineData.Stations.StationListing", true);
+            Type rowType = asm.GetType("WildlifeTools.OnlineData.Stations.StationRow", true);
+            Type actions = asm.GetType("WildlifeTools.OnlineData.Stations.StationsActions", true);
+            MethodInfo ask = actions.GetMethod("LargeDownloadQuestion", Any);
+            object Typed(IEnumerable<object> items)
+            {
+                var typed = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(rowType));
+                foreach (object o in items) typed.Add(o);
+                return typed;
+            }
+            (string, long) Ask(IEnumerable<object> items, object of, bool keep)
+            {
+                object[] a = { Typed(items), of, keep, 0L };
+                string q = (string)ask.Invoke(null, a);
+                return (q, (long)a[3]);
+            }
+            string big = Path.Combine(work, "big.json");
+            File.WriteAllText(big, JsonSerializer.Serialize(new
+            {
+                estimate_bytes = 760001000L, date_from = "2000-01-01", date_to = "2025-12-31", near_km = 2.0, left_out = new object[0],
+                ask_above_bytes = 500000000L, ask_above_seconds = 600.0, pause_seconds = 0.5,
+                stations = new[]
+                {
+                    new { id = "ZZ1", name = "ONE", kind = "GHCN-Daily station", download_files = 27, download_bytes = 400000000L },
+                    new { id = "ZZ2", name = "TWO", kind = "GHCN-Daily station", download_files = 3, download_bytes = 360000000L },
+                    new { id = "ZZ3", name = "THREE", kind = "GHCNh hourly record", download_files = 0, download_bytes = 0L },
+                    new { id = "ZZ4", name = "FOUR", kind = "GHCNh hourly record", download_files = 1300, download_bytes = 1000L },
+                },
+                codes = new object[0],
+            }));
+            object bigList = listingType.GetMethod("Read", Any).Invoke(null, new object[] { big });
+            List<object> bigRows = ((IList)bigList.GetType().GetProperty("Rows", Any).GetValue(bigList)).Cast<object>().ToList();
+            long BytesOf(object r) => (long)rowType.GetProperty("DownloadBytes", Any).GetValue(r);
+            int FilesOf(object r) => (int)rowType.GetProperty("DownloadFiles", Any).GetValue(r);
+            Check("the list file's download estimate of each station is read, and when to ask",
+                  bigRows.Count == 4 && BytesOf(bigRows[0]) == 400000000L && FilesOf(bigRows[0]) == 27 && BytesOf(bigRows[2]) == 0
+                  && (long)listingType.GetProperty("AskAboveBytes", Any).GetValue(bigList) == 500000000L
+                  && (double)listingType.GetProperty("AskAboveSeconds", Any).GetValue(bigList) == 600.0
+                  && (double)listingType.GetProperty("PauseSeconds", Any).GetValue(bigList) == 0.5);
+            var (q3, b3) = Ask(bigRows.Take(3), bigList, true);
+            Check("more than 500 MB for the stations checked: the window asks, with the size, the files and what is kept",
+                  q3 != null && b3 == 760000000L && q3.StartsWith("The 3 stations checked may need a download of up to about ")
+                  && q3.Contains(" MB from NOAA, in 30 files.") && q3.Contains("How long the files take depends on your connection.")
+                  && q3.Contains("so a later run does not download them again") && q3.EndsWith("Start the download?")
+                  && !q3.Contains("minute"), q3 ?? "(no question)");
+            var (q2, b2) = Ask(bigRows.Skip(1).Take(2), bigList, true);
+            Check("with the largest station unchecked the download is under 500 MB: no question", q2 == null && b2 == 360000000L, q2 ?? "");
+            var (q1, _) = Ask(bigRows.Take(1), bigList, false);
+            Check("below the size named nothing is asked; above it, it is",
+                  Ask(new[] { bigRows[1] }, bigList, true).Item1 == null && q1 == null
+                  && Ask(bigRows.Take(2), bigList, true).Item1 != null, q1 ?? "");
+            var (qk, _) = Ask(bigRows.Take(3), bigList, false);
+            Check("with the files not kept, the question says that this run's downloads are deleted when it ends",
+                  qk != null && qk.Contains("is unchecked, so the files this run downloads are deleted when it ends")
+                  && !qk.Contains("so a later run does not download them again"), qk ?? "");
+            var (qp, bp) = Ask(new[] { bigRows[3] }, bigList, true);
+            Check("many small files: the pauses alone pass ten minutes, and the question says how long they take",
+                  qp != null && bp == 1000L && qp.StartsWith("The 1 station checked may need")
+                  && qp.Contains("in 1,300 files") && qp.Contains("take about 11 minutes by themselves"), qp ?? "(no question)");
+            Check("no stations, or no list: no question",
+                  Ask(new object[0], bigList, true).Item1 == null && Ask(bigRows, null, true).Item1 == null);
+            MethodInfo maxGb = actions.GetMethod("MaxGbFor", Any);
+            Check("a Yes allows twice the estimate, and never less than the tool's own 2 GB",
+                  (double)maxGb.Invoke(null, new object[] { 760000000L }) == 2.0 && (double)maxGb.Invoke(null, new object[] { 3000000000L }) == 6.0
+                  && (double)maxGb.Invoke(null, new object[] { 0L }) == 2.0 && (double)maxGb.Invoke(null, new object[] { -5L }) == 2.0);
+            string odd = Path.Combine(work, "odd.json");
+            File.WriteAllText(odd, "{\"ask_above_bytes\": \"lots\", \"ask_above_seconds\": -1, \"pause_seconds\": null, "
+                + "\"stations\": [{\"id\": \"ZZ9\", \"download_files\": -4, \"download_bytes\": \"big\"}], \"codes\": []}");
+            object oddList = listingType.GetMethod("Read", Any).Invoke(null, new object[] { odd });
+            object oddRow = ((IList)oddList.GetType().GetProperty("Rows", Any).GetValue(oddList))[0];
+            Check("a list file with numbers that cannot be used: the window's own are kept, and a station counts nothing",
+                  (long)listingType.GetProperty("AskAboveBytes", Any).GetValue(oddList) == 500000000L
+                  && (double)listingType.GetProperty("AskAboveSeconds", Any).GetValue(oddList) == 600.0
+                  && (double)listingType.GetProperty("PauseSeconds", Any).GetValue(oddList) == 0.5
+                  && BytesOf(oddRow) == 0 && FilesOf(oddRow) == 0);
+            Check("the earlier list file, which gives no estimates, asks nothing",
+                  Ask(((IList)listing.GetType().GetProperty("Rows", Any).GetValue(listing)).Cast<object>(), listing, true).Item1 == null);
             Check("the codes button waits for a list", !Field<Button>(panel, "CodesButton").IsEnabled);
 
             var cp = (UserControl)Activator.CreateInstance(asm.GetType("WildlifeTools.OnlineData.Stations.ElementCodesPanel", true));

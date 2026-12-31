@@ -21,7 +21,7 @@
 			<param name="in_hsm" displayname="Input habitat suitability model" type="Required" direction="Input" datatype="Raster Layer" expression="in_hsm"><dialogReference><para>The habitat suitability model to modify, on the <b>0-100</b> scale -- an output of Create Habitat Suitability Model, Combine Habitat Factors, or Normalize Existing HSM. The output keeps this raster's grid <i>exactly</i>.</para></dialogReference></param>
 			<param name="in_features" displayname="Polygon features to reclassify in the HSM" type="Required" direction="Input" datatype="Feature Layer" expression="in_features"><dialogReference><para>The polygons marking the unmapped influence -- digitize them right in the map if need be. An active selection on a <b>map layer</b> is honored (<i>only</i> the selected polygons are burned in); a dataset picked via <b>Browse</b> has no selection and uses <i>every</i> feature. Geodatabase buffer circles and other true-curve polygons are handled correctly (densified before rasterizing). Cells are tested by their <i>centers</i>.</para></dialogReference></param>
 			<param name="new_score" displayname="New habitat suitability score for those cells (0-100)" type="Required" direction="Input" datatype="Double" expression="new_score"><dialogReference><para>The suitability score assigned to every HSM cell inside the polygons, on the CorridorDesigner scale:</para><bulletList><bullet_item><b>0</b> = absolute non-habitat (a new development, a fenced right-of-way)</bullet_item><bullet_item><b>30</b> = lowest for occasional non-breeding use</bullet_item><bullet_item><b>60</b> = lowest for consistent use and breeding</bullet_item><bullet_item><b>80</b> = lowest typically associated with successful breeding</bullet_item><bullet_item><b>100</b> = best habitat</bullet_item></bulletList><para>One run applies <i>one</i> score; use separate runs for influences deserving different scores.</para></dialogReference></param>
-			<param name="out_raster" displayname="Output modified habitat suitability model" type="Required" direction="Output" datatype="Raster Dataset" expression="out_raster"><dialogReference><para>The modified habitat suitability model -- identical to the input <i>outside</i> the polygons. A name is suggested from the input; a path in a folder <i>without</i> an extension is written as a GeoTIFF. The input's analysis record is carried forward with this modification noted.</para></dialogReference></param>
+			<param name="out_raster" displayname="Output modified habitat suitability model" type="Required" direction="Output" datatype="Raster Dataset" expression="out_raster"><dialogReference><para>The modified habitat suitability model -- identical to the input <i>outside</i> the polygons. A name is suggested from the input; a path in a folder <i>without</i> an extension is written as a GeoTIFF. The input's analysis record is carried forward with this modification noted.</para></dialogReference></param><param name="skip_large_raster_warning" displayname="Skip the large raster warning (Python scripts only)" type="Optional" direction="Input" datatype="Boolean" expression="{skip_large_raster_warning}"><dialogReference><para>For Python scripts only: this parameter is hidden in the dialog. Before it works on a raster of more than 2,000,000,000 cells, the tool stops and asks whether to continue, because such a run may take a long time and use a large amount of memory. A Python script is asked too, in a box on the screen, and waits there until someone answers, so a script left to run unattended would not finish. <b>True</b>: the tool does not ask; it notes the number of cells in its messages and goes on. <b>False</b> (the default), or left out: the tool asks, as it does in the dialog.</para></dialogReference></param>
 		</parameters>
 		<scriptExamples><scriptExample><title>Reclassify Features in HSM example (stand-alone script)</title><para>Burns a digitized development footprint into an HSM at score 0, then scores a restoration parcel 60 in a second run chained on the first's output.</para><code>import arcpy
 arcpy.ImportToolbox(r"C:\path\to\JennessEnterprisesTools.pyt")  # your installed path is shown in this tool's run messages
@@ -30,14 +30,18 @@ arcpy.jenness.ReclassifyFeaturesInHSM(
     r"C:\project\hsm\Badger_HSM.tif",
     r"C:\project\edits.gdb\new_development",
     0,
-    r"C:\project\hsm\HSM_Reclass_Badger_HSM.tif")
+    r"C:\project\hsm\HSM_Reclass_Badger_HSM.tif",
+    # Optional, for scripts that run unattended: True skips the question
+    # the tool asks before it works on a very large raster.
+    skip_large_raster_warning=False)
 
 # Chain a second influence at a different score
 arcpy.jenness.ReclassifyFeaturesInHSM(
     r"C:\project\hsm\HSM_Reclass_Badger_HSM.tif",
     r"C:\project\edits.gdb\restored_parcel",
     60,
-    r"C:\project\hsm\Badger_HSM_final.tif")
+    r"C:\project\hsm\Badger_HSM_final.tif",
+    skip_large_raster_warning=False)
 </code></scriptExample></scriptExamples>
 	</tool>
 	<dataIdInfo><searchKeys><keyword>habitat suitability</keyword><keyword>HSM</keyword><keyword>reclassify</keyword><keyword>suitability score</keyword><keyword>habitat model</keyword><keyword>land cover</keyword><keyword>development</keyword><keyword>disturbance</keyword><keyword>burn in</keyword><keyword>polygons</keyword><keyword>wildlife corridor</keyword><keyword>CorridorDesigner</keyword></searchKeys><idCredit>Jeff Jenness, Dan Majka and Paul Beier, from the CorridorDesigner toolkit (corridordesign.org). Original tool by Dan Majka (2006-2007); please cite Majka, Jenness and Beier (2007), CorridorDesigner: ArcGIS tools for designing and evaluating corridors, http://corridordesign.org.</idCredit></dataIdInfo>

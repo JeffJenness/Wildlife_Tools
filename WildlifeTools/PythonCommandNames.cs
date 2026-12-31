@@ -68,6 +68,12 @@ namespace WildlifeTools
                 "max_uncertainty", "excluded_sources", "method", "existing_download", "max_wait_minutes",
                 "out_features", "*download_key", "*download_doi", "*download_file",
             },
+            ["GriddedWindData"] = new[]
+            {
+                "study_area", "extent", "source", "time_step", "date_from", "date_to", "out_netcdf",
+                "max_output_gb", "max_requests", "plan_only", "*out_file", "*time_steps_written",
+                "*run_summary", "*out_layers",
+            },
             ["INaturalistObservations"] = new[]
             {
                 "taxa", "study_area", "extent", "place", "quality_grades", "exclude_captive", "date_from",

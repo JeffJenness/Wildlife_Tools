@@ -24,7 +24,7 @@
 			<param name="worst" displayname="Value for WORST habitat in your model" type="Required" direction="Input" datatype="Double" expression="worst"><dialogReference><para>The value that <i>means</i> worst habitat in your model's own terms -- 0 for a probability surface, 1 for a 1-10 scoring -- <i>not</i> necessarily the smallest value present in the raster. This value maps to 0. If your model runs low-is-good, put its <i>good</i> end in the <b>best</b> parameter and its poor end here; a worst value larger than the best inverts the scale naturally.</para></dialogReference></param>
 			<param name="best" displayname="Value for BEST habitat in your model" type="Required" direction="Input" datatype="Double" expression="best"><dialogReference><para>The value that <i>means</i> best habitat in your model's own terms; it maps to 100. Must differ from the <b>worst</b> value (the stretch would otherwise divide by zero -- the dialog checks).</para></dialogReference></param>
 			<param name="clamp" displayname="Clamp results to 0-100" type="Optional" direction="Input" datatype="Boolean" expression="clamp"><dialogReference><para><b>Checked</b> (the default): cells beyond the worst/best anchors are pinned to 0 and 100, with a message giving the count. <b>Unchecked</b>: out-of-range values are written as-is, as the original tool silently did -- the tool then warns, because downstream HSM tools expect 0-100.</para></dialogReference></param>
-			<param name="out_raster" displayname="Output normalized habitat suitability model" type="Required" direction="Output" datatype="Raster Dataset" expression="out_raster"><dialogReference><para>The stretched habitat suitability model on the <b>0-100</b> scale (100 = best habitat), ready for the Modify HSM and corridor tools. A name is suggested from the input; a path in a folder <i>without</i> an extension is written as a GeoTIFF.</para></dialogReference></param>
+			<param name="out_raster" displayname="Output normalized habitat suitability model" type="Required" direction="Output" datatype="Raster Dataset" expression="out_raster"><dialogReference><para>The stretched habitat suitability model on the <b>0-100</b> scale (100 = best habitat), ready for the Modify HSM and corridor tools. A name is suggested from the input; a path in a folder <i>without</i> an extension is written as a GeoTIFF.</para></dialogReference></param><param name="skip_large_raster_warning" displayname="Skip the large raster warning (Python scripts only)" type="Optional" direction="Input" datatype="Boolean" expression="{skip_large_raster_warning}"><dialogReference><para>For Python scripts only: this parameter is hidden in the dialog. Before it works on a raster of more than 2,000,000,000 cells, the tool stops and asks whether to continue, because such a run may take a long time and use a large amount of memory. A Python script is asked too, in a box on the screen, and waits there until someone answers, so a script left to run unattended would not finish. <b>True</b>: the tool does not ask; it notes the number of cells in its messages and goes on. <b>False</b> (the default), or left out: the tool asks, as it does in the dialog.</para></dialogReference></param>
 		</parameters>
 		<scriptExamples><scriptExample><title>Normalize Existing HSM example (stand-alone script)</title><para>A 0-1 logistic-regression probability surface stretched onto 0-100, then a low-is-good 1-10 resistance-style model inverted onto the same scale by swapping the anchors.</para><code>import arcpy
 arcpy.ImportToolbox(r"C:\path\to\JennessEnterprisesTools.pyt")  # your installed path is shown in this tool's run messages
@@ -32,12 +32,16 @@ arcpy.ImportToolbox(r"C:\path\to\JennessEnterprisesTools.pyt")  # your installed
 # Probability of occurrence (0 = worst, 1 = best)
 arcpy.jenness.NormalizeExistingHSM(
     r"C:\data\models\badger_logistic.tif", 0, 1, True,
-    r"C:\project\hsm\HSM_Norm_badger_logistic.tif")
+    r"C:\project\hsm\HSM_Norm_badger_logistic.tif",
+    # Optional, for scripts that run unattended: True skips the question
+    # the tool asks before it works on a very large raster.
+    skip_large_raster_warning=False)
 
 # Low-is-good expert model on 1-10: worst = 10, best = 1 inverts it
 arcpy.jenness.NormalizeExistingHSM(
     r"C:\data\models\expert_resistance.tif", 10, 1, True,
-    r"C:\project\hsm\HSM_Norm_expert.tif")
+    r"C:\project\hsm\HSM_Norm_expert.tif",
+    skip_large_raster_warning=False)
 </code></scriptExample></scriptExamples>
 	</tool>
 	<dataIdInfo><searchKeys><keyword>habitat suitability</keyword><keyword>HSM</keyword><keyword>normalize</keyword><keyword>rescale</keyword><keyword>linear stretch</keyword><keyword>suitability score</keyword><keyword>habitat model</keyword><keyword>logistic regression</keyword><keyword>Maxent</keyword><keyword>HSI</keyword><keyword>invert</keyword><keyword>wildlife corridor</keyword><keyword>CorridorDesigner</keyword></searchKeys><idCredit>Jeff Jenness, Dan Majka and Paul Beier, from the CorridorDesigner toolkit (corridordesign.org). Original tool by Dan Majka (2006-2007); please cite Majka, Jenness and Beier (2007), CorridorDesigner: ArcGIS tools for designing and evaluating corridors, http://corridordesign.org.</idCredit></dataIdInfo>

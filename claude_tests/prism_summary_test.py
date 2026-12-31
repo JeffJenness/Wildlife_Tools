@@ -444,11 +444,18 @@ tj = [float(TMEAN[k, 3, 2]) for k in (0, 12, 24)]
 vt_ = res["values"]["tmean"]
 check("the same for a variable that is averaged", abs(vt_["ylo"][0, 0] - min(tj)) < 1e-4
       and abs(vt_["yhi"][0, 0] - max(tj)) < 1e-4 and abs(vt_["ysd"][0, 0] - float(np.std(tj, ddof=1))) < 1e-4)
+# a count of years for each variable (Jeff, 30 December 2026): the file's three years, at both features
+check("across the years: each variable's count of years is 3 in every month, for the point and for the polygon",
+      res["years_n"]["ppt"].tolist() == [[3] * 12, [3] * 12] and res["years_n"]["tmean"].tolist() == [[3] * 12, [3] * 12],
+      res["years_n"]["ppt"].tolist())
 one = S.summarize(src, [pt], across_years=True, date_from="2020-01-01", date_to="2020-12-31")
 check("one year: the lowest and the highest are the value itself, and there is no standard deviation",
       one["rows"][0].years == 1 and near(one["values"]["ppt"]["ylo"], one["values"]["ppt"]["mean"], 1e-9)
       and near(one["values"]["ppt"]["yhi"], one["values"]["ppt"]["mean"], 1e-9)
-      and bool(np.all(np.isnan(one["values"]["ppt"]["ysd"]))))
+      and bool(np.all(np.isnan(one["values"]["ppt"]["ysd"])))
+      and one["years_n"]["ppt"].tolist() == [[1] * 12])
+check("without the average across the years there is no count of years",
+      S.summarize(src, [pt], summary=S.S_YEAR)["years_n"] == {})
 check("without the average across the years there are no such numbers",
       "ylo" not in S.summarize(src, [pt], summary=S.S_YEAR)["values"]["ppt"])
 res = S.summarize(src, [pt], summary=S.S_SEASON, across_years=True)
@@ -490,21 +497,45 @@ res = S.summarize(src, FEATS, summary=S.S_YEAR, statistics=[S.ST_MIN, S.ST_COUNT
 fields, make, lead = S.table_plan(res, S.L_LONG, ["Name", "TEXT", 20, "Name"])
 check("a row for each feature and period: the columns",
       [f[0] for f in fields] == ["Feat_OID", "Name", "Period", "Start_Date", "End_Date", "Year", "N_Steps",
-                                 "N_Expected", "N_Provis", "N_Cells", "ppt", "ppt_min", "tmean", "tmean_min"]
+                                 "N_Expected", "N_Provis", "N_Cells", "ppt", "ppt_min", "ppt_n", "tmean",
+                                 "tmean_min", "tmean_n"]
       and lead == 2 and all(len(f[0]) <= 10 for f in fields))
+check("each variable's own count of time steps is a whole number, with an alias that names the variable",
+      [(f[1], f[2]) for f in fields if f[0] in ("ppt_n", "tmean_n")]
+      == [("LONG", "Precipitation: time steps summarized"), ("LONG", "Mean temperature: time steps summarized")],
+      [(f[1], f[2]) for f in fields if f[0] in ("ppt_n", "tmean_n")])
 rows = make(1)
 check("its rows: one for each year, with the dates, the steps and the numbers",
       len(rows) == 3 and rows[2][:6] == ["2021", datetime.datetime(2021, 1, 1), datetime.datetime(2021, 12, 31),
                                          2021, 12, 12] and rows[2][6] == 2 and rows[2][7] == 5
       and abs(rows[1][8] - np.average(vals, weights=areas)) < 1e-3)
-check("a feature outside the data has None where its numbers would be", make(3)[0][8:] == [None] * 4)
+check("a feature outside the data has None where its numbers would be, and the variables' counts of time steps "
+      "all the same (they count the time steps read, as N_Steps does)",
+      make(3)[0][8:] == [None, None, 12, None, None, 12], make(3)[0][8:])
+check("the counts of time steps of each variable: 12 in each year of a file with every month",
+      [[r_[10], r_[13]] for r_ in make(1)] == [[12, 12]] * 3, [[r_[10], r_[13]] for r_ in make(1)])
+check("every variable's count column has a name of ten letters at most, and no two columns of a table share one",
+      all(len(S.stat_field(c_, "n")) <= 10 for c_ in P.BY_CODE)
+      and len(set(S.stat_field(c_, k_).lower() for c_ in P.BY_CODE for k_ in ("mean", "min", "max", "sd", "n")))
+      == 5 * len(P.BY_CODE), [S.stat_field(c_, "n") for c_ in P.BY_CODE])
 res = S.summarize(src, [pt], summary=S.S_SEASON, across_years=True)
 fields, make, lead = S.table_plan(res, S.L_LONG, None)
 check("across the years: the columns", [f[0] for f in fields] == [
     "Feat_OID", "Period", "Period_No", "First_Year", "Last_Year", "N_Years", "ppt", "ppt_ylo", "ppt_yhi",
-    "ppt_ysd", "tmean", "tmean_ylo", "tmean_yhi", "tmean_ysd"]
+    "ppt_ysd", "ppt_yn", "tmean", "tmean_ylo", "tmean_yhi", "tmean_ysd", "tmean_yn"]
     and make(0)[1][:5] == ["MAM (March to May)", 2, 2019, 2021, 3]
     and make(0)[1][6] <= make(0)[1][5] <= make(0)[1][7] and make(0)[1][8] > 0, [f[0] for f in fields])
+# DJF has the two whole ones of the three years, the other seasons all three
+check("across the years: each variable's count of years is a whole number after its own columns, 2 for DJF and 3 "
+      "for MAM, and its alias says what it counts",
+      [(r_[0][:3], r_[9], r_[14]) for r_ in make(0)] == [("DJF", 2, 2), ("MAM", 3, 3), ("JJA", 3, 3), ("SON", 3, 3)]
+      and [(f[1], f[2].split(": ")[-1]) for f in fields if f[0] in ("ppt_yn", "tmean_yn")] == [("LONG", "years averaged")] * 2,
+      [(r_[0][:3], r_[9], r_[14]) for r_ in make(0)])
+check("every variable's count of years has a name of ten letters at most, and no two columns of a table across the "
+      "years share one", all(len(S.stat_field(c_, "yn")) <= 10 for c_ in P.BY_CODE)
+      and len(set(S.stat_field(c_, k_).lower() for c_ in P.BY_CODE
+                  for k_ in ("mean", "min", "max", "sd", "ylo", "yhi", "ysd", "yn"))) == 8 * len(P.BY_CODE),
+      [S.stat_field(c_, "yn") for c_ in P.BY_CODE])
 check("their aliases say which is which", [f[2].split(": ")[-1] for f in fields[7:10]] == [
     "lowest year", "highest year", "standard deviation of the years"], [f[2] for f in fields[6:10]])
 res = S.summarize(src, [pt], summary=S.S_WATER)
@@ -941,7 +972,11 @@ res = S.run(pts, [nc], out, id_field="Name", summary=S.S_YEAR, messages=m, layer
 names, rows = table_rows(out)
 check("the tool's run on points: a table with a row for each point and year",
       names == ["Feat_OID", "Name", "Period", "Start_Date", "End_Date", "Year", "N_Steps", "N_Expected", "N_Provis",
-                "ppt", "tmean"] and len(rows) == 12 and res["written"] == 12, names)
+                "ppt", "ppt_n", "tmean", "tmean_n"] and len(rows) == 12 and res["written"] == 12, names)
+check("the table's counts of time steps of each variable are whole numbers, 12 in every row",
+      [f.type for f in arcpy.ListFields(out) if f.name in ("ppt_n", "tmean_n")] == ["Integer", "Integer"]
+      and all(r_[names.index("ppt_n")] == 12 and r_[names.index("tmean_n")] == 12 for r_ in rows),
+      [f.type for f in arcpy.ListFields(out) if f.name in ("ppt_n", "tmean_n")])
 row = [r_ for r_ in rows if r_[1] == "site 0" and r_[2] == "2020"][0]
 check("with the numbers of the point's cell", abs(row[9] - float(PPT[12:24, 3, 2].sum())) < 1e-3
       and row[3] == datetime.datetime(2020, 1, 1) and row[4] == datetime.datetime(2020, 12, 31) and row[6:9] == [12, 12, 0])
@@ -1030,12 +1065,19 @@ with arcpy.da.InsertCursor(far_fc, ["SHAPE@XY"]) as cur:
 m = Msgs()
 res = S.run(far_fc, [nc], os.path.join(gdb, "far_out"), summary=S.S_ALL, messages=m)
 names, rows = table_rows(os.path.join(gdb, "far_out"))
+v_ = names.index("tmean")
 check("a point outside the data, and a point on a cell with no data: rows with NULL, and a warning",
-      len(rows) == 3 and rows[0][-1] is None and rows[2][-1] is None and rows[1][-1] is not None
+      len(rows) == 3 and rows[0][v_] is None and rows[2][v_] is None and rows[1][v_] is not None
       and any("outside the PRISM data" in t for t in m.warn), (rows, m.warn))
+check("their counts of time steps are numbers all the same: the 36 months that were read",
+      [r_[names.index("tmean_n")] for r_ in rows] == [36, 36, 36] and [r_[names.index("ppt_n")] for r_ in rows] == [36] * 3,
+      [r_[names.index("tmean_n")] for r_ in rows])
 res = S.run(far_fc, [nc], os.path.join(folder_out, "far_out.dbf"), summary=S.S_ALL, messages=Msgs())
 names, rows = table_rows(res["table"])
-check("in a dBASE table the same two have -999", rows[0][-1] == -999 and rows[2][-1] == -999 and rows[1][-1] > 0)
+v_ = names.index("tmean")
+check("in a dBASE table the same two have -999", rows[0][v_] == -999 and rows[2][v_] == -999 and rows[1][v_] > 0)
+check("and the counts of time steps are never -999 there: they are counts, 36 in each row",
+      [r_[names.index("tmean_n")] for r_ in rows] == [36, 36, 36], [r_[names.index("tmean_n")] for r_ in rows])
 m = Msgs()
 res = S.run(pts, [rasters], os.path.join(gdb, "from_gdb"), id_field="OBJECTID", across_years=True, messages=m)
 names, rows = table_rows(os.path.join(gdb, "from_gdb"))
@@ -1289,9 +1331,13 @@ got = arcpy.jenness.SummarizePRISMData(
 names, rows = table_rows(out)
 check("dates as text, months by name and statistics as text, as the help file's examples give them",
       len(rows) == 3 and rows[0][2] == "November to March" and rows[0][4:7] == [2020, 2021, 2]
-      and names[-12:] == ["ppt", "ppt_min", "ppt_max", "ppt_ylo", "ppt_yhi", "ppt_ysd", "tmean", "tmean_min",
-                          "tmean_max", "tmean_ylo", "tmean_yhi", "tmean_ysd"], (names, rows[0][:8]))
+      and names[-14:] == ["ppt", "ppt_min", "ppt_max", "ppt_ylo", "ppt_yhi", "ppt_ysd", "ppt_yn", "tmean",
+                          "tmean_min", "tmean_max", "tmean_ylo", "tmean_yhi", "tmean_ysd", "tmean_yn"],
+      (names, rows[0][:8]))
 at = {n_: k_ for k_, n_ in enumerate(names)}
+check("and each variable's count of years is the two seasons of the dates, at every feature",
+      [(r_[at["ppt_yn"]], r_[at["tmean_yn"]], r_[at["N_Years"]]) for r_ in rows] == [(2, 2, 2)] * 3,
+      [(r_[at["ppt_yn"]], r_[at["tmean_yn"]]) for r_ in rows])
 check("and in the table each feature's average lies from its lowest year to its highest, with a standard deviation",
       all(r_[at["ppt_ylo"]] <= r_[at["ppt"]] <= r_[at["ppt_yhi"]] and r_[at["ppt_ysd"]] > 0
           and r_[at["tmean_ylo"]] <= r_[at["tmean"]] <= r_[at["tmean_yhi"]] for r_ in rows),
@@ -1867,6 +1913,12 @@ check("the whole span when one variable ends a month sooner: the row is the span
       and "ppt" not in got["partial"] and got["partial"]["tmean"][0][1:] == (11, 12), (got["rows"][0].label, got["partial"]))
 check("the dialog counts the whole span the same way, lacking months or not",
       S.estimate(su, 1, summary=S.S_ALL)[0] == 1 and S.estimate(S.open_source([gap], max_age=0), 1, summary=S.S_ALL)[0] == 1)
+f_, mk_, _lead = S.table_plan(got, S.L_LONG)
+n_ = [x_[0] for x_ in f_]
+row_ = dict(zip(n_[1:], mk_(0)[0]))
+check("a count of time steps for each variable (Jeff, 29 December 2026): where one variable ends a month sooner, "
+      "ppt_n is 12 and tmean_n is 11, and N_Steps stays the most among them",
+      (row_["N_Steps"], row_["N_Expected"], row_["ppt_n"], row_["tmean_n"]) == (12, 12, 12, 11), row_)
 got = S.summarize(su, [pt], across_years=True)
 check("averages across the years: a variable with fewer years than the table's count of years is told apart",
       "ppt" not in got["years_of"] and got["years_of"]["tmean"] == (1, 1, 2019, 2019, 1) and len(got["rows"]) == 12
@@ -1882,6 +1934,13 @@ res = S.run(pts, [more], os.path.join(gdb, "review_years"), summary=S.S_YEAR, ac
 check("and a warning says so: three years of one variable, two of the other",
       res["years_of"] == {"tmean": (2, 2, 2019, 2020, 0)} and res["rows"][0].years == 3
       and any("tmean: its averages across the years are of 2 year(s), 2019 to 2020" in w for w in m.warn), m.warn)
+names, rows = table_rows(os.path.join(gdb, "review_years"))
+check("and the table says so in each row (Jeff, 30 December 2026): ppt_yn is 3 and tmean_yn is 2 at each of the four "
+      "points, beside N_Years, which is 3",
+      [(r_[names.index("ppt_yn")], r_[names.index("tmean_yn")], r_[names.index("N_Years")]) for r_ in rows] == [(3, 2, 3)] * 4
+      and [f.type for f in arcpy.ListFields(os.path.join(gdb, "review_years")) if f.name in ("ppt_yn", "tmean_yn")]
+      == ["Integer", "Integer"],
+      [(r_[names.index("ppt_yn")], r_[names.index("tmean_yn")], r_[names.index("N_Years")]) for r_ in rows])
 m = Msgs()
 S.run(pts, [nc], os.path.join(gdb, "review_kept"), summary=S.S_SEASON, keep_incomplete=True, messages=m)
 check("periods that lack time steps and are kept are named in a warning, averaged across the years or not",
@@ -1899,6 +1958,52 @@ check("the file's last date with no value for a variable is not one of that vari
       sl.empty_tail("tmean") == 1 and sl.empty_tail("ppt") == 0 and len(sl.dates("tmean")) == 35 and len(sl.dates("ppt")) == 36
       and got["left_out"]["tmean"] == ["2021"] and got["left_out"]["ppt"] == []
       and np.isnan(got["values"]["tmean"]["mean"][0, 2]) and not np.isnan(got["values"]["ppt"]["mean"][0, 2]), got["left_out"])
+f_, mk_, _lead = S.table_plan(got, S.L_LONG)
+n_ = [x_[0] for x_ in f_]
+by_ = {r_[0]: dict(zip(n_[1:], r_)) for r_ in mk_(0)}
+check("a year left out for one variable only: that variable's count is 0 in the year's row, its value is empty, "
+      "and the other variable's count is 12",
+      (by_["2021"]["tmean_n"], by_["2021"]["tmean"], by_["2021"]["ppt_n"], by_["2021"]["N_Steps"]) == (0, None, 12, 12)
+      and (by_["2019"]["tmean_n"], by_["2019"]["ppt_n"]) == (12, 12), by_["2021"])
+ga_ = S.summarize(sl, [pt], across_years=True)
+f_, mk_, _lead = S.table_plan(ga_, S.L_LONG)
+n_ = [x_[0] for x_ in f_]
+by_ = {r_[0]: dict(zip(n_[1:], r_)) for r_ in mk_(0)}
+check("the average across the years has a count of years for each variable and none of time steps: where one "
+      "variable lacks the last December, its count there is 2 and the other's is 3",
+      not [x_ for x_ in n_ if x_.endswith("_n")] and "N_Years" in n_
+      and (by_["December"]["ppt_yn"], by_["December"]["tmean_yn"], by_["December"]["N_Years"]) == (3, 2, 3)
+      and (by_["January"]["ppt_yn"], by_["January"]["tmean_yn"], by_["January"]["N_Years"]) == (3, 3, 3), by_["December"])
+f_, mk_, _lead = S.table_plan(S.summarize(sl, [pt], summary=S.S_YEAR), S.L_WIDE)
+fa_, _mk, _lead = S.table_plan(ga_, S.L_WIDE)
+check("the table format with a row for each feature has no count columns of the variables, across the years or not",
+      not [x_[0] for x_ in f_ + fa_ if x_[0].endswith(("_n", "_yn"))], [x_[0] for x_ in f_])
+# The count is the FEATURE's: a cell with no value in one January of the three. The point on that cell has two
+# Januaries; the polygon keeps a value that January from its other cells, so it has three.
+holed = dict(DATA)
+holed["ppt"] = PPT.copy()
+holed["ppt"][12, 3, 2] = P.FILL                                 # January 2020 at the point's cell
+holed["ppt"][12, 3, 5] = P.FILL                                 # and at one of the polygon's five cells
+nc_hole = os.path.join(work, "one_january_missing_at_a_cell.nc")
+make_nc(nc_hole, months, M, holed)
+gh_ = S.summarize(S.open_source([nc_hole]), [pt, poly], across_years=True)
+two_ = [float(PPT[k, 3, 2]) for k in (0, 24)]
+check("a point with no value in one January of three: its count of years for January is 2; the average, the lowest "
+      "year, the highest year and their standard deviation are of those two; every other count is 3",
+      gh_["years_n"]["ppt"][0].tolist() == [2] + [3] * 11 and gh_["years_n"]["tmean"][0].tolist() == [3] * 12
+      and abs(gh_["values"]["ppt"]["mean"][0, 0] - sum(two_) / 2) < 1e-4
+      and abs(gh_["values"]["ppt"]["ylo"][0, 0] - min(two_)) < 1e-4
+      and abs(gh_["values"]["ppt"]["yhi"][0, 0] - max(two_)) < 1e-4
+      and abs(gh_["values"]["ppt"]["ysd"][0, 0] - abs(two_[0] - two_[1]) / 2 ** 0.5) < 1e-4,
+      (gh_["years_n"]["ppt"][0].tolist(), float(gh_["values"]["ppt"]["mean"][0, 0]), sum(two_) / 2))
+check("a polygon that keeps a value that January from its other cells has all three years",
+      (3, 5) in cells and len(cells) == 5 and gh_["years_n"]["ppt"][1].tolist() == [3] * 12,
+      gh_["years_n"]["ppt"][1].tolist())
+fh_, mh_, _lead = S.table_plan(gh_, S.L_LONG)
+nh_ = [x_[0] for x_ in fh_][1:]
+check("and the table's rows carry each feature's own count",
+      (mh_(0)[0][nh_.index("ppt_yn")], mh_(1)[0][nh_.index("ppt_yn")], mh_(0)[1][nh_.index("ppt_yn")]) == (2, 3, 3),
+      (mh_(0)[0][nh_.index("ppt_yn")], mh_(1)[0][nh_.index("ppt_yn")]))
 got = S.summarize(sl, [pt], summary=S.S_ALL)
 check("and the whole span knows that variable lacks it", got["partial"]["tmean"][0][1:] == (35, 36) and "ppt" not in got["partial"]
       and near(got["values"]["tmean"]["mean"][0, 0], float(np.average(TMEAN[:35, 3, 2].astype("float64"),
@@ -2742,7 +2847,7 @@ check("a table asked for as .csv in a folder is written as that file, and the ru
 check("the .csv has the columns of the geodatabase table, in name and type (the dates as dates), and the same rows",
       same_tables(by_year, os.path.join(gdb, "csv_twin_long"))
       and table_rows(by_year)[0] == ["Feat_OID", "Name", "Period", "Start_Date", "End_Date", "Year", "N_Steps",
-                                     "N_Expected", "N_Provis", "ppt", "tmean"],
+                                     "N_Expected", "N_Provis", "ppt", "ppt_n", "tmean", "tmean_n"],
       (table_rows(by_year)[0], [f.type for f in arcpy.ListFields(by_year)]))
 md = arcpy.metadata.Metadata(by_year)
 check("and its metadata, kept beside the file, says how it was made and that no value is an empty cell there",
@@ -2754,8 +2859,9 @@ names, rows = table_rows(res["table"])
 raw_ = open(res["table"], encoding="utf-8-sig").read()
 check("a point outside the data and a point on a cell with no data: EMPTY CELLS in the .csv, which ArcGIS reads as "
       "NULL, where a dBASE table has -999",
-      len(rows) == 3 and rows[0][-1] is None and rows[2][-1] is None and rows[1][-1] > 0 and "-999" not in raw_
-      and raw_.splitlines()[1].endswith(",") and any("outside the PRISM data" in t for t in m.warn), (rows, raw_[:300]))
+      len(rows) == 3 and rows[0][names.index("tmean")] is None and rows[2][names.index("tmean")] is None
+      and rows[1][names.index("tmean")] > 0 and "-999" not in raw_
+      and raw_.splitlines()[1].endswith(",,36") and any("outside the PRISM data" in t for t in m.warn), (rows, raw_[:300]))
 S.run(pts, [nc], os.path.join(gdb, "csv_twin_wide"), layout=S.L_WIDE, summary=S.S_YEAR, messages=Msgs())
 res = S.run(pts, [nc], os.path.join(csv_dir, "wide.csv"), layout=S.L_WIDE, summary=S.S_YEAR, messages=Msgs())
 check("with a row for each feature the .csv has the column names of the geodatabase table at full length "
@@ -2846,6 +2952,48 @@ check("a netCDF file: the warning counts such features and gives their object ID
                                              "summarized from the part of them that the data cover: object ID(s) 21.")
       and "not those of the whole features" in line_, line_)
 check("no warning when every feature lies inside the data", S.beyond_words(S.summarize(src, [within_], variables=["ppt"]), [within_]) is None)
+# 1b. Points just outside the data's edge, interpolated (Jeff, 29 December 2026): bilinear interpolation gave a point
+# less than half a cell beyond the edge the values of the edge cells, and the run said it was "summarized from the
+# part" of the feature, or nothing.
+def at(col, row):
+    """A point at this place, in cells from the lattice's west and north EDGES."""
+    return (np.array([LT.west + col * LT.cell]), np.array([LT.north - row * LT.cell]))
+
+
+just_ = S.Feature(41, "just", "point", [at(-0.3, 3.5)])                    # 0.3 of a cell west of the edge
+inner_ = S.Feature(42, "inner", "point", [at(0.2, 3.5)])                   # inside, in the outer half of the edge cell
+gone_ = S.Feature(43, "gone", "point", [at(-0.7, 3.5)])                    # more than half a cell out: no cell
+deep_ = S.Feature(44, "deep", "point", [at(4.5, 3.5)])                     # well inside
+two_ = S.Feature(45, "two", "point", [at(-0.3, 3.5), at(-0.2, 4.5), at(4.5, 3.5)])     # a multipoint, two just out
+mixed_ = S.Feature(46, "mixed", "point", [at(-0.3, 3.5), at(-3.0, 3.5), at(4.5, 3.5)])  # one just out, one far out
+edge_feats = [just_, inner_, gone_, deep_, two_, mixed_]
+check("edge points: counted by how far beyond the edge they lie",
+      [S.edge_points(f, LT) for f in edge_feats] == [(1, 0), (0, 0), (0, 1), (0, 0), (2, 0), (1, 1)]
+      and S.edge_points(half_, LT) == (0, 0), [S.edge_points(f, LT) for f in edge_feats])
+res_ = S.summarize(src, edge_feats, variables=["ppt"], point_method=S.PT_BILINEAR)
+check("edge points: the point just outside has the value of the edge cell beside it",
+      near(res_["values"]["ppt"]["mean"][0][0], float(PPT[0, 3, 0]), 1e-4)
+      and list(res_["no_values"]) == [False, False, True, False, False, False],
+      (res_["values"]["ppt"]["mean"][0][0], float(PPT[0, 3, 0]), list(res_["no_values"])))
+check("edge points: the run's numbers of them",
+      list(res_["edge_points"]) == [1, 0, 0, 0, 2, 1] and list(res_["edge_only"]) == [True, False, False, False, True, False],
+      (list(res_["edge_points"]), list(res_["edge_only"])))
+line_ = S.edge_words(res_, edge_feats)
+check("edge points: the warning counts the POINTS, names the features and says what partial data are",
+      line_ is not None and line_.startswith("4 point(s) lie just outside the edge of the PRISM data (by less than half "
+                                             "a cell) and were interpolated with partial data: object ID(s) 41, 45, 46.")
+      and "comes from the cells of the edge alone" in line_, line_)
+line_ = S.beyond_words(res_, edge_feats)
+check("edge points: the warning of a PART of a feature is kept for the multipoint with a point far outside, and is "
+      "not given for the points the other warning tells of",
+      line_ is not None and line_.startswith("1 feature(s) reach beyond") and "object ID(s) 46." in line_, line_)
+res_ = S.summarize(src, edge_feats, variables=["ppt"])
+check("edge points: with each point on the cell it lies in, a point outside has no cell and there is no such warning",
+      S.edge_words(res_, edge_feats) is None and not res_["edge_points"].any()
+      and list(res_["no_values"]) == [True, False, True, False, False, False],
+      (S.edge_words(res_, edge_feats), list(res_["no_values"])))
+check("edge points: other words for the data", "the edge of the file's cells (by" in S.edge_words(
+    S.summarize(src, edge_feats, variables=["ppt"], point_method=S.PT_BILINEAR), edge_feats, "the file's cells"))
 cut_dir = os.path.join(work, "cut_grids")
 os.makedirs(cut_dir)
 for k in range(2):                                                         # January whole, February cut to six columns
@@ -3094,6 +3242,9 @@ out_ = os.path.join(gdb, "meta_words")
 S.run(pts, [nc], out_, summary=S.S_YEAR, messages=Msgs())
 check("the table's metadata says the same of N_Steps",
       "N_Steps is how many time steps were summarized (the most among the variables)" in (arcpy.metadata.Metadata(out_).description or ""))
+check("and it tells of each variable's own count",
+      "Each variable has its own count as well, in the column named for it with _n at the end (ppt_n)"
+      in (arcpy.metadata.Metadata(out_).description or ""))
 
 # 5. "The PRISM data hold no time step in the span of dates" was said of a season whose months the data lack.
 q1_nc = os.path.join(work, "q1.nc")

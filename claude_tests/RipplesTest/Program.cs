@@ -108,7 +108,7 @@ internal static class Program
         {
             try
             {
-                var words = new HashSet<string> { "look", "dials", "window", "cost", "show", "auto", "sixty", "thirty", "fine", "slow", "slower", "film", "loop", "fast", "plain", "sound" };
+                var words = new HashSet<string> { "look", "dials", "window", "cost", "show", "auto", "sixty", "thirty", "fine", "slow", "slower", "film", "loop", "fast", "plain", "sound", "deep" };
                 string folder = args.FirstOrDefault(a => !words.Contains(a));
                 _fast = args.Contains("fast");
                 _plain = args.Contains("plain");
@@ -134,6 +134,14 @@ internal static class Program
                     _pictures = folder;
                     Film();
                     rc = 0;
+                }
+                else if (args.Contains("deep"))
+                {
+                    // the deep stroke alone: the water itself, which needs no built add-in
+                    Deep();
+                    Console.WriteLine();
+                    Console.WriteLine("RipplesTest: " + _passed + " passed, " + _failed + " failed");
+                    rc = _failed == 0 ? 0 : 1;
                 }
                 else rc = Run(folder, args.Contains("look"), args.Contains("window"), args.Contains("dials"), args.Contains("sound"));
             }
@@ -280,6 +288,7 @@ internal static class Program
         bool ownThere = File.Exists(own);
         DateTime ownAt = ownThere ? File.GetLastWriteTimeUtc(own) : default;
         if (!onlyWindow && !onlyDials) Water();
+        if (!onlyWindow && !onlyDials) Deep();
         if (!onlyWindow) Dials();
         if (!onlyWindow) Rain();
         if (!onlyDials)
@@ -2152,6 +2161,85 @@ internal static class Program
             perStep + perPaint < 33.0, "step " + perStep.ToString("0.0") + " ms, picture " + perPaint.ToString("0.0") + " ms");
     }
 
+    /// <summary>
+    /// The deep stroke: the pointer moved with the right button held down.
+    /// His words (30 December 2026): "right-click and drag having the same
+    /// drag effect that simply moving the mouse over the water does, but with
+    /// the depth of the left-click rock drop". So the furrow of a stroke is
+    /// set against the hollow a stone makes, each before any ring has come
+    /// back from the bank; and the body of the water (what moves and what is
+    /// coloured) against that of the same stroke with the stick.
+    /// </summary>
+    private static void Deep()
+    {
+        // a straight stroke across three tenths of the pond, the pointer heard from 120 times a second; how low the surface goes
+        float Furrow(RippleSettings dials, double seconds, bool deep, int after, out RippleEngine engine)
+        {
+            engine = new RippleEngine(PondShape.Circle()) { Settings = dials };
+            float low = 0f;
+            int moves = Math.Max(2, (int)Math.Round(seconds * 120.0));
+            double u = 0.35;
+            for (int k = 1; k <= moves; k++)
+            {
+                double next = 0.35 + 0.30 * k / moves;
+                engine.Stir(u, 0.5, next, 0.5, 1.0 / 120.0, deep);
+                u = next;
+                if ((k & 1) == 0) { engine.StepOnce(); low = Math.Min(low, engine.Waves.H.Min()); }
+            }
+            for (int k = 0; k < after; k++) { engine.StepOnce(); low = Math.Min(low, engine.Waves.H.Min()); }
+            return low;
+        }
+
+        var said = new List<string>();
+        double leastOfStone = double.MaxValue, mostOfStone = 0.0, leastOfStick = double.MaxValue;
+        float usualHollow = 0f;
+        foreach (double speed in new[] { 0.0, 0.5, 1.0 })
+        {
+            RippleSettings dials = Dial(speed: speed);
+            int after = (int)Math.Round(24.0 / dials.SpeedFactor);      // the rings travel about 31 cells in it, and the bank is 98 away
+            var stone = new RippleEngine(PondShape.Circle()) { Settings = dials };
+            stone.Drop(0.5, 0.5);
+            float hollow = 0f;
+            for (int k = 0; k < after + 30; k++) { stone.StepOnce(); hollow = Math.Min(hollow, stone.Waves.H.Min()); }
+            if (speed == 0.5) usualHollow = hollow;
+            foreach (double seconds in new[] { 0.15, 0.4 })
+            {
+                float stick = Furrow(dials, seconds, false, after, out _), deep = Furrow(dials, seconds, true, after, out _);
+                double ofStone = deep / hollow, ofStick = deep / stick;
+                leastOfStone = Math.Min(leastOfStone, ofStone);
+                mostOfStone = Math.Max(mostOfStone, ofStone);
+                leastOfStick = Math.Min(leastOfStick, ofStick);
+                said.Add(FormattableString.Invariant($"rings at {speed:0.0}, stroke of {seconds:0.00} s: {ofStone:0.00} of the stone's, {ofStick:0.0} times the stick's"));
+            }
+        }
+        Check("a quick stroke with the right button held down makes a furrow about as deep as the hollow a stone makes (between 0.8 and 1.3 of it), with the rings at their slowest, as usual and at their fastest; and more than twelve times as deep as the stick's",
+            usualHollow < -1f && leastOfStone >= 0.8 && mostOfStone <= 1.3 && leastOfStick > 12.0, string.Join("; ", said));
+
+        RippleSettings usual = Dial();
+        float withStick = Furrow(usual, 0.4, false, 20, out RippleEngine plain), withDeep = Furrow(usual, 0.4, true, 20, out RippleEngine pushed);
+        Check("the deep stroke moves and colours the body of the water exactly as the stick does, number for number; only the surface differs",
+            plain.Water.U.SequenceEqual(pushed.Water.U) && plain.Water.V.SequenceEqual(pushed.Water.V) && plain.Water.R.SequenceEqual(pushed.Water.R)
+            && plain.Water.G.SequenceEqual(pushed.Water.G) && plain.Water.B.SequenceEqual(pushed.Water.B) && plain.Water.D.SequenceEqual(pushed.Water.D)
+            && Sum(plain.Water.D) > 0.0 && !plain.Waves.H.SequenceEqual(pushed.Waves.H) && withDeep < withStick,
+            FormattableString.Invariant($"colour in the water {Sum(plain.Water.D):0.00} and {Sum(pushed.Water.D):0.00}; the surface down to {withStick:0.000} and {withDeep:0.000}"));
+
+        // eight seconds of going round and round with it: rough, and still water
+        var round = new RippleEngine(PondShape.Circle());
+        float lowest = 0f;
+        (double U, double V)? last = null;
+        for (int k = 0; k < 960; k++)
+        {
+            double a = k / 120.0 * 2.0 * Math.PI / 1.2;
+            (double U, double V) at = (0.5 + 0.28 * Math.Cos(a), 0.5 + 0.28 * Math.Sin(a));
+            if (last.HasValue) round.Stir(last.Value.U, last.Value.V, at.U, at.V, 1.0 / 120.0, true);
+            last = at;
+            if ((k & 1) == 1) { round.StepOnce(); lowest = Math.Min(lowest, round.Waves.H.Min()); }
+        }
+        Check("eight seconds of going round and round with the deep stroke leave numbers that are all finite, and a surface that has nowhere gone five times as deep as a stone's hollow",
+            AllFinite(round.Waves.H, round.Waves.V, round.Water.D, round.Water.U, round.Water.V) && lowest > 5f * usualHollow,
+            FormattableString.Invariant($"lowest {lowest:0.00}, {lowest / usualHollow:0.0} times the hollow of {usualHollow:0.00}"));
+    }
+
     // ------------------------------------------------------------ the window
 
     private static string FindDll()
@@ -2692,12 +2780,61 @@ internal static class Program
         string oldFault = leafShapes.Length != 4 ? "" : ornamentFault(new[] { leafShapes[0], leafShapes[0], leafShapes[0], leafShapes[0] },
             new[] { Matrix.Identity, new Matrix(-1, 0, 0, 1, 2000, 0), new Matrix(1, 0, 0, -1, 0, 2000), new Matrix(-1, 0, 0, -1, 2000, 2000) });
         Check("the ornaments are two designs, one for the two upper corners and another for the two lower, each turned over left to right for the right side; and this check refuses the one design in all four corners that the first build had",
-            fault == null && oldFault != null && oldFault.Length > 0 && leaves.All(p => p.CacheMode is BitmapCache),
+            fault == null && oldFault != null && oldFault.Length > 0,
             (fault ?? "as asked") + "; four of one design: " + (string.IsNullOrEmpty(oldFault) ? "NOT REFUSED" : "refused (" + oldFault + ")")
             + (leafShapes.Length == 4 ? "; the top one reaches from " + leafShapes[0].Bounds.Bottom.ToString("0") + " up to " + leafShapes[0].Bounds.Top.ToString("0")
                 + " of 2000, the bottom one from " + leafShapes[2].Bounds.Bottom.ToString("0") + " up to " + leafShapes[2].Bounds.Top.ToString("0") : ""));
 
+        // The ornaments are shown as ONE picture that the window makes itself. From 28 to 30 December 2026 WPF was
+        // told to keep a picture of each (CacheMode = BitmapCache), and with that the window stopped being drawn
+        // when it was dragged to another monitor (Jeff Jenness, 30 December 2026). What the picture must be is
+        // worked out here from the outlines themselves: their areas, at the scale of the picture.
+        var leafImage = ornaments as Image;
+        double dpiNow = VisualTreeHelper.GetDpi(window).DpiScaleX;
+        Func<int, string> leafFault = across =>
+        {
+            var shown = leafImage?.Source as BitmapSource;
+            if (shown == null) return "there is no picture";
+            if (shown is RenderTargetBitmap || !shown.IsFrozen) return "the picture is not an ordinary one, finished and in memory";
+            int m = shown.PixelWidth, want = (int)Math.Round(across * dpiNow);
+            if (m != want || shown.PixelHeight != want) return "the picture is " + m + " by " + shown.PixelHeight + ", not " + want + " square";
+            int[] lp = Pixels(shown);
+            double covered = 0.0;
+            int unlike = 0, wrongColour = 0;
+            var corner = new int[4];
+            for (int y = 0; y < m; y++)
+            {
+                for (int x = 0; x < m; x++)
+                {
+                    int p = lp[y * m + x], al = Alpha(p);
+                    covered += al / 255.0;
+                    if (Math.Abs(al - Alpha(lp[y * m + (m - 1 - x)])) > 48) unlike++;
+                    if (al == 255)
+                    {
+                        corner[(y < m / 2 ? 0 : 2) + (x < m / 2 ? 0 : 1)]++;
+                        if (Red(p) != 0x26 || Green(p) != 0x42 || Blue(p) != 0x2C) wrongColour++;
+                    }
+                }
+            }
+            double scale = m / 2000.0, outline = leafShapes.Sum(g => g.GetArea()) * scale * scale;
+            if (Math.Abs(covered - outline) > 0.03 * outline)
+                return "the picture covers " + covered.ToString("0") + " pixels where the outlines cover " + outline.ToString("0");
+            if (unlike > m * m / 500) return unlike + " pixels are not the same on the left as on the right";
+            if (corner.Any(c => c == 0)) return "a corner has no ornament in it";
+            if (wrongColour > 0) return wrongColour + " solid pixels are not of the ornaments' dark green";
+            if (Alpha(lp[(m / 2) * m + m / 2]) != 0) return "the middle, where the water lies, is not clear";
+            return null;
+        };
+        Call(window, "Fit", 500.0, 300.0);
+        string leafSmall = leafFault(300);
+        Call(window, "Place", 500.0, 420.0, false);      // the window being pulled larger: the picture there is is stretched
+        bool stretched = ornaments.Width == 420 && (leafImage?.Source as BitmapSource)?.PixelWidth == (int)Math.Round(300 * dpiNow);
         Call(window, "Fit", 500.0, 420.0);
+        string leafLarge = leafFault(420);
+        Check("the ornaments are shown as one picture the window makes itself, at the size they have on the screen: all four in it, in their dark green, the same left and right, covering what their outlines cover; stretched while the window is pulled and made anew when the pulling stops; and nothing in the window is left to WPF to keep as a picture (no CacheMode)",
+            leafImage != null && leafSmall == null && leafLarge == null && stretched && leaves.All(p => p.CacheMode == null) && leafImage.CacheMode == null
+            && pond.CacheMode == null && leafCanvas != null && leafCanvas.Visibility == Visibility.Collapsed && leafCanvas.CacheMode == null,
+            "at 300: " + (leafSmall ?? "as it should be") + "; pulled to 420: " + (stretched ? "stretched" : "NOT stretched") + "; settled at 420: " + (leafLarge ?? "as it should be"));
         var bitmap = pond.Source as BitmapSource;
         Check("in a space of 500 by 420 the circle is 399 across (95 hundredths of the 420), in the middle, with the floral ornaments in the corners of the square of 420 around it",
             bitmap != null && Math.Abs(pond.Width - 399) < 1e-6 && pond.Height == pond.Width && bitmap.PixelWidth == bitmap.PixelHeight
@@ -2874,6 +3011,30 @@ internal static class Program
         Call(window, "StickAt", new Point(230, 215));
         Check("and when it then moves, the window wakes", isAwake());
         still();
+
+        // the right button held down: the same stroke with the stick and then deep, each on still water
+        Func<float> lowestNow = () =>
+        {
+            object en = engineField.GetValue(window), waves = en.GetType().GetProperty("Waves").GetValue(en);
+            return ((float[])waves.GetType().GetField("H").GetValue(waves)).Min();
+        };
+        Func<string, float> strokeDepth = how =>
+        {
+            Call(window, how, new Point(2, 2));           // lifted
+            foreach (double x in new[] { 150.0, 170.0, 190.0, 210.0, 230.0, 250.0 }) Call(window, how, new Point(x, 205));
+            Call(window, how, new Point(2, 2));
+            float seen = 0f;
+            var lookFor = Stopwatch.StartNew();
+            while (lookFor.Elapsed.TotalSeconds < 0.5) { Live(0.03, null); seen = Math.Min(seen, lowestNow()); }
+            still();
+            return seen;
+        };
+        float stickDepth = strokeDepth("StickAt"), deepDepth = strokeDepth("DeepAt");
+        Check("the window has the deep stroke of the right button: the same stroke pushes the surface more than eight times as deep as the stick does",
+            stickDepth < 0f && deepDepth < 8f * stickDepth,
+            FormattableString.Invariant($"the stick down to {stickDepth:0.000}, the deep stroke to {deepDepth:0.000}"));
+        string noteNow = ((TextBlock)window.FindName("txtNote")).Text;
+        Check("the note under the water tells of the right button", noteNow.Contains("right button"), noteNow);
 
         // the other shape
         rounded.IsChecked = true;

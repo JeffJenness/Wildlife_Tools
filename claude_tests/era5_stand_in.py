@@ -191,6 +191,7 @@ class Fake(object):
         self.ends, self.have, self.limit, self.cost_known = ends, set(licences), limit, cost_known
         self.prelim_from = prelim_from                           # the hour from which values are preliminary
         self.statuses = statuses or ["accepted", "running", "successful"]
+        self.reason = "its reason"       # what Copernicus says of a failed request; "" for nothing
         self.drop_hours = set(drop_hours)
         self.drop_names = set(drop_names)                        # left out, without a word, of a request for more
         self.never_names = set(never_names)                      # never sent, even when asked for by themselves
@@ -235,7 +236,7 @@ class Fake(object):
     def status(self, job):
         k = min(self.looks[job], len(self.statuses) - 1)
         self.looks[job] += 1
-        return self.statuses[k], "its reason" if self.statuses[k] == "failed" else ""
+        return self.statuses[k], self.reason if self.statuses[k] == "failed" else ""
 
     def results(self, job):
         return "fake://" + job, None
